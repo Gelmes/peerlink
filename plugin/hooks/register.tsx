@@ -148,12 +148,14 @@ let pid: number | undefined
 // Whether this runs on Windows, as the plugin's own path says: C:\\… or C:/….
 const onWindows = ($: EngineInterface) => /^[A-Za-z]:[\\/]/.test($.plugin.root)
 
-// This Claude Code process, so the daemon can end it if a requested exit doesn't happen. Not on Windows, where
-// Git Bash's sh would give its own process numbers, not Windows'.
+// This Claude Code process, so the daemon can end it if a requested exit doesn't happen, match it to the spawn that
+// started it, and title its terminal. On Windows Git Bash's sh would give its own process numbers, so Python says
+// (the daemon checks the process is Claude Code's, and walks up to it if Python's parent was a shell in between).
 async function processId($: EngineInterface) {
-  if (pid === undefined && onWindows($)) pid = 0
   if (pid === undefined) {
-    const run = await $.process.run(['sh', '-c', 'echo $PPID'], { timeoutMs: 3000 }).catch(() => undefined)
+    const py = onWindows($) ? await pythonCmd($) : []
+    const cmd = onWindows($) ? (py.length ? [...py, '-c', 'import os; print(os.getppid())'] : []) : ['sh', '-c', 'echo $PPID']
+    const run = cmd.length ? await $.process.run(cmd, { timeoutMs: 5000 }).catch(() => undefined) : undefined
     pid = Number(run?.stdout.trim()) || 0
   }
   return pid || undefined
@@ -408,7 +410,7 @@ async function announce($: EngineInterface, succeeds?: string) {
   const res = await call($, 'POST', '/api/sessions', {
     succeeds,
     id: sessionId,
-    name: cwd.split('/').filter(Boolean).at(-1) ?? 'agent',
+    name: cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? 'agent',
     had_name: myName || undefined,
     cwd,
     repo: repo?.remote ?? repo?.root ?? '',
@@ -418,6 +420,7 @@ async function announce($: EngineInterface, succeeds?: string) {
     summary: summary || undefined,
     plugin: DAEMON_VERSION,
     pid: await processId($),
+    hc_terminal: (await $.env.get('HC_TERMINAL_ID')) || undefined,
   })
   if (res.ok) {
     myName = res.data.name

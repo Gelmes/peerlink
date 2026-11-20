@@ -3882,21 +3882,34 @@ def tmux_pane_pid(name):
         return 0
 
 
-def hc_terminal_pid(name):
-    """The process an hc (herdr-core) terminal the daemon started runs, 0 when it's gone or hc isn't here."""
+def hc_terminal(name):
+    """What hc (herdr-core) says of a live terminal, by name or address: {} when it's gone or hc isn't here."""
     hc = shutil.which("hc")
     if not hc:
-        return 0
+        return {}
     try:
         got = subprocess.run([hc, "get", name, "--json"], timeout=5, capture_output=True, text=True)
         info = json.loads(got.stdout) if got.returncode == 0 else {}
-        return int(info.get("pid") or 0) if info.get("state") == "live" else 0
+        return info if isinstance(info, dict) and info.get("state") == "live" else {}
     except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+
+
+def hc_terminal_pid(name):
+    """The process an hc terminal the daemon started runs, 0 when it's gone or hc isn't here."""
+    try:
+        return int(hc_terminal(name).get("pid") or 0)
+    except (TypeError, ValueError):
         return 0
 
 
 def windows_parents():
-    """Every process's parent on Windows, {pid: ppid}, from one Toolhelp snapshot: Windows has no ps."""
+    """Every process's parent on Windows, {pid: ppid}: Windows has no ps."""
+    return {pid: ppid for pid, (ppid, _) in windows_processes().items()}
+
+
+def windows_processes():
+    """Every process on Windows, {pid: (ppid, exe name)}, from one Toolhelp snapshot."""
     import ctypes
     from ctypes import wintypes
 
@@ -3919,11 +3932,61 @@ def windows_parents():
         e.dwSize = ctypes.sizeof(Entry)
         ok = k32.Process32FirstW(snap, ctypes.byref(e))
         while ok:
-            parents[e.th32ProcessID] = e.th32ParentProcessID
+            parents[e.th32ProcessID] = (e.th32ParentProcessID, e.szExeFile)
             ok = k32.Process32NextW(snap, ctypes.byref(e))
     finally:
         k32.CloseHandle(snap)
     return parents
+
+
+def claude_process(pid):
+    """On Windows, the Claude Code process a plugin's helper ran under: the plugin reports its Python's parent, which
+    may be a shell between the two. The pid as given elsewhere, or when none is found."""
+    try:
+        pid = int(pid or 0)
+        if os.name != "nt" or not pid:
+            return pid
+        procs = windows_processes()
+        here = pid
+        for _ in range(6):
+            ppid, exe = procs.get(here, (0, ""))
+            if re.match(r"(claude|node)(\.exe)?$", exe, re.I):
+                return here
+            if not ppid:
+                break
+            here = ppid
+    except (OSError, ValueError):
+        pass
+    return pid
+
+
+# Sets a console's title from outside it: attach to the console the process runs in, set it, let go. A process of its
+# own, so the daemon never takes a console; ConPTY passes the title on (hc shows it, and the herdr app's pane header).
+SET_TITLE_PY = """import ctypes, sys
+k = ctypes.WinDLL('kernel32')
+k.FreeConsole()
+sys.exit(0 if k.AttachConsole(int(sys.argv[1])) and k.SetConsoleTitleW(sys.argv[2]) else 1)
+"""
+_titling = threading.Lock()
+
+
+def title_terminal(rec):
+    """Show the agent's peerlink name as its terminal's title on Windows, once per name: in the herdr app's pane header,
+    hc ls and Windows Terminal tabs. Claude Code puts the conversation's topic there; peerlink starts its own agents with
+    that turned off (CLAUDE_CODE_DISABLE_TERMINAL_TITLE), so the name stays."""
+    name, pid = display_name(rec), rec.get("pid")
+    if os.name != "nt" or not pid or rec.get("titled") == name or not config.get("title_terminals", True):
+        return
+    rec["titled"] = name
+
+    def run():
+        with _titling:
+            try:
+                subprocess.run([sys.executable, "-c", SET_TITLE_PY, str(int(pid)), name], timeout=10, capture_output=True,
+                               creationflags=subprocess.DETACHED_PROCESS)
+            except (OSError, ValueError, subprocess.SubprocessError) as err:
+                log("title", rec["id"][:8], "-", err)
+    threading.Thread(target=run, name="title", daemon=True).start()
 
 
 def descends_from(pid, ancestor):
@@ -3951,6 +4014,11 @@ def spawn_of(rec, fresh):
     cands = [sp for sp in spawns.values() if sp["status"] == "started" and not sp.get("agent_id") and sp["dir"] == rec.get("cwd")
              and time.time() - sp["updated"] < 86400]
     for sp in sorted(cands, key=lambda x: x["updated"]):
+        if sp.get("hc") and rec.get("hc_terminal"):
+            # It says which hc terminal it runs in: that's the spawn's, or not.
+            if hc_terminal(sp["hc"]).get("address") == rec["hc_terminal"]:
+                return sp
+            continue
         pane = tmux_pane_pid(sp["tmux"]) if sp.get("tmux") else hc_terminal_pid(sp["hc"]) if sp.get("hc") else 0
         if (descends_from(rec.get("pid"), pane) if pane else fresh):
             return sp
@@ -4895,6 +4963,16 @@ def launch(sp):
     return "", "starting an agent needs tmux on this machine"
 
 
+def no_title_settings():
+    """A settings file that keeps Claude Code from putting the conversation's topic in its terminal's title, so the
+    agent's peerlink name (title_terminal) stays there. Passed with --settings, it adds to the user's own settings."""
+    path = os.path.join(HOME, "claude-agent-settings.json")
+    want = {"env": {"CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1"}}
+    if read_json(path, None) != want:
+        write_json(path, want)
+    return path
+
+
 def launch_windows(sp, claude):
     """Windows has no tmux. With hc (herdr-core) installed, start Claude Code in a detached hc terminal, which keeps
     running headless and can be attached later (hc attach, or the herdr app). Without hc, open a Windows Terminal
@@ -4915,13 +4993,14 @@ def launch_windows(sp, claude):
                 if "trust this folder" in screen:
                     return "", f"Claude Code there is waiting for you to trust the folder: run hc attach {name} and choose \"Yes, I trust this folder\""
                 return f"still starting in hc (hc attach {name})", ""
+        # hc doesn't pass this process's environment on, so the title setting goes in as Claude Code settings.
         subprocess.run([hc, "run", "--bg", "--no-parent", "--outlive-parent", "--no-notify", "--name", name,
-                        "--cwd", sp["dir"], claude], check=True, timeout=15, capture_output=True)
+                        "--cwd", sp["dir"], claude, "--settings", no_title_settings()], check=True, timeout=15, capture_output=True)
         sp["hc"] = name
         return f"in hc (hc attach {name})", ""
     wt = shutil.which("wt") or shutil.which("wt.exe")
     if wt:
-        subprocess.run([wt, "-d", sp["dir"], claude], check=True, timeout=15, capture_output=True)
+        subprocess.run([wt, "-d", sp["dir"], claude, "--settings", no_title_settings()], check=True, timeout=15, capture_output=True)
         return "in a new Windows Terminal window", ""
     return "", "starting an agent on Windows needs hc (herdr-core) or Windows Terminal"
 
@@ -6216,7 +6295,9 @@ class Handler(BaseHTTPRequestHandler):
                 moved = not b.get("succeeds") and moved_folder(rec, b.get("cwd") or "")
                 # One a spawn started, in a folder that may already have its agent: it takes the name and role it
                 # was asked for, never the folder's, which belong to the agent already there.
-                spawn = spawn_of({"cwd": b.get("cwd") or "", "pid": b.get("pid")}, fresh) if sid not in sessions else None
+                if os.name == "nt" and b.get("pid"):
+                    b["pid"] = claude_process(b["pid"])
+                spawn = spawn_of({"cwd": b.get("cwd") or "", "pid": b.get("pid"), "hc_terminal": b.get("hc_terminal")}, fresh) if sid not in sessions else None
                 if spawn:
                     spawn["agent_id"] = sid
                     save_spawns()
@@ -6245,7 +6326,7 @@ class Handler(BaseHTTPRequestHandler):
                     # The same summary its folder had before (a daemon restart, a resume) keeps its age.
                     known = dir_summaries.get(b.get("cwd") or rec.get("cwd") or "") or {}
                     rec["summary_ts"] = known["ts"] if known.get("summary") == b["summary"] and known.get("ts") else time.time()
-                for k in ("cwd", "repo", "branch", "summary", "model", "plugin", "pid"):
+                for k in ("cwd", "repo", "branch", "summary", "model", "plugin", "pid", "hc_terminal"):
                     if b.get(k) is not None:
                         rec[k] = b[k]
                 # A plugin just reloaded comes back with no summary: the one this agent last had in its folder stays.
@@ -6332,6 +6413,7 @@ class Handler(BaseHTTPRequestHandler):
                     if b.get("summary_kind") in ("model", "manual"):
                         remember_dir(rec)
                 agent_seen(rec)
+                title_terminal(rec)
                 cfg = client_config(sid)
             ack(sid, b.get("ack"), b.get("holding"))
             # Only the plugin's poll (it sends busy and ack) reads the inbox in the reply. Its summary post is a
