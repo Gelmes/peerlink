@@ -6269,7 +6269,11 @@ class Handler(BaseHTTPRequestHandler):
                 agent_seen(rec)
                 cfg = client_config(sid)
             ack(sid, b.get("ack"), b.get("holding"))
-            inbox = [] if cfg["muted"] else take_inbox(sid, track="ack" in b)
+            # Only the plugin's poll (it sends busy and ack) reads the inbox in the reply. Its summary post is a
+            # heartbeat too, sent at a session's start and after turns, and ignores the reply: handing the inbox to it
+            # lost the message, untracked, so never handed out again (a spawn's first prompt, an answer from you).
+            polling = "ack" in b or "busy" in b
+            inbox = [] if cfg["muted"] or not polling else take_inbox(sid, track="ack" in b)
             wait = b.get("wait")
             if not inbox and not cfg["muted"] and isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0:
                 inbox = hold_for_inbox(sid, wait, "ack" in b)

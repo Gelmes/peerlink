@@ -35,6 +35,16 @@ class ScenarioTest(unittest.TestCase):
         rig.crash()  # acked this time: nothing comes back
         self.assertEqual(core.poll(), [])
 
+    def test_a_summary_posted_while_a_message_waits_does_not_swallow_it(self):
+        # The plugin posts its seed summary as a session starts, when a spawn's first prompt is already queued, and
+        # ignores the reply: the message must wait for the next poll, not go out in that reply and be lost.
+        rig = self.rig()
+        chief, core, _ = self.team(rig)
+        core.poll()
+        chief.send(to="core", text="Your first prompt.", expects_reply=True)
+        core.summary("Getting started.")
+        self.assertEqual([m["text"] for m in core.poll()], ["Your first prompt."])
+
     def test_an_answer_from_another_machine_threads_onto_the_question(self):
         """Alice on host a asks bob on host b; bob answers with reply_to alone, and the answer comes back
         to alice as the answer to her question, which no longer reads as waiting."""

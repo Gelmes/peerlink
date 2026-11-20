@@ -61,7 +61,9 @@ class Rig:
             with open(path, "w") as f:
                 json.dump(self.config, f)
         self.log = open(os.path.join(self.home, "rig.log"), "a")
-        self.proc = subprocess.Popen([sys.executable, DAEMON, "serve"], env=self.env, stdout=self.log, stderr=self.log)
+        # -X utf8 as the plugin starts it: without it, on Windows the daemon runs itself again as a child with the flag,
+        # and stopping self.proc would stop only that wrapper, leaving a daemon behind after every test.
+        self.proc = subprocess.Popen([sys.executable, "-X", "utf8", DAEMON, "serve"], env=self.env, stdout=self.log, stderr=self.log)
         for _ in range(100):
             if self.proc.poll() is not None:
                 raise RuntimeError("the daemon exited: " + self.output())
@@ -247,7 +249,8 @@ class Agent:
         return out
 
     def summary(self, text):
-        self.rig.call("POST", f"/api/sessions/{self.sid}/heartbeat", {"busy": False, "summary": text, "summary_kind": "model"})
+        # As the plugin's postSummary sends it: no busy, no ack, and the reply is ignored.
+        self.rig.call("POST", f"/api/sessions/{self.sid}/heartbeat", {"summary": text, "summary_kind": "model"})
 
     def clear(self):
         """A /clear or resume: the same agent under a new session id, as the plugin announces it."""
