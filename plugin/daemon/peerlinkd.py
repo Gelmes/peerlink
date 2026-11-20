@@ -4821,6 +4821,8 @@ def launch(sp):
             subprocess.run([tmux, "new-session", "-d", "-s", name, "-c", sp["dir"], claude], check=True, timeout=10, capture_output=True)
             sp["tmux"] = name
             return f"in tmux (tmux attach -t {name})", ""
+        if sys.platform == "win32":
+            return launch_windows(sp, claude)
         if sys.platform == "darwin":
             quote = lambda v: '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
             script = f'tell application "Terminal" to do script "cd " & quoted form of {quote(sp["dir"])} & " && " & quoted form of {quote(claude)}'
@@ -4829,6 +4831,37 @@ def launch(sp):
     except (OSError, subprocess.SubprocessError) as err:
         return "", f"could not start it: {err}"
     return "", "starting an agent needs tmux on this machine"
+
+
+def launch_windows(sp, claude):
+    """Windows has no tmux. With hc (herdr-core) installed, start Claude Code in a detached hc terminal, which keeps
+    running headless and can be attached later (hc attach, or the herdr app). Without hc, open a Windows Terminal
+    window there. The new agent is matched to the spawn by folder (spawn_of's no-pane path)."""
+    hc = shutil.which("hc")
+    if hc:
+        # hc names: 1-32 of a-z 0-9 - _
+        base = re.sub(r"[^a-z0-9_-]", "-", os.path.basename(sp["dir"]).lower())[:22]
+        name = f"pl-{base}-{sp['id'].lower()}"[:32]
+        got = subprocess.run([hc, "get", name, "--json"], timeout=10, capture_output=True, text=True)
+        if got.returncode == 0:
+            try:
+                live = json.loads(got.stdout).get("state") == "live"
+            except ValueError:
+                live = False
+            if live:
+                screen = subprocess.run([hc, "read", name], timeout=10, capture_output=True, text=True).stdout
+                if "trust this folder" in screen:
+                    return "", f"Claude Code there is waiting for you to trust the folder: run hc attach {name} and choose \"Yes, I trust this folder\""
+                return f"still starting in hc (hc attach {name})", ""
+        subprocess.run([hc, "run", "--bg", "--no-parent", "--outlive-parent", "--no-notify", "--name", name,
+                        "--cwd", sp["dir"], claude], check=True, timeout=15, capture_output=True)
+        sp["hc"] = name
+        return f"in hc (hc attach {name})", ""
+    wt = shutil.which("wt") or shutil.which("wt.exe")
+    if wt:
+        subprocess.run([wt, "-d", sp["dir"], claude], check=True, timeout=15, capture_output=True)
+        return "in a new Windows Terminal window", ""
+    return "", "starting an agent on Windows needs hc (herdr-core) or Windows Terminal"
 
 
 def decide_spawn(sid, approve, via):
