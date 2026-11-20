@@ -575,6 +575,20 @@ def default_guidance():
     return text if config.get("feedback") else text.replace(FEEDBACK_RULE, "")
 
 
+# Told to an agent peerlink started in a terminal nobody sits at (tmux, hc): what it asks there is never seen.
+HEADLESS_RULE = ("- You run headless: peerlink started you in a terminal your user isn't watching, so nothing you ask or say "
+                 "there reaches them. Every question or decision for them goes to send_message to \"user\" (expects_reply, "
+                 "with options when you offer choices), and progress and blockers go as notes on your task. Don't end a "
+                 "turn waiting on an answer you only asked in the terminal.\n")
+
+
+def started_headless(sid):
+    """Whether this agent is one peerlink started headless (in tmux or hc), here or in the session it succeeds."""
+    if (config["sessions"].get(sid) or {}).get("headless"):
+        return True
+    return any(sp.get("agent_id") == sid and (sp.get("hc") or sp.get("tmux")) for sp in spawns.values())
+
+
 def client_config(sid):
     s = session_cfg(sid)
     rec = sessions.get(sid)
@@ -597,7 +611,7 @@ def client_config(sid):
         "auto_wake_idle": config["auto_wake_idle"] if s["auto_wake"] is None else s["auto_wake"],
         "inject_while_busy": config["inject_while_busy"],
         "wake_delay_s": config.get("wake_delay_s", 15),
-        "guidance": config["guidance"] or default_guidance(),
+        "guidance": (config["guidance"] or default_guidance()).rstrip("\n") + ("\n" + HEADLESS_RULE if started_headless(sid) else "\n"),
         "rules": [{"id": r["id"], "text": r["text"], "space": r["space"]} for r in rules_for(rec)] if rec else [],
         "feedback": config.get("feedback", False),
         "clear_nudge_tokens": config.get("clear_nudge_tokens", 400000),
@@ -6206,6 +6220,9 @@ class Handler(BaseHTTPRequestHandler):
                 if spawn:
                     spawn["agent_id"] = sid
                     save_spawns()
+                    if spawn.get("hc") or spawn.get("tmux"):
+                        # Kept with its settings, so it's still told after a /clear (a new session id).
+                        config["sessions"].setdefault(sid, {})["headless"] = True
                     if spawn.get("role") and not config["sessions"].get(sid, {}).get("role"):
                         config["sessions"].setdefault(sid, {})["role"] = spawn["role"]
                     # It joins the space it was asked for, even in a folder that's in another one.
