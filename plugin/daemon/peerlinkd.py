@@ -6712,11 +6712,17 @@ def serve():
     clean_stale_reactions()
     # The port first: a daemon that loses it to another (an older one an agent started mid-upgrade) must touch
     # nothing on its way out, not the launcher, the chat bots or the Agents channel's port.
-    try:
-        server = agentslink.Server((config["listen_host"], PORT), Handler)  # a listen backlog of 64, not 5
-    except OSError as err:
-        log("another daemon holds port", PORT, "-", err)
-        sys.exit(0)
+    # The port is the lock (bound exclusively on Windows, see agentslink.Server). A restart's new copy can get here
+    # while the old one is still letting go of it, so try for a few seconds before deciding another daemon has it.
+    for attempt in range(25):
+        try:
+            server = agentslink.Server((config["listen_host"], PORT), Handler)  # a listen backlog of 64, not 5
+            break
+        except OSError as err:
+            if attempt == 24 or health():
+                log("another daemon holds port", PORT, "-", err)
+                sys.exit(0)
+            time.sleep(0.2)
     start_discord()
     start_telegram()
     start_slack()
@@ -6735,6 +6741,7 @@ def serve():
     try:
         server.serve_forever()
     finally:
+        server.server_close()  # let go of the port now, not when the last thread ends, so a restart's copy gets it
         if named:
             named.terminate()
             try:

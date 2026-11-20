@@ -24,6 +24,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import socketserver
 import threading
 import time
@@ -167,6 +168,11 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 64  # the default 5 resets a burst of connections, such as several clients waiting at once
 
     def server_bind(self):
+        # On Windows SO_REUSEADDR lets a second socket bind a port that is already listening, so two daemons would
+        # share it and the port would stop being the lock that keeps one running. Take it exclusively there instead.
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         # HTTPServer's own asks DNS for this machine's name, which on a slow network holds up the port for a minute.
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
