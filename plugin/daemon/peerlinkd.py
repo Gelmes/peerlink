@@ -3868,28 +3868,76 @@ def tmux_pane_pid(name):
         return 0
 
 
+def hc_terminal_pid(name):
+    """The process an hc (herdr-core) terminal the daemon started runs, 0 when it's gone or hc isn't here."""
+    hc = shutil.which("hc")
+    if not hc:
+        return 0
+    try:
+        got = subprocess.run([hc, "get", name, "--json"], timeout=5, capture_output=True, text=True)
+        info = json.loads(got.stdout) if got.returncode == 0 else {}
+        return int(info.get("pid") or 0) if info.get("state") == "live" else 0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 0
+
+
+def windows_parents():
+    """Every process's parent on Windows, {pid: ppid}, from one Toolhelp snapshot: Windows has no ps."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        raise OSError("no process snapshot")
+    parents = {}
+    try:
+        e = Entry()
+        e.dwSize = ctypes.sizeof(Entry)
+        ok = k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            parents[e.th32ProcessID] = e.th32ParentProcessID
+            ok = k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+    return parents
+
+
 def descends_from(pid, ancestor):
     """Whether process `pid` is `ancestor` or runs under it."""
     try:
         pid = int(pid or 0)
+        parents = windows_parents() if os.name == "nt" else None
         for _ in range(12):
             if pid == ancestor:
                 return True
             if pid <= 1:
                 return False
-            pid = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], timeout=5, capture_output=True, text=True).stdout.strip() or 0)
+            if parents is not None:
+                pid = parents.get(pid, 0)
+            else:
+                pid = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], timeout=5, capture_output=True, text=True).stdout.strip() or 0)
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return False
 
 
 def spawn_of(rec, fresh):
-    """The started spawn this newly registering agent is the one for: the spawn whose tmux pane it runs under, else
-    (no pane to go by) the oldest unclaimed one in its folder when rec is a new conversation. None for any other."""
+    """The started spawn this newly registering agent is the one for: the spawn whose tmux pane or hc terminal it runs
+    under, else (no pane to go by) the oldest unclaimed one in its folder when rec is a new conversation. None for any other."""
     cands = [sp for sp in spawns.values() if sp["status"] == "started" and not sp.get("agent_id") and sp["dir"] == rec.get("cwd")
              and time.time() - sp["updated"] < 86400]
     for sp in sorted(cands, key=lambda x: x["updated"]):
-        pane = tmux_pane_pid(sp["tmux"]) if sp.get("tmux") else 0
+        pane = tmux_pane_pid(sp["tmux"]) if sp.get("tmux") else hc_terminal_pid(sp["hc"]) if sp.get("hc") else 0
         if (descends_from(rec.get("pid"), pane) if pane else fresh):
             return sp
     return None
