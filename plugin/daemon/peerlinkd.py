@@ -845,9 +845,31 @@ def delete_space(space):
     return 200, {"space": space, "still_in_files": [tilde_path(f) for f in files]}
 
 
+HAS_HC = {}  # looked up once: the web UI asks for every agent on every poll
+
+
+def resume_command(sid, cwd, name):
+    """A command that brings an agent's conversation back after its terminal closed, for the web UI to copy: in a
+    detached hc terminal where hc is installed (it outlives the window; `hc attach` it again), else in the shell."""
+    if not sid or not cwd:
+        return ""
+    if os.name == "nt":
+        where = '"' + cwd.replace('"', '') + '"'
+    else:
+        import shlex
+        where = shlex.quote(cwd)
+    if HAS_HC.setdefault("hc", bool(shutil.which("hc"))):
+        # hc names: lowercase letters, digits, - _ . ; "pl-" keeps one from looking like an address (t7).
+        term = "pl-" + (re.sub(r"[^a-z0-9]+", "-", (name or "agent").lower()).strip("-") or "agent")[:28]
+        return (f"hc run --bg --no-parent --outlive-parent --name {term} --cwd {where} claude --resume {sid}"
+                f"{';' if os.name == 'nt' else ' &&'} hc attach {term}")
+    return f"cd {where}{';' if os.name == 'nt' else ' &&'} claude --resume {sid}"
+
+
 def offline_agents(limit=300):
-    """Agents that aren't running now, newest first, for the web UI to list and delete."""
-    out = [{"id": a["id"], "name": a.get("name") or folder_name(a.get("cwd", "")), "cwd": a.get("cwd", ""), "seen": a.get("seen", 0)}
+    """Agents that aren't running now, newest first, for the web UI to list, resume and delete."""
+    out = [{"id": a["id"], "name": a.get("name") or folder_name(a.get("cwd", "")), "cwd": a.get("cwd", ""), "seen": a.get("seen", 0),
+            "resume": resume_command(a.get("sid", ""), a.get("cwd", ""), a.get("name") or folder_name(a.get("cwd", "")))}
            for a in agents.values() if not agent_session(a["id"])]
     return sorted(out, key=lambda a: -a["seen"])[:limit]
 
@@ -1217,6 +1239,9 @@ def public_peer(rec):
         "auto_approve": rec.get("cwd", "") in (config.get("auto_approve_folders") or []),
         "terminating": bool(rec.get("terminate")),
         "last_seen_s": round(time.time() - rec["last_seen"], 1),
+        # Getting back to it after its window closed: the hc terminal it runs in, and its conversation once it ends.
+        "attach": f"hc attach {rec['hc_terminal']}" if rec.get("hc_terminal") else "",
+        "resume": resume_command(rec["id"], rec.get("cwd", ""), display_name(rec)),
     }
 
 

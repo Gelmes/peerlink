@@ -91,7 +91,7 @@ function chartHtml(st,selId){const {lbl,inside,leads,rank,tops,members,all}=PL.o
   return all((n,seen)=>{const u=unit(n,seen);return u?`<div class="chart">${u}</div>`:''})}
 const offlineHtml=st=>st.offline.length?`<div class="ag-sec"><div class="ag-sec-h">Offline · ${st.offline.length} <span>kept 60 days</span></div>${st.offline.map(a=>`<div class="ag-row off"><span class="dot ag-dot-off"></span>
   <span class="ag-row-main"><span class="ag-row-t"><span class="ag-nm">${esc(a.name)}</span></span><span class="ag-row-s"><span class="mono">${esc(tilde(a.cwd))}</span> · last seen ${a.seen?ago(a.seen)+' ago':'never'}</span></span>
-  <span class="ag-row-v"><button type="button" class="btn btn-soft sm" data-agdelete="${esc(a.id)}" data-name="${esc(a.name)}">Delete</button></span></div>`).join('')}</div>`
+  <span class="ag-row-v">${a.resume?`<button type="button" class="btn btn-ghost sm" data-agcopy="${esc(a.resume)}" data-agcopied="Resume command copied: paste it in a terminal" title="${esc(a.resume)}">Resume</button>`:''}<button type="button" class="btn btn-soft sm" data-agdelete="${esc(a.id)}" data-name="${esc(a.name)}">Delete</button></span></div>`).join('')}</div>`
   :`<div class="ag-sec"><div class="ag-sec-h">Offline · 0</div><p class="small mut">No agent has gone offline lately.</p></div>`;
 
 // ---- The detail -----------------------------------------------------------------------------------------------------
@@ -111,6 +111,7 @@ function headHtml(st,x){const items=itemsFor(st,x),blocked=blockedOf(st,x).lengt
       <div class="ag-meta"><span class="dot${x.busy?' busy':''}"></span>${stateText(x)} ${badges}</div></div>
       ${x.remote?'':`<div class="ag-dacts"><button type="button" class="btn btn-out sm" data-agnewtask>${PL.icon('plus',18)}New task</button><button type="button" class="icon-btn" data-agmenu aria-label="More actions for ${esc(x.name)}">${PL.icon('more',22)}</button></div>`}</div>
     <div class="ag-where"><span class="mono">${esc(tilde(x.cwd))}${x.branch?` · ⎇ ${esc(x.branch)}`:''}</span><button type="button" class="btn btn-ghost sm" data-agcopy="${esc(x.cwd)}">Copy</button></div>
+    ${x.remote?'':termHtml(x)}
     <div class="ag-plugin small">Plugin ${esc(x.plugin||'older than 0.6.6')}${x.stale&&!x.remote?` · <span class="ag-warn">${x.reload_queued?`reload queued ${ago(x.reload_queued)} ago and not run yet: `:''}run /reload-plugins in this agent</span>`:''}</div>
     ${tiles}
     <div class="ag-now${oldSummary(x)?' old':''}"><div class="label">Now${x.summary_ts&&x.summary?` · set ${ago(x.summary_ts)} ago${oldSummary(x)?', may be out of date':''}`:''}</div><p>${x.summary?esc(x.summary):'<span class="mut">No summary yet.</span>'}</p></div>
@@ -121,6 +122,10 @@ function headHtml(st,x){const items=itemsFor(st,x),blocked=blockedOf(st,x).lengt
     ${owes.length||waits.length?`<div class="ag-threads">${PL.label('Open requests')}<div class="group">${owes.map(t=>`<div class="row"><span class="row-main"><span class="row-t small">Owes ${withWho(t.with)} a reply</span><span class="row-s">${PL.msgLink(t.id)}: ${esc(plain(t.text).slice(0,110))}</span></span></div>`).join('')}
       ${waits.map(t=>`<div class="row"><span class="row-main"><span class="row-t small">Waiting on ${withWho(t.with)}</span><span class="row-s">${PL.msgLink(t.id)}: ${esc(plain(t.text).slice(0,110))}</span></span></div>`).join('')}</div></div>`:''}
     ${x.remote?`<p class="ag-remote small mut">${PL.icon('alert',18)}This agent runs on another machine; change it there.</p>`:''}`}
+
+// Getting back to its terminal after the window closed: attach to the hc terminal it runs in, or resume its conversation.
+const termHtml=x=>{const row=(k,cmd,what,hint)=>cmd?`<div class="ag-cmd"><span class="k">${k}</span><code class="mono" title="${esc(hint)}">${esc(cmd)}</code><button type="button" class="btn btn-ghost sm" data-agcopy="${esc(cmd)}" data-agcopied="${esc(what)}">Copy</button></div>`:'';
+  return x.attach||x.resume?`<div class="ag-cmds small">${row('Attach',x.attach,'Attach command copied','Opens the hc terminal it runs in')}${row('Resume',x.resume,'Resume command copied','Once it has ended: starts its conversation again in a new terminal')}</div>`:''};
 
 // What waits on you, answered here: the Inbox's own card (PL.inboxCard) and answers.
 const waitHtml=(st,x)=>{const items=itemsFor(st,x);return items.length?`<div class="label ag-wait-l">Waiting on you · ${items.length}</div><div class="ag-waits">${items.map(i=>PL.inboxCard(i,{who:false})).join('')}</div>`:''};
@@ -292,7 +297,7 @@ on('[data-aglayout]',b=>{AG.layout=b.dataset.aglayout;keep('alayout',AG.layout);
 on('[data-agoff]',()=>{AG.off=!AG.off;keep('agoff',AG.off?'1':'');PL.render()});
 on('[data-aghelp]',helpSheet);
 document.addEventListener('input',e=>{if(e.target.id==='agsearch')PL.render()});
-on('[data-agcopy]',async b=>{try{await navigator.clipboard.writeText(b.dataset.agcopy);PL.toast('Folder path copied')}catch{PL.toast("Couldn't copy: the browser said no",{kind:'bad'})}});
+on('[data-agcopy]',async b=>{try{await navigator.clipboard.writeText(b.dataset.agcopy);PL.toast(b.dataset.agcopied||'Folder path copied')}catch{PL.toast("Couldn't copy: the browser said no",{kind:'bad'})}});
 on('[data-agnewtask]',()=>{setMode('task');$('#agd-compose textarea')?.focus()});
 on('[data-agmenu]',()=>{const x=cur();if(x)menuSheet(x)});
 on('[data-agset]',b=>{const x=cur();if(!x)return;({name:nameSheet,role:roleSheet,space:spaceSheet,controls:controlsSheet})[b.dataset.agset](x)});
