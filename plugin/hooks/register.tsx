@@ -813,12 +813,12 @@ async function poll($: EngineInterface) {
     res = await call($, 'POST', `/api/sessions/${sessionId}/heartbeat`, { busy, activity: busy ? activity : undefined, context: await contextPercent($), branch: await freshBranch($), reload_queued: reloadQueued, ack, holding })
     if (!res.ok) unacked.push(...ack)
   } catch {
-    await ensureDaemon($)
-    await announce($)
+    // Either may fail again (the daemon still starting): the next poll tries again.
+    if (await ensureDaemon($).catch(() => false)) await announce($).catch(() => false)
     return
   }
   if (res.status === 404) {
-    await announce($)
+    await announce($).catch(() => false)
     return
   }
   if (!res.ok) return
@@ -1760,10 +1760,14 @@ export const register: Register = (on, options) => {
       isDeferred: false,
     })
     for (const { name, description, argumentHint } of COMMANDS) await $.command.register({ name, description, argumentHint })
-    if (await ensureDaemon($, true)) {
-      await announce($)
+    const up = await ensureDaemon($, true).catch(() => false)
+    const registered = up && (await announce($).catch(() => false))
+    // Polling starts whatever happened above: it's what registers again (a failed call, or a 404), so an agent whose
+    // first try failed isn't left unregistered for the rest of its session, sending under an id nobody knows.
+    startPolling($)
+    if (up) {
+      if (!registered) $.ui.log('peerlink: could not register yet; trying again with the next poll')
       $.ui.log(`peerlink ${DAEMON_VERSION} · daemon ${daemonVer} · ${myName} · ${spaceLine()}`)
-      startPolling($)
       showStatus($)
       if ((await $.session.turns()) > 0) {
         void poll($).then(() => summarize($))

@@ -1170,6 +1170,19 @@ test('an agent registers again under the folder it started in, wherever the host
   expect(regs[1]).toEqual(['/Users/x/r/web', 'web'])
 })
 
+test('an agent whose daemon was unreachable as it started registers with the next poll once it answers', async ($, on) => {
+  const { clock } = engine(on)
+  const daemon = fakeDaemon(on)
+  daemon.state.down = true
+  await $.session.start(START)
+  expect(daemon.posted.filter(p => p.path === '/api/sessions').length).toBe(0)
+  daemon.state.down = false
+  daemon.state.forget = true // the daemon doesn't know it: its heartbeat gets a 404
+  await clock.advance(3000)
+  for (let i = 0; i < 10; i++) await settle()
+  expect(daemon.posted.filter(p => p.path === '/api/sessions').length).toBe(1)
+})
+
 test('a session resumed by a new process in another folder registers as that folder, not the one it started in', async ($, on) => {
   const { proc, store } = engine(on)
   proc.pid = 222
