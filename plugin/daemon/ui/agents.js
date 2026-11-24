@@ -73,7 +73,8 @@ function listHtml(st,selId){const {groups,lbl,inside,kids,leads,rank,tops,isLead
     return `<div class="ag-sec" style="--lvl:${lvl}"><div class="ag-sec-h">${esc(lbl(n))} · ${live}${nested?` <span>inside ${esc(spaceName(inside[n].parent))}</span>`:''}</div>
       ${head.map(x=>lrow(st,x,lvl,selId)).join('')}${own.map(x=>lrow(st,x,inner,selId)).join('')}</div>${ch.map(c=>sec(c,seen,inner)).join('')}`};
   return all((n,seen)=>sec(n,seen,0))}
-// The chart: each space a box, its lead on top, the spaces inside it hanging beneath their lead.
+// The chart: each space a box that reads left to right: its lead on the left, its agents stacked to the right of it, and
+// a space inside it branching right from its own lead, so the chart grows down, not sideways.
 function chartHtml(st,selId){const {lbl,inside,leads,rank,tops,members,all}=PL.org(st);
   const node=x=>x.offline?`<div class="node is-lead off"><div class="nm"><span>${esc(x.name)}</span><span class="rt">${leadBadge(x)}</span></div><div class="dir">${esc(short(x.cwd))}</div><div class="sum">Offline: work for the space waits for it</div>
       <div class="state"><button type="button" class="btn btn-soft sm" data-agremovelead="${esc(x.space)}" data-name="${esc(x.name)}" data-cwd="${esc(x.cwd)}">Remove</button></div></div>`
@@ -83,11 +84,11 @@ function chartHtml(st,selId){const {lbl,inside,leads,rank,tops,members,all}=PL.o
     const list=members(n),top=tops(n),branches=list.some(x=>x.parent&&x.space!==n);
     const count=top.filter(x=>!x.offline).length+list.reduce((t,x)=>t+(x.parent&&x.space!==n?leads[x.space].filter(l=>!l.offline).length:x.offline?0:1),0);
     const cols=list.map(x=>x.parent&&x.space!==n&&!seen.has(x.space)
-      ?`<div class="ocol"><div class="orow stack">${leads[x.space].slice().sort(rank).map(node).join('')}</div><div class="down"></div>${unit(x.space,seen)}</div>`:`<div class="ocol">${node(x)}</div>`);
+      ?`<div class="ocol sub"><div class="orow stack">${leads[x.space].slice().sort(rank).map(node).join('')}</div><div class="down"></div>${unit(x.space,seen)}</div>`:`<div class="ocol">${node(x)}</div>`);
     // A space with no spaces under it stacks, so each lead's column stays one card wide.
     const stack=inside[n]&&inside[n].parent!==n&&!branches;
     const row=`<div class="orow${stack?' stack':''}">${cols.join('')||'<span class="mut small">no other live agents</span>'}</div>`;
-    return `<div class="unit"><div class="unit-h">${esc(lbl(n))} · ${count}</div>${top.length?`<div class="orow stack">${top.map(node).join('')}</div>${cols.length?`<div class="under">${row}</div>`:''}`:row}</div>`};
+    return `<div class="unit"><div class="unit-h">${esc(lbl(n))} · ${count}</div>${top.length?`<div class="unit-b"><div class="orow stack">${top.map(node).join('')}</div>${cols.length?`<div class="under">${row}</div>`:''}</div>`:row}</div>`};
   return all((n,seen)=>{const u=unit(n,seen);return u?`<div class="chart">${u}</div>`:''})}
 const offlineHtml=st=>st.offline.length?`<div class="ag-sec"><div class="ag-sec-h">Offline · ${st.offline.length} <span>kept 60 days</span></div>${st.offline.map(a=>`<div class="ag-row off"><span class="dot ag-dot-off"></span>
   <span class="ag-row-main"><span class="ag-row-t"><span class="ag-nm">${esc(a.name)}</span></span><span class="ag-row-s"><span class="mono">${esc(tilde(a.cwd))}</span> · last seen ${a.seen?ago(a.seen)+' ago':'never'}</span></span>
