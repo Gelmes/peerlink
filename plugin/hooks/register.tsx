@@ -582,22 +582,27 @@ async function deliverOnce($: EngineInterface) {
     wakeAt = undefined
     return
   }
-  const batch = pending
+  let batch = pending
   if (busy) {
     wakeAt = undefined
     if (cfg.inject_while_busy === false) return
     pending = []
+    // Announcements waiting for the next turn come along: prompt.context doesn't run for what's put mid-turn.
+    const heard = notices.splice(0)
+    batch = [...batch, ...heard]
     const res = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: framed(batch) }] } })
     if ('deny' in res && res.deny) {
-      pending = [...batch, ...pending]
+      pending = [...batch.filter(m => !heard.includes(m)), ...pending]
+      notices = [...heard, ...notices]
       return
     }
     acked($, batch)
     turnGiven.push(...batch.map(m => m.id))
     midTurn.push(...batch.filter(m => m.expects_reply && !m.task && !chased.has(m.id)))
     // The model reads the row above, which the person never sees: show each message as a transcript line too.
-    for (const m of batch) $.ui.log(logLine(m))
-    $.ui.toast(`Message from ${batch.map(m => m.from_name).join(', ')}`)
+    const fresh = batch.filter(m => !heard.includes(m))
+    for (const m of fresh) $.ui.log(logLine(m))
+    $.ui.toast(`Message from ${fresh.map(m => m.from_name).join(', ')}`)
     return
   }
   if (limit) {
@@ -644,8 +649,12 @@ async function deliverOnce($: EngineInterface) {
   }
   wakeAt = undefined
   pending = []
+  // Announcements waiting for the next turn ride in this one's prompt: prompt.context doesn't run for a prompt the
+  // plugin submits, so left to it they'd wait for a turn the user starts.
+  const heard = notices.splice(0)
+  batch = [...batch, ...heard]
   busy = true
-  $.ui.toast(`Message from ${batch.map(m => m.from_name).join(', ')}`)
+  $.ui.toast(`Message from ${batch.filter(m => !heard.includes(m)).map(m => m.from_name).join(', ')}`)
   submitted = { batch, at: now }
   const res: any = await $.prompt.submit({ text: framed(batch) }).catch(err => ({ drop: String(err) }))
   if (res && 'drop' in res) {
@@ -655,11 +664,12 @@ async function deliverOnce($: EngineInterface) {
     submitted = undefined
     const put = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: framed(batch) }] } }).catch(() => ({ deny: true }))
     if ('deny' in put && put.deny) {
-      pending = [...batch, ...pending]
+      pending = [...batch.filter(m => !heard.includes(m)), ...pending]
+      notices = [...heard, ...notices]
       return
     }
     acked($, batch)
-    for (const m of batch) $.ui.log(`${logLine(m)}  (couldn't start a turn: read with your next prompt)`)
+    for (const m of batch.filter(m => !heard.includes(m))) $.ui.log(`${logLine(m)}  (couldn't start a turn: read with your next prompt)`)
     $.ui.toast(`Message from ${batch.map(m => m.from_name).join(', ')}, waiting for your next prompt`)
     return
   }

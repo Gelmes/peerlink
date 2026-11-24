@@ -653,6 +653,33 @@ test('deliveries asked for at once, by the wake timer and turns ending, submit a
   expect(woke.filter(t => t.includes('m41')).length).toBe(0)
 })
 
+test("an announcement waiting for the next turn rides in the turn a peer's message wakes, not one later", async ($, on) => {
+  const { clock, woke } = engine(on)
+  mock.session(on)
+  on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
+  const inbox: any[] = []
+  const daemon = fakeDaemon(on, 1, null, inbox, { wake_delay_s: 0 })
+  await $.session.start(START)
+  await settle()
+  inbox.push({ id: 'm60', kind: 'announcement', from: 'lead-id', from_name: 'lead', from_host: 'Mac', text: 'Bench hold lifted.', expects_reply: false, reply_to: null, hops: 0, wake: false })
+  await clock.advance(600000)
+  for (let i = 0; i < 10; i++) await settle()
+  expect(woke).toEqual([])
+  inbox.push({ id: 'm61', from: 'lead-id', from_name: 'lead', from_host: 'Mac', text: 'Flash the hub?', expects_reply: true, reply_to: null, hops: 0, wake: true })
+  await clock.advance(600000)
+  for (let i = 0; i < 20; i++) await settle()
+  expect(woke.length).toBe(1)
+  expect(woke[0]).toContain('m61 · reply expected')
+  expect(woke[0]).toContain('m60 · announcement\nBench hold lifted.')
+  await $.turn.start({ text: woke[0], turnId: 't9' } as any)
+  for (let i = 0; i < 10; i++) await settle()
+  // It was read there, so the next prompt doesn't carry it again.
+  const out: any = await $.prompt.context({ blocks: [] } as any)
+  expect((out.blocks ?? []).find((b: any) => b.name === 'peerlink announcements')).toBeUndefined()
+  expect(daemon.posted.some(p => p.path.endsWith('/ack') && p.body.ids.includes('m60'))).toBe(true)
+})
+
 test('a message answered in the turn it arrived in is not put again', async ($, on) => {
   const { clock, woke } = engine(on)
   mock.session(on)
