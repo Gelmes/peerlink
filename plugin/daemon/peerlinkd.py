@@ -42,12 +42,13 @@ import discordlink  # noqa: E402
 import telegramlink  # noqa: E402
 import slacklink  # noqa: E402
 import agentslink  # noqa: E402
+import clientlink  # noqa: E402
 from cronlib import cron_next, parse_cron  # noqa: E402,F401
 from webui import UI_HTML, UI_DIR, UI_FILES  # noqa: E402
 
 # A fingerprint of the daemon's code: this file and the modules beside it together.
 _h = hashlib.sha256()
-for _name in ("peerlinkd.py", "chatlink.py", "discordlink.py", "telegramlink.py", "slacklink.py", "cronlib.py", "webui.py"):
+for _name in ("peerlinkd.py", "chatlink.py", "discordlink.py", "telegramlink.py", "slacklink.py", "cronlib.py", "webui.py", "clientlink.py"):
     with open(os.path.join(_here, _name), "rb") as _f:
         _h.update(_f.read())
 # The web UI's files (ui/*.html, *.css, *.js) are part of it too.
@@ -243,6 +244,7 @@ key = [""]
 dir_summaries = {}  # cwd -> {summary, name, ts}: what the last agent there was doing
 used_nonces = {}   # nonce -> expiry
 web_sessions = {}  # cookie_id(cookie) -> expiry; kept on disk, so a daemon restart doesn't sign browsers out
+paired = [None]  # clientlink.Clients: apps you paired to act for you (/api/client/*), set up by serve()
 WEB_SESSIONS_PATH = os.path.join(HOME, "web_sessions.json")
 
 
@@ -3011,6 +3013,8 @@ def user_send(sender_rec, word, text, kind, parent_task, expects_reply, hops, op
                "from_host": HOSTNAME, "to": "user", "to_name": USER_NAME, "from_cwd": sender_rec.get("cwd", ""), "to_cwd": "",
                "from_space": space_of(sender_rec)[0], "to_space": "", "text": text[:20000],
                "expects_reply": expects_reply or kind == "task", "reply_to": None, "hops": hops, "status": "delivered", "v": 2}
+        if options:
+            msg["options"] = list(options)  # also in the text above; kept apart for a paired client's buttons
         next_msg[0] += 1
         task = None
         if kind == "task":
@@ -3073,13 +3077,27 @@ def inbox_items():
                  "title": f"Standing rule for {'every space' if r['space'] == '*' else r['space']}",
                  "text": f"{r['text']}\n\nApproving it: every agent in {'every space' if r['space'] == '*' else r['space'] + ' and the spaces inside it'} gets it in its instructions, and keeps it after a context clear."}
                 for r in rules.values() if r["status"] == "pending"]
+    if paired[0]:
+        out += [{"kind": "approval", "id": p["id"], "who": p["name"], "since": p["created"], "pairing": True,
+                 "title": f"Pair the app \"{p['name']}\" (code {p['code']})",
+                 "text": f"An app on this machine asks to act for you: read your Inbox, agents, tasks and messages, answer and "
+                         f"approve in your name, and send messages. Approve only if it shows the code {p['code']}."}
+                for p in paired[0].pending()]
     order = {"approval": 0, "task": 1, "question": 2, "feedback": 3}
     return sorted(out, key=lambda x: (order[x["kind"]], x["since"]))
 
 
-def inbox_act(body, discord_from=None):
-    """Done or failed for your task, an answer or dismissal for a question, accept or dismiss for feedback."""
+def inbox_act(body, discord_from=None, client=None):
+    """Done or failed for your task, an answer or dismissal for a question, accept or dismiss for feedback. client is
+    the paired app answering for you, by name; None for your browser."""
     kind, iid, action, text = body.get("kind"), body.get("id", ""), body.get("action", ""), (body.get("text") or "").strip()
+    if kind == "approval" and paired[0] and paired[0].is_pending(iid):
+        # Who may act for you is yours alone, from your browser: never a chat channel or another paired app.
+        if discord_from or client:
+            return 403, {"error": "a pairing is approved only in the peerlink web UI"}
+        if action not in ("approve", "deny"):
+            return 400, {"error": "a pairing is approved or denied"}
+        return paired[0].decide(iid, action == "approve", "the web UI")
     if kind == "task":
         if action not in ("done", "failed"):
             return 400, {"error": "a task is done or failed"}
@@ -3094,7 +3112,7 @@ def inbox_act(body, discord_from=None):
         if action not in ("approve", "deny"):
             return 400, {"error": "a request to start an agent is approved or denied"}
         decide = decide_schedule if iid in schedules else decide_rule if iid in rules else decide_spawn
-        return decide(iid, action == "approve", chatlink.name(discord_from["channel_id"]) if discord_from else "the web UI")
+        return decide(iid, action == "approve", chatlink.name(discord_from["channel_id"]) if discord_from else f"the app {client}" if client else "the web UI")
     if kind == "feedback":
         if action not in ("accepted", "dismissed"):
             return 400, {"error": "feedback is accepted or dismissed"}
@@ -3116,7 +3134,7 @@ def inbox_act(body, discord_from=None):
                 msg = {"from": f"discord:{d['channel_id']}", "from_name": f"{d['author']} on {chatlink.name(d['channel_id'])}", "from_host": "discord",
                        "discord": {"channel_id": d["channel_id"], "message_id": d["message_id"]}}
             else:
-                msg = {"from": "user", "from_name": f"{USER_NAME} (web UI)", "from_host": HOSTNAME}
+                msg = {"from": "user", "from_name": f"{USER_NAME} ({client or 'web UI'})", "from_host": HOSTNAME}
             msg.update({"id": f"m{next_msg[0]}", "ts": time.time(), "from_cwd": "", "to_cwd": m.get("from_cwd", ""),
                         "from_space": "", "to_space": m.get("from_space", ""), "text": text[:20000], "expects_reply": False,
                         "reply_to": iid, "hops": 0, "status": "queued", "v": 2})
@@ -3126,6 +3144,79 @@ def inbox_act(body, discord_from=None):
         close_buttons(m)
         return 200, {"id": msg["id"], "to": msg["to_name"], "waiting": not agent}
     return 400, {"error": "kind is approval, task, question or feedback"}
+
+
+def to_you(m):
+    """A message addressed to you: to your Inbox ("user") or a chat channel of yours, not the Agents channel's clients."""
+    to = str(m.get("to") or "")
+    return to == "user" or (to.startswith("discord:") and not to.startswith("discord:agents:"))
+
+
+def msg_num(mid):
+    try:
+        return int(str(mid)[1:])
+    except ValueError:
+        return -1
+
+
+def user_feed(after="", limit=200):
+    """Every message to you, oldest first, each saying whether it needs your answer. after: a message id (or its
+    number); only newer ones come back. Also the ids still waiting on you, so a client can settle older ones."""
+    open_questions = {i["id"] for i in inbox_items() if i["kind"] == "question"}
+    floor = msg_num(after if str(after).startswith("m") else f"m{after}") if after else -1
+    with lock:
+        answers = {}
+        for m in messages:
+            if m.get("reply_to") and (m.get("from") == "user" or str(m.get("from", "")).startswith("discord:")):
+                answers.setdefault(m["reply_to"], m["id"])
+        out = []
+        for m in messages:
+            if not to_you(m) or msg_num(m["id"]) <= floor:
+                continue
+            t = tasks.get(m.get("task") or "") if m.get("task") else None
+            if t is not None:
+                kind, needs = "task", t.get("user", False) and t["status"] in TASK_OPEN
+                state = t["status"]
+            elif m.get("expects_reply"):
+                kind, needs = "question", m["id"] in open_questions
+                # settled: answered on Discord by writing in the channel, or too old for the Inbox (3 days)
+                state = ("dismissed" if m.get("inbox_done") else "open" if needs else
+                         "answered" if m["id"] in answers else "settled")
+            else:
+                kind, needs = "info", False
+                state = "dismissed" if m.get("inbox_done") else "read" if m.get("read") else "unread"
+            out.append({"id": m["id"], "ts": m["ts"], "from": m.get("from", ""), "from_name": m.get("from_name", ""),
+                        "from_cwd": m.get("from_cwd", ""), "from_space": m.get("from_space", ""), "to": m.get("to", ""),
+                        "text": m.get("text", ""), "options": list(m.get("options") or []), "files": list(m.get("files") or []),
+                        "reply_to": m.get("reply_to"), "kind": kind, "needs_answer": bool(needs), "state": state,
+                        "task": m.get("task") or "", "about_task": m.get("about_task", ""), "answer": answers.get(m["id"], ""),
+                        "read": bool(m.get("read")), "default": m.get("default", ""), "default_at": m.get("default_at", 0)})
+    waiting = sorted({x["id"] for x in out if x["needs_answer"]} | open_questions, key=msg_num)
+    out = out[-max(1, min(int(limit or 200), 500)):]
+    return {"messages": out, "cursor": out[-1]["id"] if out else (after or ""), "waiting": waiting}
+
+
+def client_inbox():
+    """The Inbox as a paired app sees it: everything but pairing requests, which are yours to answer in the browser."""
+    return [i for i in inbox_items() if not i.get("pairing")]
+
+
+def mark_message(mid, what):
+    """A message to you marked read, or dismissed (it leaves the Inbox; a question's buttons close)."""
+    if what == "dismiss":
+        with lock:
+            m = next((x for x in messages if x["id"] == mid), None)
+            asks = m is not None and m.get("expects_reply") and not m.get("task")
+        if asks:
+            return inbox_act({"kind": "question", "id": mid, "action": "dismiss"})
+    with lock:
+        m = next((x for x in messages if x["id"] == mid and to_you(x)), None)
+        if m is None:
+            return 404, {"error": f"no message {mid} to you"}
+        change = {"read": True} if what == "read" else {"read": True, "inbox_done": True}
+        m.update(change)
+        append_log({"id": mid, **change})
+    return 200, {"ok": True, "id": mid}
 
 
 def close_task_buttons(t):
@@ -3484,8 +3575,9 @@ def hop_limit(parent):
     return config["max_hops"], ""
 
 
-def web_send(body):
-    """A message or task from you in the web UI, to an agent (name or id) or a space's lead ("space:<name>")."""
+def web_send(body, via="web UI"):
+    """A message or task from you in the web UI (or a paired client, via its name), to an agent (name or id) or a
+    space's lead ("space:<name>")."""
     to, text = str(body.get("to") or "").strip(), str(body.get("text") or "").strip()
     kind = "task" if body.get("kind") == "task" else "message"
     if not to or not text:
@@ -3498,7 +3590,7 @@ def web_send(body):
             target, err = resolve(to)
         if err or target is None:
             return 404, {"error": err or f"no live agent '{to}'"}
-        msg = {"id": f"m{next_msg[0]}", "ts": time.time(), "from": "user", "from_name": f"{USER_NAME} (web UI)", "from_host": HOSTNAME,
+        msg = {"id": f"m{next_msg[0]}", "ts": time.time(), "from": "user", "from_name": f"{USER_NAME} ({via})", "from_host": HOSTNAME,
                "from_cwd": "", "from_space": "", "to": target["id"], "to_name": display_name(target) if target["id"] in sessions else target["name"],
                "to_cwd": target.get("cwd", ""), "to_space": space_of(target)[0] if target["id"] in sessions else "",
                "text": text[:20000], "expects_reply": kind == "task", "reply_to": None, "hops": 0, "status": "queued", "v": 2}
@@ -3507,7 +3599,7 @@ def web_send(body):
             new_task(msg, {"id": "user", "name": msg["from_name"], "cwd": ""})
         inboxes.setdefault(target["id"], []).append(msg)
         record(msg)
-    log("web", msg["id"], "->", msg["to_name"], kind)
+    log("web" if via == "web UI" else via, msg["id"], "->", msg["to_name"], kind)
     return 200, {"id": msg["id"], "to": msg["to_name"], "task": msg.get("task")}
 
 
@@ -6140,6 +6232,111 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 
+    def client_route(self, method, rest, q):
+        """/api/client/*: an app you paired acting for you (clientlink.py). It pairs with POST register and then
+        sends Authorization: Bearer <token>. Reads are free; every write is in clients/audit.jsonl."""
+        reg = paired[0]
+        if reg is None:
+            return self.reply(503, {"error": "starting up"})
+        if rest == ["register"] and method == "POST":
+            return self.reply(*reg.register(self.body().get("name"), self.client_address[0]))
+        auth = self.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+        name, rec = reg.who(token)
+        if rec is None:
+            return self.reply(401, {"error": "unknown token: pair first with POST /api/client/register"})
+        status = "pending" if rec.get("pending") else "active" if rec.get("enabled", True) else "off"
+        if rest == ["me"] and method == "GET":
+            return self.reply(200, {"name": name, "status": status, **({"code": rec["code"]} if status == "pending" else {})})
+        if status == "pending":
+            return self.reply(403, {"error": f"not approved yet: approve the pairing (code {rec['code']}) in the peerlink web UI's Inbox", "status": status})
+        if status == "off":
+            return self.reply(403, {"error": "this app is switched off in the peerlink web UI (Setup, Controls)", "status": status})
+        reg.used(name)
+
+        def wrote(out, call):
+            reg.audit(client=name, call=call, code=out[0])
+            return self.reply(*out)
+
+        b = self.body() if method in ("POST", "PUT") else {}
+        if rest == ["inbox"] and method == "GET":
+            return self.reply(200, {"items": client_inbox(), "user": USER_NAME})
+        if rest == ["inbox"] and method == "POST":
+            return wrote(inbox_act(b, client=name), f"inbox {b.get('kind', '')} {b.get('id', '')} {b.get('action', '')}")
+        if rest == ["messages"] and method == "GET":
+            return self.reply(200, user_feed(q.get("after", [""])[0], q.get("limit", ["200"])[0]))
+        if len(rest) == 3 and rest[0] == "messages" and rest[2] in ("read", "dismiss") and method == "POST":
+            return wrote(mark_message(rest[1], rest[2]), f"message {rest[1]} {rest[2]}")
+        if rest == ["send"] and method == "POST":
+            return wrote(web_send(b, via=name), f"send to {b.get('to', '')} {b.get('kind', 'message')}")
+        if rest == ["peers"] and method == "GET":
+            return self.reply(200, {"peers": local_peers()})
+        if rest == ["tasks"] and method == "GET":
+            with lock:
+                return self.reply(200, {"tasks": sorted(tasks.values(), key=lambda t: -t["created"])[:500]})
+        if len(rest) == 2 and rest[0] == "tasks" and method == "GET":
+            return self.reply(*task_view(rest[1], None))
+        if len(rest) == 3 and rest[0] == "tasks" and rest[2] == "note" and method == "POST":
+            return wrote(user_task_note(rest[1], b), f"task {rest[1]} note")
+        if rest == ["snapshot"] and method == "GET":
+            return self.reply(200, snapshot())
+        if rest == ["stream"] and method == "GET":
+            return self.client_stream(token, q)
+        return self.reply(404, {"error": "not found"})
+
+    def client_stream(self, token, q):
+        """Server-sent events for a paired app, checked each second: `message` for each new message to you (its id is
+        the event id, so a reconnect with Last-Event-ID, or ?after=<id>, catches up), `update` when one's state
+        changes (answered, dismissed, read, done), `inbox` with every Inbox item whenever that list changes, and a
+        comment every 15 s. Ends when the app is unpaired or switched off."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        after = str(self.headers.get("Last-Event-ID") or q.get("after", [""])[0]).strip()
+        if after and not after.startswith("m"):
+            after = "m" + after
+        seen, last_inbox, quiet, first = {}, None, 0, True
+
+        def emit(event, data, eid=None):
+            self.wfile.write(((f"id: {eid}\n" if eid else "") + f"event: {event}\ndata: {json.dumps(data)}\n\n").encode())
+
+        try:
+            while True:
+                _, rec = paired[0].who(token)
+                if rec is None or rec.get("pending") or not rec.get("enabled", True):
+                    return
+                sent = False
+                feed = user_feed(limit=500)["messages"]
+                floor = msg_num(after) if after else (msg_num(feed[-1]["id"]) if feed and first else -1)
+                for m in feed:
+                    key = (m["state"], m["needs_answer"], m["read"], m["answer"])
+                    if m["id"] not in seen and msg_num(m["id"]) > floor and not (first and not after):
+                        emit("message", m, m["id"])
+                        sent = True
+                    elif m["id"] in seen and seen[m["id"]] != key:
+                        emit("update", m)
+                        sent = True
+                    seen[m["id"]] = key
+                if feed:
+                    after = max(after or "m0", feed[-1]["id"], key=msg_num)
+                first = False
+                items = client_inbox()
+                shape = json.dumps([(i["kind"], i["id"]) for i in items])
+                if shape != last_inbox:
+                    emit("inbox", {"items": items})
+                    last_inbox, sent = shape, True
+                if sent:
+                    quiet = 0
+                elif quiet >= 15:
+                    self.wfile.write(b": ping\n\n")
+                    quiet = 0
+                self.wfile.flush()
+                quiet += 1
+                time.sleep(1)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
         if not n:
@@ -6211,6 +6408,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.page(403, "Link expired", "That link has expired or was already used. Run <code>/peerlink web</code> in Claude Code, or <code>peerlink web</code> in a shell, for a new one.")
             attrs = f"{COOKIE}={cookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age={WEB_SESSION_TTL_S}"
             return self.reply(302, "", "text/plain", {"Set-Cookie": attrs, "Location": "/"})
+
+        # A paired app on this machine (clientlink.py): its own token, never the key or a browser's cookie.
+        if rest and rest[0] == "client" and self.is_local() and not self.via_remote:
+            return self.client_route(method, rest[1:], q)
 
         browser = self.is_local() and self.web_session()
         if self.is_local() and not self.via_remote and not (self.key_ok() or browser):
@@ -6724,6 +6925,21 @@ class Handler(BaseHTTPRequestHandler):
             if method != "GET" and (not browser or self.key_ok()):
                 return self.reply(403, {"error": "Telegram is set up from the web UI"})
             return self.telegram_api(rest[1:], method)
+        if rest and rest[0] == "clients" and paired[0]:
+            # Apps paired to act for you. Pairing one is approved in the Inbox; switching one on is yours, from the
+            # browser. Switching one off or removing it only takes authority away, so the key may too.
+            web = bool(browser) and not self.key_ok()
+            via = "the web UI" if web else "key"
+            if rest == ["clients"] and method == "GET":
+                return self.reply(200, paired[0].view())
+            if len(rest) == 2 and method == "PUT":
+                on = bool(self.body().get("enabled"))
+                if on and not web:
+                    return self.reply(403, {"error": "a paired app is switched on only from the web UI"})
+                return self.reply(*paired[0].set_enabled(rest[1], on, via))
+            if len(rest) == 2 and method == "DELETE":
+                return self.reply(*paired[0].remove(rest[1], via))
+            return self.reply(404, {"error": "not found"})
         if rest and rest[0] == "agentchannel":
             # Clients (who) may be added and revoked by a caller with the key, the way your services agent keeps their
             # tokens, and the channel switched off or on; its port and where new clients land (default_to) are yours,
@@ -6872,6 +7088,7 @@ def serve():
     load_config()
     load_key()
     load_web_sessions()
+    paired[0] = clientlink.Clients(HOME, log)
     load_messages()
     load_tasks()
     load_feedback()

@@ -233,6 +233,28 @@ An AI agent that isn't on this machine, any MCP client (Grok, another company's 
   - **One message, one agent.** An approval counts only on the message it was stamped on, and only for the agent that message went to (or a later session of that agent). Agents confirm one with `check_approval(id, message)`. The same `daN` copied into another message, for another action or another agent, is refused.
   - **Never-delegate list.** Clients registered through `/register` are never delegable. To rule out others, list them in `~/.peerlink/never_delegate.txt`, one name or shell pattern a line (`grok-pat`, `*-alex*`), with `#` for notes. It stays on your machine. At every load, and whenever a client is added, the daemon puts each client the file names on the list, clears any grant it had, and writes an `admin: never-delegate` line to the audit log. The web UI shows the list read-only. Only editing that file changes it.
 
+## Paired apps (apps that act for you)
+
+An app on this machine, such as a companion app for your phone, can do what you do in the web UI: read your Inbox, agents, tasks and every message to you, answer questions, mark tasks done, approve or deny requests, send messages and add task notes, all in your name. It reaches the daemon on 127.0.0.1 only, with its own token, never the key or a browser's cookie.
+
+- **Pairing.** The app calls `POST /api/client/register {"name": "phone"}` with no credentials. It gets back a `token` and a six-character `code`, and shows you the code. The request waits in your Inbox as *Pair the app "phone" (code …)*. Approve it there, in your browser, only if the codes match. Neither an agent holding the key, nor a chat channel, nor another paired app can approve a pairing. Pending requests expire after a day, and at most 3 wait at once.
+- **Calls.** Send `Authorization: Bearer <token>` and the usual `Host: 127.0.0.1:<port>`. `GET /api/client/me` says `pending`, `active` or `off`. Everything else answers 403 until you approve the pairing.
+
+| Call | What |
+|---|---|
+| `GET /api/client/inbox` | what waits on you, as in the web UI (pairing requests left out) |
+| `POST /api/client/inbox` | `{kind, id, action, text}`: a question `reply` or `dismiss`, a task `done` or `failed`, an approval `approve` or `deny` |
+| `GET /api/client/messages?after=<id>&limit=<n>` | every message to you, oldest first: `kind` (`question`, `task` or `info`), `needs_answer`, `state`, `options`, `answer`. Also `cursor` and `waiting`, the ids still waiting on you |
+| `POST /api/client/messages/<id>/read` or `/dismiss` | mark a message read, or dismiss it (a question leaves the Inbox) |
+| `GET /api/client/stream` | server-sent events: `message` per new message (its id is the event id, so `Last-Event-ID` or `?after=` catches up), `update` when one's state changes, `inbox` when the Inbox changes |
+| `POST /api/client/send` | `{to, text, kind}`: a message or task from you, as *you (phone)* |
+| `GET /api/client/peers`, `/tasks`, `/tasks/<id>`, `/snapshot` | the agents, the tasks, one task's record, everything the web UI shows |
+| `POST /api/client/tasks/<id>/note` | `{text}`: your note on a task |
+
+- **States.** A question's state is `open`, `answered`, `dismissed`, or `settled` (answered in its chat channel, or more than 3 days old). An info message's state is `unread`, `read` or `dismissed`. A task message's state is its task's status.
+- **Yours to change.** Setup › Controls › Paired apps lists every app, with its own switch and Remove. Only your browser switches an app on. Switching one off or removing it only takes authority away, so the key may do that too (`PUT /api/clients/<name> {"enabled": false}`, `DELETE /api/clients/<name>`).
+- **Kept.** `~/.peerlink/clients.json` holds each app's name, the sha256 of its token, its switch, and when it was paired and last used. Every write an app makes, and every pairing change, is a line in `~/.peerlink/clients/audit.jsonl`: time, app, call and result, never a token or message text.
+
 ## Starting and ending agents
 
 **Starting:** when work belongs in a folder no agent runs in, an agent can call `request_spawn` with the folder, why, and a first prompt. Nothing starts until you approve it, either in the Inbox (**Approve and start it**) or with the **Approve** button on Discord. `/inbox` then `1 approve` works too. Only you can approve: never an agent, never a bot.
@@ -488,6 +510,8 @@ plugin/daemon/slacklink.py        the Slack app: Socket Mode, buttons, the /peer
 plugin/daemon/test_slack.py       tests for the Slack app, against a fake Web API and websocket
 plugin/daemon/agentslink.py       the Agents channel: outside agents over MCP, two tools, per-client tokens
 plugin/daemon/test_agents.py      its tests
+plugin/daemon/clientlink.py       paired apps: apps on this machine that act for you, per-app tokens
+plugin/daemon/test_clients.py     their tests
 plugin/daemon/peerlink_mcp.py     an MCP endpoint for clients outside Claude Code
 plugin/daemon/test_peerlink_mcp.py  its tests (python3 -m unittest)
 ```

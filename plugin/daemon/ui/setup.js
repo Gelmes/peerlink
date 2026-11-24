@@ -8,7 +8,7 @@ const SUB={spaces:'Who leads each space, and which space it sits inside',rules:'
   channels:'Talk to your agents from Discord, Telegram, Slack or other agents',settings:'Changes reach every agent within a few seconds',
   controls:'The daemon, its key and the browsers signed in',feedback:'Bugs and ideas agents report about peerlink'};
 // Page state: the section shown, data not in the snapshot (rules, channels), the feedback filters, the open sheet.
-const S={sec:null,rules:[],rulesAt:0,ch:{d:null,g:null,t:null,s:null,a:null,at:0,sig:''},
+const S={sec:null,apps:null,rules:[],rulesAt:0,ch:{d:null,g:null,t:null,s:null,a:null,at:0,sig:''},
   fb:{st:PL.pref('setup.fbst','needs'),ty:PL.pref('setup.fbty','')},sheet:null,live:null,dgPick:{}};
 const enc=encodeURIComponent,C=()=>PL.state?.cfg||cfg;
 const ACT={},TOG={};  // click handlers by data-su name, switch handlers by data-su-tog name
@@ -52,6 +52,7 @@ function renderSetup(st,route){const known=!route.id||SECS.some(([k])=>k===route
   if(sec!==S.sec){const was=S.sec;S.sec=sec;
     if(sec==='channels'||sec==='')chLoad(true).catch(()=>{});
     if(sec==='rules'||sec==='')loadRules().catch(()=>{});
+    if(sec==='controls')loadApps().catch(()=>{});
     if(was!==null)scrollTo(0,0)}
   document.querySelectorAll('#page-setup .su-sec').forEach(d=>d.hidden=d.dataset.sec!==sec);
   PL.paint($('#su-rail'),rail(st));head(st);
@@ -446,10 +447,24 @@ function renderControls(st){const s=st.status;
     +row({icon:'key',title:'Key',sub:'Agents and sign-in links use it',value:`<span class="mono su-ell">${esc(keyPath(st))}</span>`})
     +row({icon:'agents',title:'Browsers',sub:'Sign-in links work once and expire after 60 s',value:esc(s.browsers+' signed in')})
     +row({act:'logout',icon:'signout',title:'Sign out of this browser',sub:'Run /peerlink web in any agent to sign in again',chev:false}))}
+    ${card('Paired apps',appRows())}
     ${card('Careful',row({act:'restart',icon:'controls',title:'Restart the daemon',sub:'Agents reconnect by themselves. Queued messages are kept.',chev:false,cls:'danger'})
       +row({act:'logoutall',icon:'agents',title:'Sign out every browser',sub:'This one included',chev:false,cls:'danger'})
       +row({act:'rotate',icon:'key',title:'Rotate the key',sub:'Signs out every browser; agents pick up the new key by themselves',chev:false,cls:'danger'})
       +row({act:'clean',icon:'trash',title:'Start clean',sub:'Clear spaces, offline agents, history, tasks or schedules. Backed up first.',cls:'danger'}))}</div>`)}
+// Apps on this machine paired to act for you (a phone companion): each pairs once from the Inbox, with its own switch.
+async function loadApps(){const r=await api('/api/clients');if(!r||r.error)return;
+  const had=JSON.stringify(S.apps);S.apps=r;if(had!==JSON.stringify(S.apps))PL.render()}
+const appRows=()=>{const a=S.apps;if(!a)return row({icon:'agents',title:'Paired apps',sub:'Loading…'});
+  const pend=(a.pending||[]).map(p=>row({href:'#inbox',icon:'alert',title:esc(p.name),sub:`Waiting for you in the Inbox · code <span class="mono">${esc(p.code)}</span>`}));
+  const list=(a.clients||[]).map(c=>`<div class="row"><span class="row-main"><span class="row-t">${esc(c.name)}</span>
+    <span class="row-s">paired ${PL.ago(c.paired)} ago · ${c.last_used?`last used ${PL.ago(c.last_used)} ago`:'not used yet'} · <button type="button" class="su-link" data-su="appdel" data-arg="${esc(c.name)}">Remove</button></span></span>
+    <span class="row-v">${sw(c.enabled,`${c.name} on`,`data-su-tog="app" data-arg="${esc(c.name)}"`)}</span></div>`);
+  return [...pend,...list].join('')||row({icon:'agents',title:'No paired apps',sub:'An app on this machine pairs with POST /api/client/register; you approve it in the Inbox. It can then answer, approve and send in your name.'})};
+TOG.app=async(n,on)=>{const set=async v=>{const r=await PL.put('/api/clients/'+enc(n),{enabled:v});if(r.error)PL.toast(r.error,{kind:'bad'});await loadApps();return !r.error};
+  return await set(on)&&!!PL.toast(on?`${n} can act for you again`:`${n} is off: it can no longer act for you`,{undo:()=>set(!on)})};
+ACT.appdel=async n=>{if(!await ask(`Remove ${n}? Its token stops working; to use it again it pairs again.`,{ok:'Remove'}))return;
+  const r=await PL.del('/api/clients/'+enc(n));if(r.error)tell(r.error);else PL.toast(`${n} removed`);await loadApps()};
 ACT.logout=async()=>{await post('/api/web/logout');location.reload()};
 ACT.logoutall=async()=>{if(!await ask('Sign out every browser, including this one?'))return;await post('/api/web/logout',{all:true});location.reload()};
 ACT.rotate=async()=>{if(!await ask('Rotate the key? Every browser is signed out; agents pick up the new key by themselves.'))return;await post('/api/key/rotate');location.reload()};
@@ -529,5 +544,6 @@ document.addEventListener('change',e=>{const t=e.target.closest?.('[data-su-pick
 loadRules().catch(()=>{});
 setInterval(()=>{if(document.hidden)return;const on=PL.route.page==='setup',sec=on?S.sec:null,now=Date.now();
   if(now-S.rulesAt>(sec==='rules'?4000:sec===''?15000:60000))loadRules().catch(()=>{});
-  if(sec==='channels'||(sec===''&&now-S.ch.at>20000))chLoad().catch(()=>{})},5000);
+  if(sec==='channels'||(sec===''&&now-S.ch.at>20000))chLoad().catch(()=>{});
+  if(sec==='controls')loadApps().catch(()=>{})},5000);
 })();

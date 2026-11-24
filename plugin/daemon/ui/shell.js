@@ -385,8 +385,8 @@ document.addEventListener('change',async e=>{const t=e.target;
 // with data-itext for a one-tap answer (a question's options in Messages, a schedule's Approve on Schedules).
 // What an item is, from its kind and its id: t task, m question, c schedule, s start request, r rule, i feedback.
 const ITYPE={task:{label:'Task for you',badge:'info'},question:{label:'Question',badge:'warn'},schedule:{label:'Schedule',badge:'acc'},
-  spawn:{label:'New agent',badge:'acc'},rule:{label:'Rule',badge:'acc'},feedback:{label:'Feedback',badge:'mut'}};
-PL.itemType=i=>i.kind!=='approval'?i.kind:/^c\d+$/.test(i.id)?'schedule':/^r\d+$/.test(i.id)?'rule':'spawn';
+  spawn:{label:'New agent',badge:'acc'},rule:{label:'Rule',badge:'acc'},pairing:{label:'Pair an app',badge:'warn'},feedback:{label:'Feedback',badge:'mut'}};
+PL.itemType=i=>i.kind!=='approval'?i.kind:/^c\d+$/.test(i.id)?'schedule':/^r\d+$/.test(i.id)?'rule':/^pc\d+$/.test(i.id)?'pairing':'spawn';
 PL.itemLabel=i=>ITYPE[PL.itemType(i)]?.label||i.kind;
 // Items answered here leave every list at once; dropped from this set when the daemon's list no longer has them,
 // or on Undo. PL.waiting(st) is the inbox less those.
@@ -431,7 +431,7 @@ PL.inboxCard=(i,{who:showWho=true}={})=>{
     acts=`<form class="icard-line" data-iform="done"><input data-itext-in name="text" placeholder="Note for ${esc(who)} (optional)" aria-label="Note for ${esc(who)}" autocomplete="off" enterkeyhint="done"></form>`
       +`<div class="icard-acts">${btn('done','Done','btn-solid')}${btn('failed','Couldn’t do it')}</div>`}
   else if(i.kind==='approval'){body=t==='schedule'?ibody(i.text,''):ibody(i.text,i.title);
-    acts=`<div class="icard-acts">${btn('approve',t==='spawn'?'Approve and start':t==='rule'?'Approve rule':'Approve','btn-acc')}${btn('deny','Deny')}</div>`}
+    acts=`<div class="icard-acts">${btn('approve',t==='spawn'?'Approve and start':t==='rule'?'Approve rule':t==='pairing'?'Pair it':'Approve','btn-acc')}${btn('deny','Deny')}</div>`}
   else{body=ibody(i.text,i.title);
     acts=`<div class="icard-acts">${btn('accepted','Accept','btn-out')}${btn('dismissed','Dismiss')}</div>`}
   const badge=PL.badge(ty.badge,t==='feedback'&&i.type?`${ty.label} · ${i.type}`:ty.label);
@@ -446,6 +446,8 @@ async function answer(box,action,text){
   if(action==='reply'&&!text.trim()){inp?.focus();return}
   // Approving a start request starts a Claude Code session: asked first, as the terminal does.
   if(kind==='approval'&&action==='approve'&&PL.itemType({kind,id})==='spawn'&&!await ask('Start a new Claude Code session in that folder?',{ok:'Start'}))return;
+  // Pairing lets an app answer, approve and send in your name: asked first, with the code to compare.
+  if(kind==='approval'&&action==='approve'&&PL.itemType({kind,id})==='pairing'&&!await ask(`Let ${who} act for you? It can answer, approve and send messages in your name. Pair it only if the app shows the same code.`,{ok:'Pair it'}))return;
   const ctl=[...box.querySelectorAll('button,input')];ctl.forEach(b=>b.disabled=true);
   let r;try{r=await post('/api/inbox',{kind,id,action,text})}catch(e){r={error:String(e.message||e)}}
   if(r.error){ctl.forEach(b=>b.disabled=false);PL.toast(r.error,{kind:'bad'});return}

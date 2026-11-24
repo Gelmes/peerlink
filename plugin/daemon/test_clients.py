@@ -1,0 +1,184 @@
+"""Paired apps (clientlink.py): an app on this machine pairs once, you approve it in the browser, and it then acts for
+you through /api/client/* with its own token. Each test runs the real daemon (rig.py).
+Run: python3 -m unittest discover -s plugin/daemon"""
+import json
+import os
+import sys
+import unittest
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from rig import Rig  # noqa: E402
+
+
+class ClientTest(unittest.TestCase):
+    def setUp(self):
+        self.rig = Rig()
+        self.rig.__enter__()
+        self.addCleanup(self.rig.__exit__, None, None, None)
+
+    def app(self, method, path, token=None, body=None, headers=None):
+        h = {"Host": f"127.0.0.1:{self.rig.port}", "Content-Type": "application/json", **(headers or {})}
+        if token:
+            h["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(f"http://127.0.0.1:{self.rig.port}/api/client{path}", method=method, headers=h,
+                                     data=None if body is None else json.dumps(body).encode())
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read() or b"{}")
+
+    def pair(self, name="phone"):
+        code, out = self.app("POST", "/register", body={"name": name})
+        self.assertEqual(code, 200, out)
+        item = next(i for i in self.rig.user("GET", "/api/inbox")["items"] if i["id"] == out["id"])
+        self.assertIn(out["code"], item["title"])
+        self.rig.user("POST", "/api/inbox", {"kind": "approval", "id": out["id"], "action": "approve"})
+        return out["token"]
+
+    def feed(self, token, after=""):
+        code, out = self.app("GET", "/messages" + (f"?after={after}" if after else ""), token)
+        self.assertEqual(code, 200, out)
+        return out
+
+    def audit(self):
+        with open(os.path.join(self.rig.home, "clients", "audit.jsonl")) as f:
+            return [json.loads(x) for x in f]
+
+    def test_a_token_works_only_after_you_approve_the_pairing_in_the_browser(self):
+        code, out = self.app("POST", "/register", body={"name": "phone"})
+        self.assertEqual(code, 200, out)
+        token = out["token"]
+        self.assertEqual(self.app("GET", "/me", token)[1], {"name": "phone", "status": "pending", "code": out["code"]})
+        self.assertEqual(self.app("GET", "/inbox", token)[0], 403)
+        # An agent with the key can't approve it: the Inbox is answered from the browser.
+        self.assertEqual(self.rig.call("POST", "/api/inbox", {"kind": "approval", "id": out["id"], "action": "approve"})[0], 403)
+        self.rig.user("POST", "/api/inbox", {"kind": "approval", "id": out["id"], "action": "approve"})
+        self.assertEqual(self.app("GET", "/me", token)[1]["status"], "active")
+        self.assertEqual(self.app("GET", "/inbox", token)[0], 200)
+        # The token itself is never kept, nor written to the audit log.
+        with open(os.path.join(self.rig.home, "clients.json")) as f:
+            self.assertNotIn(token, f.read())
+        with open(os.path.join(self.rig.home, "clients", "audit.jsonl")) as f:
+            self.assertNotIn(token, f.read())
+
+    def test_without_a_known_token_nothing_is_served(self):
+        self.assertEqual(self.app("GET", "/inbox")[0], 401)
+        self.assertEqual(self.app("GET", "/inbox", "plc_nope")[0], 401)
+        # The key isn't a client token either.
+        self.assertEqual(self.app("GET", "/inbox", self.rig.key)[0], 401)
+
+    def test_a_paired_app_cannot_approve_another_pairing_and_does_not_see_it(self):
+        token = self.pair("phone")
+        _, other = self.app("POST", "/register", body={"name": "tablet"})
+        _, inbox = self.app("GET", "/inbox", token)
+        self.assertNotIn(other["id"], [i["id"] for i in inbox["items"]])
+        code, out = self.app("POST", "/inbox", token, {"kind": "approval", "id": other["id"], "action": "approve"})
+        self.assertEqual(code, 403, out)
+        self.assertEqual(self.app("GET", "/me", other["token"])[1]["status"], "pending")
+
+    def test_every_message_to_you_comes_with_whether_it_needs_an_answer(self):
+        token = self.pair()
+        a = self.rig.agent("builder")
+        fyi = a.send(to="user", text="Build finished.")["id"]
+        ask = a.send(to="user", text="Ship it?", expects_reply=True, options=["Ship", "Hold"])["id"]
+        task = a.send(to="user", text="Plug in the board", kind="task")
+        out = self.feed(token)
+        by = {m["id"]: m for m in out["messages"]}
+        self.assertEqual((by[fyi]["kind"], by[fyi]["needs_answer"], by[fyi]["state"]), ("info", False, "unread"))
+        self.assertEqual((by[ask]["kind"], by[ask]["needs_answer"], by[ask]["state"]), ("question", True, "open"))
+        self.assertEqual(by[ask]["options"], ["Ship", "Hold"])
+        self.assertEqual((by[task["id"]]["kind"], by[task["id"]]["task"], by[task["id"]]["needs_answer"]), ("task", task["task"], True))
+        self.assertEqual(set(out["waiting"]), {ask, task["id"]})
+        # Only what came after a cursor
+        later = a.send(to="user", text="One more thing.")["id"]
+        self.assertEqual([m["id"] for m in self.feed(token, after=out["cursor"])["messages"]], [later])
+
+        # Answering the question in your name: it reaches the agent and the feed shows it answered.
+        code, res = self.app("POST", "/inbox", token, {"kind": "question", "id": ask, "action": "reply", "text": "Ship"})
+        self.assertEqual(code, 200, res)
+        got = a.expect("Ship")
+        self.assertEqual(got["from_name"].split(" (")[1], "phone)")
+        m = next(x for x in self.feed(token)["messages"] if x["id"] == ask)
+        self.assertEqual((m["needs_answer"], m["state"], m["answer"]), (False, "answered", res["id"]))
+
+        # An FYI read, then dismissed
+        self.assertEqual(self.app("POST", f"/messages/{fyi}/read", token)[0], 200)
+        self.assertEqual(next(x for x in self.feed(token)["messages"] if x["id"] == fyi)["state"], "read")
+        self.assertEqual(self.app("POST", f"/messages/{fyi}/dismiss", token)[0], 200)
+        self.assertEqual(next(x for x in self.feed(token)["messages"] if x["id"] == fyi)["state"], "dismissed")
+
+        # The task, done from the app
+        self.assertEqual(self.app("POST", "/inbox", token, {"kind": "task", "id": task["task"], "action": "done", "text": "plugged"})[0], 200)
+        m = next(x for x in self.feed(token)["messages"] if x["id"] == task["id"])
+        self.assertEqual((m["needs_answer"], m["state"]), (False, "done"))
+
+        calls = [e.get("call") for e in self.audit() if e.get("client") == "phone"]
+        self.assertIn(f"inbox question {ask} reply", calls)
+        self.assertIn(f"message {fyi} read", calls)
+        self.assertFalse(any("Ship" in json.dumps(e) for e in self.audit()), "no message text in the audit log")
+
+    def test_an_app_sends_in_your_name_and_approves_what_waits_on_you(self):
+        token = self.pair()
+        a = self.rig.agent("builder")
+        code, out = self.app("POST", "/send", token, {"to": "builder", "text": "hello from the phone"})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(a.expect("hello from the phone")["from_name"], f"{self.app('GET', '/inbox', token)[1]['user']} (phone)")
+        code, rule = a.call("POST", "/api/rules", {"space": "*", "text": "Commit daily"})
+        self.assertEqual(code, 200, rule)
+        rid = rule.get("rule", rule).get("id")
+        code, res = self.app("POST", "/inbox", token, {"kind": "approval", "id": rid, "action": "approve"})
+        self.assertEqual(code, 200, res)
+
+    def test_an_app_switched_off_or_removed_stops_at_once(self):
+        token = self.pair()
+        # The key may switch one off, never on.
+        self.assertEqual(self.rig.call("PUT", "/api/clients/phone", {"enabled": False})[0], 200)
+        self.assertEqual(self.app("GET", "/inbox", token)[0], 403)
+        self.assertEqual(self.app("GET", "/me", token)[1]["status"], "off")
+        self.assertEqual(self.rig.call("PUT", "/api/clients/phone", {"enabled": True})[0], 403)
+        self.rig.user("PUT", "/api/clients/phone", {"enabled": True})
+        self.assertEqual(self.app("GET", "/inbox", token)[0], 200)
+        self.rig.user("DELETE", "/api/clients/phone")
+        self.assertEqual(self.app("GET", "/inbox", token)[0], 401)
+        self.assertEqual([e["admin"] for e in self.audit() if e.get("admin")], ["register", "approve", "off", "on", "remove"])
+
+    def test_pairings_survive_a_restart(self):
+        token = self.pair()
+        self.rig.restart()
+        self.assertEqual(self.app("GET", "/me", token)[1]["status"], "active")
+
+    def test_the_stream_sends_each_new_message_and_each_change(self):
+        token = self.pair()
+        a = self.rig.agent("builder")
+        req = urllib.request.Request(f"http://127.0.0.1:{self.rig.port}/api/client/stream", headers={
+            "Host": f"127.0.0.1:{self.rig.port}", "Authorization": f"Bearer {token}"})
+        r = urllib.request.urlopen(req, timeout=10)
+        self.addCleanup(r.close)
+
+        def next_event(kind):
+            ev = {}
+            while True:
+                line = r.readline().decode().rstrip("\n")
+                if line.startswith(("event:", "id:", "data:")):
+                    k, _, v = line.partition(": ")
+                    ev[k.rstrip(":")] = v
+                elif not line and ev:
+                    if ev.get("event") == kind:
+                        return ev["id"] if "id" in ev else None, json.loads(ev["data"])
+                    ev = {}
+
+        next_event("inbox")  # the Inbox as it is, first
+        ask = a.send(to="user", text="Ready?", expects_reply=True)["id"]
+        eid, m = next_event("message")
+        self.assertEqual((eid, m["id"], m["needs_answer"]), (ask, ask, True))
+        self.rig.user("POST", "/api/inbox", {"kind": "question", "id": ask, "action": "reply", "text": "yes"})
+        _, m = next_event("update")
+        self.assertEqual((m["id"], m["state"]), (ask, "answered"))
+
+
+if __name__ == "__main__":
+    unittest.main()
