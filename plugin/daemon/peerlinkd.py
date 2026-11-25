@@ -192,6 +192,8 @@ DEFAULT_CONFIG = {
     "task_nudge_h": 24,  # an open task with no update for this many hours is raised with its owner, then with whoever asked; 0 is off
     "ask_defaults": True,  # a question to you may name a default the agent goes with when you haven't answered in time
     "ask_default_min_m": 10,  # the shortest wait, in minutes, an agent may give you before its default applies
+    "jira_base_url": "",  # e.g. https://acme.atlassian.net: a task's Jira keys link to <this>/browse/<KEY>; empty shows them plain
+    "jira_notify": "lead",  # when a task linked to a Jira ticket changes status, who's reminded to post on the ticket: lead, asker or off
     "sessions": {},
     "folder_spaces": {},  # folder -> the space you put it in from the web UI; wins over its .peerlink
     "space_parents": {},  # space -> the space it sits inside, set on the Spaces page; wins over parent: lines
@@ -540,6 +542,10 @@ def config_value(name, value):
             return None, f"{name} is a number"
         floor = 1 if name in CONFIG_MIN_1 else 0
         return (value, None) if value >= floor else (None, f"{name} is at least {floor}")
+    if name == "jira_notify" and value not in ("lead", "asker", "off"):
+        return None, "jira_notify is lead, asker or off"
+    if name == "jira_base_url" and isinstance(value, str) and value.strip() and not re.match(r"^https?://[^\s/]+", value.strip()):
+        return None, "jira_base_url is the address of your Jira, like https://acme.atlassian.net"
     if isinstance(want, str):
         return (value, None) if isinstance(value, str) else (None, f"{name} is text")
     return (value, None) if isinstance(value, type(want)) else (None, f"{name} is a {type(want).__name__}")
@@ -1278,7 +1284,8 @@ def snapshot():
         status["limit"] = limit_view()
         offline = offline_agents()
     return {"schedules": {"schedules": [sched_view(c) for c in sched]},"status": status, "peers": {"host": HOSTNAME, "peers": peers, "leads": leads_view(), "offline": offline}, "messages": {"messages": msgs},
-            "tasks": {"tasks": task_list}, "issues": {"issues": issues, "path": ISSUES_PATH}, "inbox": {"items": inbox_items(), "user": USER_NAME}}
+            "tasks": {"tasks": task_list}, "issues": {"issues": issues, "path": ISSUES_PATH},
+            "inbox": {"items": inbox_items(), "user": USER_NAME, "fyi": fyi_items()}}
 
 
 def sent_last_hour(rec):
@@ -3202,6 +3209,20 @@ def user_feed(after="", limit=200):
     return {"messages": out, "cursor": out[-1]["id"] if out else (after or ""), "waiting": waiting}
 
 
+FYI_DAYS = 7
+
+
+def fyi_items():
+    """Messages to you that need no answer and you haven't read or dismissed, from the last week, oldest first: the
+    Inbox's FYI list. Replies to what you sent count too."""
+    cutoff = time.time() - FYI_DAYS * 86400
+    with lock:
+        return [{"kind": "info", "id": m["id"], "who": m.get("from_name", ""), "since": m["ts"], "text": m.get("text", ""),
+                 "to": m.get("to", ""), "reply_to": m.get("reply_to")}
+                for m in messages if to_you(m) and m["ts"] > cutoff and not m.get("expects_reply") and not m.get("task")
+                and not m.get("read") and not m.get("inbox_done")][-100:]
+
+
 def client_inbox():
     """The Inbox as a paired app sees it: everything but pairing requests, which are yours to answer in the browser."""
     return [i for i in inbox_items() if not i.get("pairing")]
@@ -3360,6 +3381,8 @@ def send(body):
     parent_task = body.get("parent_task") or ""
     if parent_task and parent_task not in tasks:
         return 400, {"error": f"no task {parent_task}"}
+    if jira_bad(body.get("jira")):
+        return 400, {"error": jira_bad(body.get("jira"))}
     # A long message lands whole in the other agent's context; on a shared filesystem a path costs almost nothing.
     limit = int(config.get("max_message_chars") or 0)
     if limit and len(text) > limit and body.get("from") in sessions:
@@ -3545,6 +3568,7 @@ def send(body):
                 # Handing on part of a task it owns, an agent names that task more often than it passes parent_task.
                 mine = {i for i in re.findall(r"\bt\d+\b", text) if i in tasks and tasks[i]["status"] in TASK_OPEN and owns_task(sender_rec, tasks[i])}
                 parent_task = mine.pop() if len(mine) == 1 else ""
+            msg["jira"] = body.get("jira")
             new_task(msg, {"id": sender, "name": msg["from_name"], "cwd": msg["from_cwd"]}, parent_task)
         inboxes.setdefault(target["id"], []).append(msg)
         if sender in sent_times:
@@ -3602,6 +3626,7 @@ def web_send(body, via="web UI"):
                "text": text[:20000], "expects_reply": kind == "task", "reply_to": None, "hops": 0, "status": "queued", "v": 2}
         next_msg[0] += 1
         if kind == "task":
+            msg["jira"] = body.get("jira") if not jira_bad(body.get("jira")) else None
             new_task(msg, {"id": "user", "name": msg["from_name"], "cwd": ""})
         inboxes.setdefault(target["id"], []).append(msg)
         record(msg)
@@ -4393,10 +4418,88 @@ def load_tasks():
     for t in read_json(TASKS_PATH, []) or []:
         tasks[t["id"]] = t
         next_task[0] = max(next_task[0], int(t["id"][1:]) + 1)
+        # Tasks from before Jira links: the keys in their title and text link them, once.
+        if "jira" not in t:
+            t["jira"] = jira_keys((), t.get("title", ""), t.get("text", ""))
 
 
 def save_tasks():
     write_json(TASKS_PATH, list(tasks.values()), indent=1)
+
+
+# A task's Jira tickets: keys given with it, or written in its title or text ("[ABC-445] …"). peerlink never calls Jira;
+# it links the keys, groups tasks by them, and reminds whoever posts on the ticket when the task's status changes.
+JIRA_KEY = re.compile(r"(?<![A-Za-z0-9-])([A-Z][A-Z0-9]{1,9}-[1-9]\d{0,6})(?![A-Za-z0-9-])")
+JIRA_NOT_KEYS = {"UTF", "SHA", "ISO", "RFC", "AES", "TLS", "SSL", "MD", "USB", "BLE", "IEEE", "CVE", "HTTP", "WPA", "LTE", "IP", "IPV",
+                 "PEP", "ECMA", "GPT", "RS"}
+JIRA_MAX = 20
+
+
+def jira_bad(given):
+    """The keys in a given list that aren't Jira keys ('' when all are), for a refusal."""
+    if given is None:
+        return ""
+    if not isinstance(given, list):
+        return "jira is a list of ticket keys, like [\"ABC-445\"]"
+    bad = [str(k) for k in given if not JIRA_KEY.fullmatch(str(k).strip().upper())]
+    return f"not Jira keys: {', '.join(bad)} (a key is PROJECT-123)" if bad else ""
+
+
+def jira_keys(given=(), *texts):
+    """Keys given, then any written in texts, each once, in order. Called with or without the lock."""
+    out = []
+    for k in [str(k).strip().upper() for k in given or []] + [m for t in texts for m in JIRA_KEY.findall(str(t or ""))
+                                                               if m.split("-")[0] not in JIRA_NOT_KEYS]:
+        if JIRA_KEY.fullmatch(k) and k not in out:
+            out.append(k)
+    return out[:JIRA_MAX]
+
+
+def jira_url(key):
+    base = str(config.get("jira_base_url") or "").strip().rstrip("/")
+    return f"{base}/browse/{key}" if base else ""
+
+
+def jira_tickets():
+    """Every ticket a task names, with its tasks: the open ones, then the closed. Tickets whose tasks are all closed
+    are flagged: nothing in peerlink is working on them now."""
+    with lock:
+        by = {}
+        for t in sorted(tasks.values(), key=lambda t: t["created"]):
+            for k in t.get("jira") or []:
+                by.setdefault(k, []).append(t)
+        out = []
+        for k, ts in by.items():
+            open_ = [t["id"] for t in ts if t["status"] in TASK_OPEN]
+            out.append({"key": k, "url": jira_url(k), "open": open_, "closed": [t["id"] for t in ts if t["status"] not in TASK_OPEN],
+                        "no_open_task": not open_, "updated": max(t["updated"] for t in ts)})
+    return sorted(out, key=lambda x: -x["updated"])
+
+
+def jira_hint(t):
+    """The line added to what whoever asked hears about a linked task: its tickets, and that peerlink doesn't post."""
+    keys = t.get("jira") or []
+    return f"\nJira: {', '.join(keys)}. If it matters on the ticket, post it there (peerlink doesn't)." if keys and config.get("jira_notify", "lead") != "off" else ""
+
+
+def jira_notice(t, was, by_name, note="", blocked=False):
+    """When a task linked to tickets changes status, or its owner says it's blocked, remind whoever posts on them (the
+    space's lead by default) that it may be worth a Jira comment. Not the agent that made the change. Called with the
+    lock held."""
+    keys, who = t.get("jira") or [], config.get("jira_notify", "lead")
+    if not keys or who not in ("lead", "asker") or (t["status"] == was and not blocked):
+        return
+    if who == "asker":
+        cwd, prefer = t["requester"].get("cwd", ""), continuation(t["requester"].get("id") or "", t["requester"].get("name") or "", t["requester"].get("cwd") or "")
+    else:
+        lead, _ = lead_target(None, f"space:{t.get('space') or 'default'}", None)
+        cwd, prefer = (lead.get("cwd", ""), lead if lead["id"] in sessions else None) if lead else ("", None)
+    # Whoever asked already hears of the change, with jira_hint() on it: no second message.
+    if not cwd or (prefer and display_name(prefer) == by_name) or cwd == t["requester"].get("cwd"):
+        return
+    state = "blocked" if blocked else {"in_progress": "in progress"}.get(t["status"], t["status"])
+    task_message(t, cwd, f"Task {t['id']} ({', '.join(keys)}) is {state}: {t['title']}" + (f"\n{by_name}: {note}" if note else "")
+                 + f"\nIf it matters on the ticket, post it to Jira (peerlink doesn't).", prefer=prefer)
 
 
 def new_task(msg, requester, parent_task=""):
@@ -4408,6 +4511,9 @@ def new_task(msg, requester, parent_task=""):
          "space": msg.get("to_space", ""), "status": "open", "created": now, "updated": now, "note": "",
          "msg": msg["id"], "parent": parent_task, "owner_id": msg.get("to", "") if msg.get("to", "") in sessions else "",
          "owner_agent": agent_of.get(msg.get("to", ""), "")}
+    keys = jira_keys(msg.pop("jira", None), title, msg["text"])
+    if keys:
+        t["jira"] = keys
     next_task[0] += 1
     tasks[t["id"]] = t
     msg["kind"], msg["task"] = "task", t["id"]
@@ -4441,10 +4547,29 @@ def update_task(tid, body, web=False):
     limit = int(config.get("max_message_chars") or 0)
     if limit and len(note) > limit:
         return 413, {"error": f"note is {len(note)} characters, over the {limit} limit: write the details to a file and give its path with a short summary"}
+    # Its Jira tickets: jira replaces the list, jira_add adds to it. Either may come alone, with no status.
+    relink = "jira" in body or "jira_add" in body
+    bad = jira_bad(body.get("jira")) or jira_bad(body.get("jira_add"))
+    if bad:
+        return 400, {"error": bad}
     with lock:
         t = tasks.get(tid)
         if t is None:
             return 404, {"error": f"no task {tid}"}
+        if relink:
+            if not web:
+                by = sessions.get(body.get("by") or "")
+                if by is None:
+                    return 403, {"error": "unknown agent; register again"}
+                if not (owns_task(by, t) or on_task_tree(by, t)):
+                    return 403, {"error": f"{tid} isn't yours, and you're on no task above or below it"}
+            before = t.get("jira") or []
+            t["jira"] = jira_keys(body["jira"] if "jira" in body else before + list(body.get("jira_add") or []))
+            if t["jira"] != before:
+                task_log(t, USER_NAME if web else display_name(by), "note", f"Jira: {', '.join(t['jira']) or 'none'}")
+            if not status and not note and not owner:
+                save_tasks()
+                return 200, {"task": dict(t)}
         if web:
             if status and status not in TASK_OPEN + TASK_CLOSED:
                 return 400, {"error": "status is open, in_progress, done, failed or cancelled"}
@@ -4489,6 +4614,7 @@ def update_task(tid, body, web=False):
             task_message(t, t["owner_cwd"], f"{handed}. When it's finished, call update_task with done or failed and a short note.\n\n{t['text']}", kind="task")
             t["owner"] = folder_name(t["owner_cwd"]) if not successor(t["owner_cwd"]) else display_name(successor(t["owner_cwd"]))
         closing = t["status"] in TASK_CLOSED and was not in TASK_CLOSED
+        jira_notice(t, was, USER_NAME if web else display_name(by), note)
         save_tasks()
         snapshot = dict(t)
     log("task", tid, was, "->", snapshot["status"], "(web)" if web else "")
@@ -4505,7 +4631,7 @@ def task_closed(t, web=False):
             feedback[t["feedback"]].update(change)
             append_log_to(ISSUES_PATH, change)
     mark = {"done": "✅ done", "failed": "❌ failed", "cancelled": "cancelled"}[t["status"]]
-    line = f"Task {t['id']} {mark}: {t['title']}" + (f"\n{t['note']}" if t["note"] else "")
+    line = f"Task {t['id']} {mark}: {t['title']}" + (f"\n{t['note']}" if t["note"] else "") + jira_hint(t)
     req = t["requester"]
     d = req.get("discord")
     posts = []
@@ -4591,7 +4717,8 @@ def task_brief(t, depth=0, log=False):
     return {"id": t["id"], "title": t["title"], "owner": t["owner"], "requester": t["requester"].get("name", ""), "status": t["status"],
             "created": t["created"], "updated": t["updated"], "note": t.get("note", ""), "blocked": t.get("blocked", ""), "depth": depth,
             "log": list(entries) if log else [e for e in entries if e["kind"] in ("decision", "note")][-5:],
-            "last": entries[-1] if entries else None}
+            "last": entries[-1] if entries else None,
+            "jira": [{"key": k, "url": jira_url(k)} for k in t.get("jira") or []]}
 
 
 def task_view(tid, by=None):
@@ -4647,12 +4774,19 @@ def task_note(tid, body):
         if t["status"] not in TASK_OPEN:
             return 409, {"error": f"{tid} is {t['status']}: notes go on open tasks"}
         name = display_name(by)
+        if body.get("jira_add"):
+            if jira_bad(body["jira_add"]):
+                return 400, {"error": jira_bad(body["jira_add"])}
+            t["jira"] = jira_keys((t.get("jira") or []) + list(body["jira_add"]))
         if owns_task(by, t):
             task_log(t, name, "blocked" if blocked else "progress", text)
             t["blocked"] = text[:300] if blocked else ""
+            was = t["status"]
             t["status"] = "in_progress"
+            jira_notice(t, was, name, text, blocked)
             req, told = t["requester"], []
-            line = f"Task {tid} ({t['title']}) is blocked. {name}:\n{text}" if blocked else f"Task {tid} ({t['title']}), progress from {name}:\n{text}"
+            line = (f"Task {tid} ({t['title']}) is blocked. {name}:\n{text}" if blocked else f"Task {tid} ({t['title']}), progress from {name}:\n{text}") \
+                + (jira_hint(t) if blocked or was != "in_progress" else "")
             if req.get("discord"):
                 posts.append((req["discord"]["channel_id"], f"**{name}**: {line}", req["discord"]["message_id"]))
                 told = [req.get("name") or USER_NAME]
@@ -6867,6 +7001,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(403, {"error": "the Inbox is answered from the web UI or Discord"})
             code, out = inbox_act(self.body())
             return self.reply(code, out)
+        if rest == ["feed"] and method == "GET":
+            # Every message to you, with whether it needs an answer: the Inbox's FYI and Earlier lists.
+            return self.reply(200, user_feed(q.get("after", [""])[0], q.get("limit", ["200"])[0]))
+        if rest == ["feed", "read"] and method == "POST":
+            # Only you, in the browser: an agent doesn't mark your messages read.
+            if not browser or self.key_ok():
+                return self.reply(403, {"error": "messages are marked read from the web UI"})
+            ids = [str(i) for i in self.body().get("ids") or []][:500]
+            done = [i for i in ids if mark_message(i, "read")[0] == 200]
+            return self.reply(200, {"read": done})
         if len(rest) == 2 and rest[0] == "approvals" and method == "GET":
             # An agent says which message it came on and who it is; only your browser may look one up bare.
             web = browser and not self.key_ok()
@@ -6907,8 +7051,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(*user_task_note(rest[1], self.body()))
             return self.reply(*task_note(rest[1], self.body()))
         if rest == ["tasks"] and method == "GET":
+            key = q.get("jira", [""])[0].strip().upper()
             with lock:
-                return self.reply(200, {"tasks": sorted(tasks.values(), key=lambda t: -t["created"])[:500]})
+                return self.reply(200, {"tasks": sorted([t for t in tasks.values() if not key or key in (t.get("jira") or [])],
+                                                        key=lambda t: -t["created"])[:500]})
+        if rest == ["jira"] and method == "GET":
+            # Every ticket a task names, with its open and closed tasks; no_open_task marks the ones nothing works on now.
+            return self.reply(200, {"tickets": jira_tickets(), "base_url": config.get("jira_base_url", "")})
         if len(rest) == 2 and rest[0] == "tasks" and method == "POST":
             code, out = update_task(rest[1], self.body(), web=bool(browser) and not self.key_ok())
             return self.reply(code, out)

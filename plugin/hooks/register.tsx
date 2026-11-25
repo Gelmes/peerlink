@@ -1113,7 +1113,8 @@ function spaceTag(p: any) {
 // and every task below with where it stands.
 function taskRecord(d: any) {
   const since = (ts: number) => `${ago(Math.max(0, Math.round(Date.now() / 1000 - ts)))} ago`
-  const head = (t: any) => `${t.id} [${String(t.status).replace('_', ' ')}${t.blocked ? ', BLOCKED' : ''}] ${t.title} (${t.requester || 'your user'} → ${t.owner}, updated ${since(t.updated)})`
+  const jira = (t: any) => ((t.jira ?? []) as any[]).length ? ` · Jira: ${(t.jira as any[]).map(j => (j.url ? `${j.key} (${j.url})` : j.key ?? j)).join(', ')}` : ''
+  const head = (t: any) => `${t.id} [${String(t.status).replace('_', ' ')}${t.blocked ? ', BLOCKED' : ''}] ${t.title} (${t.requester || 'your user'} → ${t.owner}, updated ${since(t.updated)})${jira(t)}`
   const entry = (e: any) => `  - ${e.kind}, ${e.by}, ${since(e.ts)}: ${oneLine(e.text, 600)}`
   const lines: string[] = []
   for (const t of d.above ?? []) lines.push(`Above: ${head(t)}`, ...(t.log ?? []).map(entry))
@@ -1582,6 +1583,11 @@ export const register: Register = (on, options) => {
               'message (the default); task: work you hand to that agent, tracked until its owner marks it done or failed with update_task, and you get its note then (a task to a space lead is the lead\'s to delegate); announcement: to "space" (or "space:<name>"), read by every agent there at its next turn, no replies. Announce only what everyone needs, such as a shared API change',
           },
           parent_task: { type: 'string', description: 'When delegating part of a task you own: its id (t…), so the subtask shows under it' },
+          jira: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'For a task: the Jira tickets it is for, like ["ABC-445"]. Keys written in its text are linked too. peerlink never posts to Jira',
+          },
           task: {
             type: 'string',
             description: "For a question to your user: the id (t…) of the task it's about. Their answer is kept on that task as a decision and goes straight to everyone working under it, so you needn't pass it on",
@@ -1617,8 +1623,9 @@ export const register: Register = (on, options) => {
           id: { type: 'string', description: 'The task id, e.g. t3' },
           status: { type: 'string', enum: ['in_progress', 'done', 'failed', 'cancelled'] },
           note: { type: 'string', description: 'The result, or why it failed: briefly, with paths rather than pasted content. It arrives whole; one over the message limit (8000 characters by default) is refused' },
+          jira: { type: 'array', items: { type: 'string' }, description: 'The Jira tickets this task is for, like ["ABC-445"]: replaces the list. May come alone, with no status' },
         },
-        required: ['id', 'status'],
+        required: ['id'],
       },
       isDeferred: false,
     })
@@ -1674,6 +1681,7 @@ export const register: Register = (on, options) => {
           action: { type: 'string', enum: ['show', 'note'], description: 'show (the default) or note' },
           text: { type: 'string', description: 'note: what to put on the record, briefly, with paths rather than pasted content' },
           blocked: { type: 'boolean', description: "note, on a task you own: true when you can't go on until someone answers; it starts a turn for whoever asked" },
+          jira: { type: 'array', items: { type: 'string' }, description: 'Jira tickets to link this task to, like ["ABC-445"], added to those it has; with or without a note' },
         },
         required: ['id'],
       },
@@ -1918,6 +1926,7 @@ export const register: Register = (on, options) => {
       default_after: typeof input.default_after === 'string' && input.default_after ? input.default_after : undefined,
       options: Array.isArray(input.options) ? input.options : undefined,
       files: Array.isArray(input.files) ? input.files : undefined,
+      jira: Array.isArray(input.jira) && input.jira.length ? input.jira : undefined,
     })
     if (!res.ok) return text(`Not sent: ${res.data.error ?? res.status}`)
     if (res.data.task)
@@ -1968,9 +1977,10 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: 'mcp__peerlink__update_task' }, async ($, e) => {
     const input = e as any
     const id = String(input.id ?? '').trim()
-    const res = await call($, 'POST', `/api/tasks/${encodeURIComponent(id)}`, { by: sessionId, status: input.status, note: input.note })
+    const res = await call($, 'POST', `/api/tasks/${encodeURIComponent(id)}`, { by: sessionId, status: input.status, note: input.note, ...(Array.isArray(input.jira) ? { jira: input.jira } : {}) })
     if (!res.ok) return text(`Not updated: ${res.data.error ?? res.status}`)
     const t = res.data.task
+    if (!input.status) return text(`Task ${t.id} ("${t.title}") is linked to ${(t.jira ?? []).join(', ') || 'no Jira tickets'}.`)
     // What this agent was doing just ended: its summary is rewritten when the turn does.
     if (t.status === 'done' || t.status === 'failed') summaryDue = true
     // The task's own title, so an agent that mixed up two task ids sees it closed the wrong one.
@@ -1980,8 +1990,14 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: 'mcp__peerlink__task' }, async ($, e) => {
     const input = e as any
     const id = encodeURIComponent(String(input.id ?? '').trim())
+    const jira = Array.isArray(input.jira) && input.jira.length ? input.jira : undefined
+    if (jira && !input.text) {
+      const res = await call($, 'POST', `/api/tasks/${id}`, { by: sessionId, jira_add: jira })
+      if (!res.ok) return text(`Not linked: ${res.data.error ?? res.status}`)
+      return text(`Task ${res.data.task.id} is linked to ${(res.data.task.jira ?? []).join(', ')}.`)
+    }
     if (input.action === 'note' || (input.action === undefined && input.text)) {
-      const res = await call($, 'POST', `/api/tasks/${id}/note`, { by: sessionId, text: input.text, blocked: !!input.blocked })
+      const res = await call($, 'POST', `/api/tasks/${id}/note`, { by: sessionId, text: input.text, blocked: !!input.blocked, jira_add: jira })
       if (!res.ok) return text(`Not noted: ${res.data.error ?? res.status}`)
       const told = (res.data.told as string[]).join(', ')
       return text(

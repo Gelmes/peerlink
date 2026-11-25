@@ -17,7 +17,7 @@ ${PL.helpBtn('How tasks work','data-tk-help')}
   render:(st,route)=>tkRender(st,route)});
 
 // What the page shows. The who/space/owner/asked-by filters last for this visit; layout, board rows and Cancelled are kept.
-const TK={scope:'all',space:'',owner:'',req:'',cancelled:pref('tk.cancelled','')==='1',layout:pref('tlayout','board'),rows:pref('tgroup',''),
+const TK={scope:'all',space:'',owner:'',req:'',jira:'',cancelled:pref('tk.cancelled','')==='1',layout:pref('tlayout','board'),rows:pref('tgroup',''),
   kids:new Map(),sheet:null,drag:null,bare:false};
 const TK_COLS=[['open','Open'],['in_progress','In progress'],['done','Done'],['failed','Failed'],['cancelled','Cancelled']];
 const tkPhone=matchMedia('(max-width:639px)');
@@ -47,9 +47,23 @@ function tkBlockers(t){if(!isLive(t))return '';const below=tkBlockedBelow(t);let
   if(below.length)h+=`<div class="tk-why">${PL.badge('warn',tkPlural(below.length,'subtask blocked','subtasks blocked'))}<span class="tk-why-t">${PL.taskLink(below[0].id)}: ${esc(below[0].blocked)}</span></div>`;
   return h}
 
+// ---- Jira: a task's tickets, linked when Settings has the Jira address; peerlink never posts there ------------------
+const tkJiraUrl=k=>{const b=String(PL.state?.cfg?.jira_base_url||'').trim().replace(/\/+$/,'');return b?`${b}/browse/${encodeURIComponent(k)}`:''};
+const tkJiraKey=k=>{const u=tkJiraUrl(k);return u?`<a class="tk-jira" href="${esc(u)}" target="_blank" rel="noopener" title="Open ${esc(k)} in Jira">${esc(k)}</a>`:`<span class="tk-jira">${esc(k)}</span>`};
+const tkJira=t=>(t.jira||[]).length?`<span class="tk-jiras">${t.jira.map(tkJiraKey).join('')}</span>`:'';
+// Every ticket a task names: those with an open task first, then those whose tasks are all closed.
+function tkTickets(list){const by=new Map();for(const t of list)for(const k of t.jira||[]){if(!by.has(k))by.set(k,[]);by.get(k).push(t)}
+  if(!by.size)return PL.empty({icon:'tasks',title:'No task names a Jira ticket',text:'Give a task its tickets with jira: ["ABC-445"] when it is sent, or write the key in its title, like [ABC-445] Fix the offset.'});
+  const last=ts=>Math.max(...ts.map(t=>t.updated)),open=[],closed=[];
+  for(const [k,ts] of [...by].sort((a,b)=>last(b[1])-last(a[1])))(ts.some(isLive)?open:closed).push([k,ts]);
+  const grp=([k,ts])=>{const live=ts.filter(isLive).length;
+    return `<section class="tk-grp tk-tix"><h3 class="sticky-h tk-gh">${tkJiraKey(k)}<span class="tk-n">${live?`${live} open`:'none open'} · ${ts.length} in all</span><button type="button" class="su-link" data-tk-jira="${esc(k)}">Only this ticket</button></h3>
+      <div class="group">${ts.slice().sort(tkNewest).map(t=>tkRow(t).replace('<span class="chev">',`<span class="row-v">${tkStatus(t)}</span><span class="chev">`)).join('')}</div></section>`};
+  return open.map(grp).join('')+(closed.length?`<h2 class="tk-lane">No open task · ${tkPlural(closed.length,'ticket','tickets')}</h2>`+closed.map(grp).join(''):'')}
+
 // ---- Filters: one row of chips ------------------------------------------------------------------------------------
-function tkPicked(){return allTasks.filter(t=>(TK.scope==='all'||(TK.scope==='mine'?tkMine(t):tkIsBlocked(t)))
-  &&(!TK.space||t.space===TK.space)&&(!TK.owner||t.owner===TK.owner)&&(!TK.req||tkReqName(t)===TK.req))}
+function tkPicked(){return allTasks.filter(t=>(TK.scope==='all'||TK.scope==='tickets'||(TK.scope==='mine'?tkMine(t):tkIsBlocked(t)))
+  &&(!TK.space||t.space===TK.space)&&(!TK.owner||t.owner===TK.owner)&&(!TK.req||tkReqName(t)===TK.req)&&(!TK.jira||(t.jira||[]).includes(TK.jira)))}
 function tkChips(){
   const chip=(attrs,label,on,n,x)=>`<button type="button" class="chip" ${attrs} aria-pressed="${!!on}">${esc(label)}${n!=null?`<span class="tk-n">${n}</span>`:''}${x?PL.icon('x',16):''}</button>`;
   const spaces=[...new Set(allTasks.map(t=>t.space).filter(Boolean).concat(TK.space?[TK.space]:[]))].sort();
@@ -57,6 +71,8 @@ function tkChips(){
   return chip('data-tk-scope="all"','Everyone',TK.scope==='all')
     +chip('data-tk-scope="mine"','Mine to answer',TK.scope==='mine',allTasks.filter(tkMine).length)
     +chip('data-tk-scope="blocked"','Blocked',TK.scope==='blocked',allTasks.filter(tkIsBlocked).length)
+    +chip('data-tk-scope="tickets"','By Jira ticket',TK.scope==='tickets',new Set(allTasks.flatMap(t=>t.jira||[])).size)
+    +(TK.jira?chip('data-tk-clear="jira" aria-label="Clear the ticket filter"','Ticket: '+TK.jira,true,null,1):'')
     +(spaces.length?sep+spaces.map(s=>chip(`data-tk-space="${esc(s)}"`,s,TK.space===s)).join(''):'')
     +sep+chip('data-tk-cancelled','Cancelled',TK.cancelled,cancelled)
     +(TK.owner?chip('data-tk-clear="owner" aria-label="Clear the owner filter"','Owner: '+TK.owner,true,null,1):'')
@@ -72,14 +88,14 @@ function tkCard(t){const sel=PL.route.id===t.id;
     <div class="tk-ct">${esc(t.title)}</div>
     <div class="tk-cm"><b>${tkOwner(t)}</b> · asked by ${tkAsker(t)}</div>
     ${tkBlockers(t)}${tkProgress(t)}
-    <div class="tk-cf"><span class="mono">${esc(t.id)}</span>${t.parent?`<span>· part of ${PL.taskLink(t.parent)}</span>`:''}<span class="tk-age">${ago(t.created)} ago</span></div></article>`}
+    <div class="tk-cf"><span class="mono">${esc(t.id)}</span>${t.parent?`<span>· part of ${PL.taskLink(t.parent)}</span>`:''}${tkJira(t)}<span class="tk-age">${ago(t.created)} ago</span></div></article>`}
 function tkBoard(list){const cols=tkCols();
   return `<div class="tk-board" style="--tk-cols:${cols.length}">${cols.map(([k,label])=>{const cards=list.filter(t=>t.status===k).sort(tkNewest);
     return `<section class="tk-col" data-col="${k}" aria-label="${label}"><h3 class="tk-col-h"><span>${label}</span><span class="tk-n">${cards.length}</span></h3>${cards.map(tkCard).join('')||'<div class="tk-none">None</div>'}</section>`}).join('')}</div>`}
 function tkRow(t){
   return `<div class="row tk-row${PL.route.id===t.id?' sel':''}" data-task="${esc(t.id)}" tabindex="0" role="link" aria-label="${esc(t.title)}">
     <span class="row-main"><span class="row-t">${esc(t.title)}</span>
-    <span class="row-s"><b>${tkOwner(t)}</b> · asked by ${tkAsker(t)} · <span class="mono">${esc(t.id)}</span>${t.parent?` · part of ${PL.taskLink(t.parent)}`:''} · ${ago(t.created)} ago</span>
+    <span class="row-s"><b>${tkOwner(t)}</b> · asked by ${tkAsker(t)} · <span class="mono">${esc(t.id)}</span>${t.parent?` · part of ${PL.taskLink(t.parent)}`:''} · ${ago(t.created)} ago${tkJira(t)?' · '+tkJira(t):''}</span>
     ${tkBlockers(t)}${tkProgress(t)}</span><span class="chev">${PL.icon('chev',18)}</span></div>`}
 function tkList(list){
   return tkCols().map(([k,label])=>{const rows=list.filter(t=>t.status===k).sort(tkNewest);
@@ -93,6 +109,7 @@ function tkRender(st,route){
   if(!TK.drag){const picked=tkPicked(),shown=TK.cancelled?picked:picked.filter(t=>t.status!=='cancelled'),layout=tkLayoutNow();let html;
     if(!allTasks.length)html=PL.empty({icon:'tasks',title:'No tasks yet',text:'An agent hands one out with kind: task, or send one yourself with New task.'});
     else if(!shown.length)html=PL.empty({icon:'tasks',title:'No tasks match',text:TK.scope==='mine'?'Nothing waits on you.':TK.scope==='blocked'?'No open task is blocked.':'Nothing matches these filters.',action:{label:'Show everyone',attrs:'data-tk-reset'}});
+    else if(TK.scope==='tickets')html=tkTickets(shown);
     else if(layout==='list')html=tkList(shown);
     else{const key=TK.rows==='space'?t=>t.space||'no space':TK.rows==='owner'?t=>t.user?'you':t.owner:null;
       html=key?[...new Set(shown.map(key))].sort().map(g=>`<h2 class="tk-lane">${esc(g)}</h2>${tkBoard(shown.filter(t=>key(t)===g))}`).join(''):tkBoard(shown)}
@@ -128,6 +145,7 @@ function tkDetail(t){const kids=tkKidsOf(t.id).slice().sort((a,b)=>a.created-b.c
     ${below.map(k=>why(`Subtask ${PL.taskLink(k.id)} is blocked, says ${tkOwner(k)}`,k.blocked)).join('')}
     <div class="group">${fact('Owner',tkOwner(t))}${fact('Asked by',tkAsker(t))}${t.space?fact('Space',esc(t.space)):''}
       ${t.parent?fact('Part of',`${PL.taskLink(t.parent)}${parent?' · '+esc(parent.title):''}`):''}
+      ${fact('Jira',`${tkJira(t)||'<span class="mut">none</span>'} <button type="button" class="su-link" data-tk-jiraedit="${esc(t.id)}">Edit</button>`)}
       ${fact('Opened',esc(PL.time(t.created)))}${fact(isLive(t)?'Updated':'Closed',esc(PL.time(t.updated)))}</div>
     ${kids.length?`${PL.label(`Subtasks · ${kids.filter(k=>k.status==='done').length} of ${kids.length} done`)}<div class="group">${kids.map(k=>`<div class="row tk-sub"><span class="row-main"><span class="row-t">${PL.taskLink(k.id)} ${esc(k.title)}</span><span class="row-s">${tkOwner(k)}${tkIsBlocked(k)?` · <span class="tk-warn">blocked: ${esc(k.blocked)}</span>`:''}</span></span><span class="row-v">${tkStatus(k)}</span></div>`).join('')}</div>`:''}
     ${t.note?`${PL.label('Latest note')}<div class="md tk-note">${md(t.note)}</div>`:''}
@@ -173,7 +191,16 @@ function tkHelpSheet(){
 <li>A task sent to a space's lead is the lead's to split up. Its subtasks count toward it, and a blocked subtask shows on its card.</li>
 <li><b>Blocked</b> means the owner is waiting on something, usually on whoever asked. The card says why; open the task to send its owner a note. <b>Mine to answer</b> is a task given to you, or one you asked for that's blocked.</li>
 <li>Only the owner moves a task to In progress, Done or Failed. A task given to you, you mark Done or Couldn't do it in its sheet (or in the Inbox).</li>
-<li>Drag a card onto an agent in the strip above the board to hand it over, onto Cancel it to cancel it, or from Done or Failed to Open to reopen it. Each is also a button in the task's sheet. If the owner changed a task after the board was drawn, your move is refused.</li></ul></div>`})}
+<li>Drag a card onto an agent in the strip above the board to hand it over, onto Cancel it to cancel it, or from Done or Failed to Open to reopen it. Each is also a button in the task's sheet. If the owner changed a task after the board was drawn, your move is refused.</li>
+<li><b>Jira:</b> a task's tickets come from <code>jira: ["ABC-445"]</code> when it's sent, or from keys written in its title or text. <b>By Jira ticket</b> groups tasks by ticket, and lists the tickets with no open task. When a linked task changes status, the space's lead is reminded to post on the ticket. peerlink never posts to Jira. Set the Jira address under Setup › Settings to make the keys links.</li></ul></div>`})}
+
+// A task's tickets, edited in its sheet: the list replaces what it had.
+document.addEventListener('click',e=>{const b=e.target.closest?.('[data-tk-jiraedit]');if(!b)return;const id=b.dataset.tkJiraedit,t=allTasks.find(x=>x.id===id);if(!t)return;
+  PL.sheet.open({title:`Jira tickets for ${id}`,saveLabel:'Save',
+    body:`<div class="tk-form"><label class="field">Tickets<input name="jira" value="${esc((t.jira||[]).join(', '))}" placeholder="ABC-445, XYZ-3208" autocomplete="off" autofocus><span class="hint">Keys separated by commas or spaces. peerlink links them and reminds the lead when the task changes; it never posts to Jira.</span></label></div>`,
+    async onSave(f){const jira=f.elements.jira.value.toUpperCase().split(/[\s,;]+/).filter(Boolean);
+      const r=await post('/api/tasks/'+encodeURIComponent(id),{jira});if(r.error)return r.error;
+      PL.toast(jira.length?`${id} linked to ${r.task.jira.join(', ')}`:`${id} has no Jira tickets now`);refresh(true)}})});
 
 // ---- Clicks -------------------------------------------------------------------------------------------------------
 document.addEventListener('click',e=>{const el=e.target;let b;
@@ -183,7 +210,8 @@ document.addEventListener('click',e=>{const el=e.target;let b;
   if((b=el.closest('[data-tk-space]'))){TK.space=TK.space===b.dataset.tkSpace?'':b.dataset.tkSpace;PL.render();return}
   if(el.closest('[data-tk-cancelled]')){TK.cancelled=!TK.cancelled;keep('tk.cancelled',TK.cancelled?'1':'');PL.render();return}
   if((b=el.closest('[data-tk-clear]'))){const k=b.dataset.tkClear;TK[k]='';if(k==='rows')keep('tgroup','');PL.render();return}
-  if(el.closest('[data-tk-reset]')){Object.assign(TK,{scope:'all',space:'',owner:'',req:''});PL.render();return}
+  if(el.closest('[data-tk-reset]')){Object.assign(TK,{scope:'all',space:'',owner:'',req:'',jira:''});PL.render();return}
+  if((b=el.closest('[data-tk-jira]'))){TK.jira=b.dataset.tkJira;TK.scope='all';PL.render();scrollTo(0,0);return}
   if(el.closest('[data-tk-more]'))return tkMoreSheet();
   if(el.closest('[data-tk-new]'))return tkNewSheet();
   if(el.closest('[data-tk-help]'))return tkHelpSheet();

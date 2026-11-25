@@ -400,6 +400,8 @@ const SETS=[
   ['Approvals',[{k:'auto_approve_all',t:'Agents start agents and schedules without asking',sub:'You’re still told on Discord. To allow only some agents, leave this off and turn it on on an agent’s page.',type:'bool'},
     {k:'ask_defaults',t:'A question may name a default',sub:'What the agent goes with when you don’t answer in time; a later answer still wins',type:'bool'},
     {k:'ask_default_min_m',t:'Shortest wait an agent may give you',type:'num',unit:'min',min:0,step:5}]],
+  ['Jira',[{k:'jira_base_url',t:'Jira address',type:'text',hint:'Like https://acme.atlassian.net. A task’s ticket keys link to <this>/browse/<KEY>. Empty shows them plain. peerlink never posts to Jira.'},
+    {k:'jira_notify',t:'When a linked task changes status, remind',type:'choice',opts:[['lead','The space’s lead','It posts on the ticket if it matters','The lead'],['asker','Whoever asked for the task','','Whoever asked'],['off','Nobody','','Nobody']]}]],
   ['What agents see',[{k:'roster_in_prompt',t:'Show each agent the live agent list when it changes',type:'bool'},{k:'auto_summary',t:'Keep agent summaries current',type:'bool'},
     {k:'summary_model',t:'Summary model',type:'text'},
     {k:'feedback',t:'Agents report bugs and ideas about peerlink',sub:'For people developing peerlink. Agents started after a change get the report_issue tool, or lose it.',type:'bool'}]],

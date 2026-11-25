@@ -18,3 +18,7 @@
 #page-inbox .ib-grp-h{display:flex;align-items:center;gap:10px;font-size:15px}
 #page-inbox .ib-grp-h .icard-wait{margin-left:auto}
 body[data-page="inbox"] .ib-help-p{margin:0;color:var(--fg2);line-height:1.55}
+/* FYI and Earlier */
+#page-inbox .ib-bar{display:flex;justify-content:flex-end}
+#page-inbox .ib-old .icard-body{max-height:9em;overflow:hidden}
+#page-inbox .ib-old{opacity:.92}

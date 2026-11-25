@@ -10,17 +10,41 @@ PL.page('inbox',{title:'Inbox',
   count:st=>st.inbox.length||'',
   render:(st)=>inboxRender(st)});
 
-// The filter chips: the four kinds the daemon has.
+// The filter chips: the four kinds the daemon has. Then FYI (messages to you that need no answer, until you mark them
+// read) and Earlier (every message to you, newest first, with how it was settled).
 const IB_FILTERS=[['all','All'],['question','Questions'],['task','Tasks for you'],['approval','Approvals'],['feedback','Feedback']];
+const IB_MORE=[['fyi','FYI'],['earlier','Earlier']];
+const IB={feed:null,at:0,read:new Set()};
+const ibFyi=st=>(st.snap?.inbox?.fyi||[]).filter(m=>!IB.read.has(m.id));
+async function ibLoadFeed(force){if(!force&&Date.now()-IB.at<8000)return;IB.at=Date.now();
+  const r=await api('/api/feed?limit=300');if(!r||r.error)return;const had=JSON.stringify(IB.feed);IB.feed=r.messages||[];if(had!==JSON.stringify(IB.feed))PL.render()}
+const IB_STATE={open:['warn','waiting on you'],answered:['ok','answered'],settled:['mut','settled'],dismissed:['mut','dismissed'],
+  read:['mut','read'],unread:['info','unread'],done:['ok','done'],failed:['bad','couldn’t do it'],cancelled:['mut','cancelled'],in_progress:['warn','in progress']};
+const IB_KIND={question:'Question',task:'Task for you',info:'FYI'};
+const fyiCard=m=>`<article class="icard ib-fyi" data-fyi="${esc(m.id)}">
+  <div class="icard-top">${PL.avatar(m.who,24)}<span class="icard-who">${PL.agentLink(m.who)}</span>${PL.badge('info','FYI')}<span class="icard-wait">${PL.msgLink(m.id)} · ${ago(m.since)}</span></div>
+  <div class="icard-body md">${md(m.text)}</div>
+  <div class="icard-acts"><button type="button" class="btn btn-soft sm" data-fyiread="${esc(m.id)}">Mark read</button></div></article>`;
+const earlierRow=m=>{const [b,l]=IB_STATE[m.state]||['mut',m.state];
+  return `<article class="icard ib-old"><div class="icard-top">${PL.avatar(m.from_name,24)}<span class="icard-who">${PL.agentLink(m.from_name)}</span>${PL.badge(m.kind==='info'?'mut':'acc',IB_KIND[m.kind]||m.kind)}${PL.badge(b,l)}<span class="icard-wait">${PL.msgLink(m.id)}${m.answer?` → ${PL.msgLink(m.answer)}`:''} · ${ago(m.ts)}</span></div>
+  <div class="icard-body md">${md(m.text)}</div></article>`};
 
 function inboxRender(st){
   const items=PL.waiting(st).slice().sort((a,b)=>a.since-b.since);
-  let f=PL.pref('inbox.filter','all');if(!IB_FILTERS.some(([k])=>k===f))f='all';
+  let f=PL.pref('inbox.filter','all');if(![...IB_FILTERS,...IB_MORE].some(([k])=>k===f))f='all';
   const grouped=PL.pref('inbox.group','')==='1';
-  const n=k=>k==='all'?items.length:items.filter(i=>i.kind===k).length;
-  // A type with nothing waiting has no chip, unless it's the one you're on.
-  PL.paint($('#ibchips'),items.length?IB_FILTERS.filter(([k])=>k==='all'||n(k)||k===f).map(([k,l])=>`<button type="button" class="chip" data-ibfilter="${k}" aria-pressed="${k===f}">${l} · ${n(k)}</button>`).join('')
-    +`<span class="ib-sep" aria-hidden="true"></span><button type="button" class="chip" data-ibgroup aria-pressed="${grouped}">Group by agent</button>`:'');
+  const fyi=ibFyi(st).slice().reverse();
+  const n=k=>k==='all'?items.length:k==='fyi'?fyi.length:items.filter(i=>i.kind===k).length;
+  if(f==='earlier')ibLoadFeed().catch(()=>{});
+  // A type with nothing waiting has no chip, unless it's the one you're on. FYI and Earlier are always there.
+  PL.paint($('#ibchips'),IB_FILTERS.filter(([k])=>k==='all'||n(k)||k===f).map(([k,l])=>`<button type="button" class="chip" data-ibfilter="${k}" aria-pressed="${k===f}">${l} · ${n(k)}</button>`).join('')
+    +`<span class="ib-sep" aria-hidden="true"></span>`+IB_MORE.map(([k,l])=>`<button type="button" class="chip" data-ibfilter="${k}" aria-pressed="${k===f}">${l}${k==='fyi'?' · '+fyi.length:''}</button>`).join('')
+    +(items.length&&f!=='fyi'&&f!=='earlier'?`<span class="ib-sep" aria-hidden="true"></span><button type="button" class="chip" data-ibgroup aria-pressed="${grouped}">Group by agent</button>`:''));
+  if(f==='fyi'){PL.paint($('#iblist'),fyi.length?`<div class="ib-bar"><button type="button" class="btn btn-ghost sm" data-fyiall>Mark all read</button></div>`+fyi.map(fyiCard).join('')
+      :PL.empty({icon:'inbox',title:'No unread FYIs',text:'Messages to you that need no answer show here until you mark them read. Older ones are under Earlier.',action:{label:'Show earlier',attrs:'data-ibfilter="earlier"'}}));return}
+  if(f==='earlier'){const all=(IB.feed||[]).slice().reverse();
+    PL.paint($('#iblist'),IB.feed===null?`<p class="hint">Loading…</p>`:all.length?all.map(earlierRow).join('')
+      :PL.empty({icon:'inbox',title:'No messages to you yet',text:'Every message an agent sends you shows here, newest first.'}));return}
   const shown=f==='all'?items:items.filter(i=>i.kind===f);
   let html;
   if(!items.length)html=PL.empty({icon:'inbox',title:'Nothing is waiting on you',text:'Questions, tasks and approvals from your agents show up here.',action:{label:'Open Agents',href:'#agents'}});
@@ -31,10 +55,18 @@ function inboxRender(st){
   PL.paint($('#iblist'),html)}
 
 document.addEventListener('click',e=>{const b=e.target.closest('[data-ibfilter]');if(!b)return;PL.keep('inbox.filter',b.dataset.ibfilter);PL.render()});
+// Mark read: gone from FYI at once (kept in Earlier); the daemon keeps it read.
+async function fyiRead(ids){ids.forEach(i=>IB.read.add(i));PL.render();
+  const r=await post('/api/feed/read',{ids});if(r.error){ids.forEach(i=>IB.read.delete(i));PL.toast(r.error,{kind:'bad'});PL.render();return}
+  IB.at=0;PL.toast(ids.length===1?`Marked ${ids[0]} read`:`Marked ${ids.length} read`);refresh(true)}
+document.addEventListener('click',e=>{const b=e.target.closest('[data-fyiread]');if(b)fyiRead([b.dataset.fyiread]);
+  if(e.target.closest('[data-fyiall]'))fyiRead(ibFyi(PL.state).map(m=>m.id))});
+setInterval(()=>{if(!document.hidden&&PL.route.page==='inbox'&&PL.pref('inbox.filter','all')==='earlier')ibLoadFeed().catch(()=>{})},10000);
 document.addEventListener('click',e=>{if(!e.target.closest('[data-ibgroup]'))return;PL.keep('inbox.group',PL.pref('inbox.group','')==='1'?'':'1');PL.render()});
 
 // ---- The ? sheet: how the Inbox works; desktop alerts are on Setup ---------------------------------------------------
 document.addEventListener('click',e=>{if(!e.target.closest('[data-ibhelp]'))return;
   PL.sheet.open({title:'Inbox',body:`<p class="ib-help-p">Everything your agents wait on you for: questions, tasks they gave you, approvals (a new agent, a schedule, a standing rule) and feedback about peerlink. The longest waiting is first.</p>
+<p class="ib-help-p"><b>FYI</b> holds messages to you that need no answer, from the last week, until you mark them read. <b>Earlier</b> is every message to you, newest first, with how each was settled.</p>
 <p class="ib-help-p">On Discord, <span class="mono">/inbox</span> shows the same items, and you answer by number, like <span class="mono">1 done</span> or <span class="mono">2 approve</span>.</p>
 <p class="ib-help-p">A notification when something new waits on you: turn on <a class="link" href="#setup/settings">Desktop alerts</a> in Setup, under Settings.</p>`})});
