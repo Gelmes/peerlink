@@ -642,7 +642,13 @@ def find_space_file(cwd):
     return None
 
 
-ROLE_MAX = 1500
+ROLE_MAX = 4000  # a role set past it is refused, saying so; a folder's role: lines are cut there
+
+
+def role_too_long(role):
+    """The refusal for a role over ROLE_MAX, or '' when it fits. A role is never cut silently: it's the agent's brief."""
+    n = len(str(role or "").strip())
+    return f"the role is {n} characters, over the {ROLE_MAX} limit: shorten it, or put the details in a file and point to it" if n > ROLE_MAX else ""
 
 
 def role_of(rec):
@@ -4252,7 +4258,9 @@ def set_member_role(sid, to, role):
             space = space_parent(space)
         if not allowed:
             return 403, {"error": f"only the lead of {display_name(target)}'s space, or of a space it sits inside, sets its role"}
-        role = str(role or "").strip()[:ROLE_MAX]
+        if role_too_long(role):
+            return 400, {"error": role_too_long(role)}
+        role = str(role or "").strip()
         config["sessions"].setdefault(target["id"], {})["role"] = role
         save_config()
         if target["id"] != sid:
@@ -4980,6 +4988,8 @@ def request_spawn(body):
         return 400, {"error": f"{folder} isn't a folder on this machine; it has to exist already"}
     if not purpose or not prompt:
         return 400, {"error": "purpose and first_prompt are both required"}
+    if role_too_long(body.get("role")):
+        return 400, {"error": role_too_long(body.get("role"))}
     with lock:
         if any(x["dir"] == folder and x["status"] == "pending" for x in spawns.values()):
             return 409, {"error": f"a request to start an agent in {folder} is already waiting for your user"}
@@ -6667,6 +6677,8 @@ class Handler(BaseHTTPRequestHandler):
             # settings must not overwrite changes made since.
             sid = rest[1]
             b = self.body()
+            if "role" in b and role_too_long(b["role"]):
+                return self.reply(400, {"error": role_too_long(b["role"])})
             with lock:
                 cur = config["sessions"].setdefault(sid, {})
                 for k in ("nickname", "muted", "auto_wake"):
@@ -6680,7 +6692,7 @@ class Handler(BaseHTTPRequestHandler):
                     config["auto_approve_folders"] = folders + [rec["cwd"]] if b["auto_approve"] else folders
                 # A role set here is this agent's alone, kept across /clear and resume; empty falls back to the folder's.
                 if "role" in b:
-                    cur["role"] = str(b["role"] or "").strip()[:ROLE_MAX]
+                    cur["role"] = str(b["role"] or "").strip()
                 rec = sessions.get(sid)
                 if rec and "nickname" in b:
                     name_folder(rec, b["nickname"])

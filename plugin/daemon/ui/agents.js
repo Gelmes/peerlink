@@ -229,8 +229,8 @@ function nameSheet(x){const sc=cfg.sessions?.[x.id]||{};
       // The route names it: follow the new name, in place of the old entry.
       if(y&&PL.route.page==='agents'&&PL.route.id!==y.id&&PL.route.id!==y.name)location.replace(PL.agentHref(y))}})}
 function roleSheet(x){const sc=cfg.sessions?.[x.id]||{};
-  agSheet({title:`Role of ${x.name}`,body:field('Role',`<textarea name="role" rows="5" placeholder="${x.folder_role?'From the folder: '+esc(x.folder_role):'What this agent is here for, e.g. Owns the billing API: invoices, payments, the Stripe webhook.'}" autofocus>${esc(sc.role||'')}</textarea>`,
-      `For this agent only, kept across /clear and resume. The agent gets it as its brief, and other agents see it.${x.folder_role?" Leave it empty to use the role: in its folder's .peerlink.":" A role: line in a folder's .peerlink is the role of every agent there without one of its own."}`),
+  agSheet({title:`Role of ${x.name}`,body:field('Role',`<textarea name="role" rows="8" maxlength="4000" placeholder="${x.folder_role?'From the folder: '+esc(x.folder_role):'What this agent is here for, e.g. Owns the billing API: invoices, payments, the Stripe webhook.'}" autofocus>${esc(sc.role||'')}</textarea>`,
+      `For this agent only, kept across /clear and resume. The agent gets it as its brief, and other agents see it. Up to 4,000 characters.${x.folder_role?" Leave it empty to use the role: in its folder's .peerlink.":" A role: line in a folder's .peerlink is the role of every agent there without one of its own."}`),
     onSave:async f=>{const v=f.elements.role.value.trim();if(v===(sc.role||''))return;const err=await saveCfg(x,{role:v});if(err)return err;PL.toast(`Role of ${x.name} saved`);refresh(true)}})}
 // Moving is one tap, with Undo; moving a lead asks first, since another agent takes over its space.
 async function moveAgent(x,to){const where=to===''?"back to its folder's space":to==='unassigned'?'out of every space':`to ${to}`;
