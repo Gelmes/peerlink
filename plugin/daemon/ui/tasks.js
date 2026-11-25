@@ -57,7 +57,7 @@ function tkTickets(list){const by=new Map();for(const t of list)for(const k of t
   const last=ts=>Math.max(...ts.map(t=>t.updated)),open=[],closed=[];
   for(const [k,ts] of [...by].sort((a,b)=>last(b[1])-last(a[1])))(ts.some(isLive)?open:closed).push([k,ts]);
   const grp=([k,ts])=>{const live=ts.filter(isLive).length;
-    return `<section class="tk-grp tk-tix"><h3 class="sticky-h tk-gh">${tkJiraKey(k)}<span class="tk-n">${live?`${live} open`:'none open'} · ${ts.length} in all</span><button type="button" class="su-link" data-tk-jira="${esc(k)}">Only this ticket</button></h3>
+    return `<section class="tk-grp tk-tix"><h3 class="sticky-h tk-gh">${tkJiraKey(k)}<span class="tk-n">${live?`${live} open`:'none open'} · ${ts.length} in all</span><button type="button" class="tk-lnk" data-tk-jira="${esc(k)}">Only this ticket</button></h3>
       <div class="group">${ts.slice().sort(tkNewest).map(t=>tkRow(t).replace('<span class="chev">',`<span class="row-v">${tkStatus(t)}</span><span class="chev">`)).join('')}</div></section>`};
   return open.map(grp).join('')+(closed.length?`<h2 class="tk-lane">No open task · ${tkPlural(closed.length,'ticket','tickets')}</h2>`+closed.map(grp).join(''):'')}
 
@@ -145,7 +145,7 @@ function tkDetail(t){const kids=tkKidsOf(t.id).slice().sort((a,b)=>a.created-b.c
     ${below.map(k=>why(`Subtask ${PL.taskLink(k.id)} is blocked, says ${tkOwner(k)}`,k.blocked)).join('')}
     <div class="group">${fact('Owner',tkOwner(t))}${fact('Asked by',tkAsker(t))}${t.space?fact('Space',esc(t.space)):''}
       ${t.parent?fact('Part of',`${PL.taskLink(t.parent)}${parent?' · '+esc(parent.title):''}`):''}
-      ${fact('Jira',`${tkJira(t)||'<span class="mut">none</span>'} <button type="button" class="su-link" data-tk-jiraedit="${esc(t.id)}">Edit</button>`)}
+      ${fact('Jira',`${tkJira(t)||'<span class="mut">none</span>'} <button type="button" class="tk-lnk" data-tk-jiraedit="${esc(t.id)}">Edit</button>`)}
       ${fact('Opened',esc(PL.time(t.created)))}${fact(isLive(t)?'Updated':'Closed',esc(PL.time(t.updated)))}</div>
     ${kids.length?`${PL.label(`Subtasks · ${kids.filter(k=>k.status==='done').length} of ${kids.length} done`)}<div class="group">${kids.map(k=>`<div class="row tk-sub"><span class="row-main"><span class="row-t">${PL.taskLink(k.id)} ${esc(k.title)}</span><span class="row-s">${tkOwner(k)}${tkIsBlocked(k)?` · <span class="tk-warn">blocked: ${esc(k.blocked)}</span>`:''}</span></span><span class="row-v">${tkStatus(k)}</span></div>`).join('')}</div>`:''}
     ${t.note?`${PL.label('Latest note')}<div class="md tk-note">${md(t.note)}</div>`:''}

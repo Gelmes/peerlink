@@ -97,3 +97,5 @@ body[data-page="tasks"] .tk-help-t li{margin:0 0 10px}
 .tk-jira{font:600 11px/1.6 var(--mono,ui-monospace,monospace);padding:0 6px;border-radius:6px;border:1px solid var(--line);color:var(--acc);text-decoration:none;white-space:nowrap}
 a.tk-jira:hover{background:var(--acc);color:var(--bg)}
 #page-tasks .tk-tix .tk-gh{display:flex;align-items:center;gap:8px}
+.tk-lnk{background:none;border:0;padding:0 2px;font:500 12px/1.4 var(--font);color:var(--acc);cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+.tk-lnk:hover{color:var(--acc-hover)}
