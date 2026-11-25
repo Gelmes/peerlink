@@ -31,6 +31,10 @@ const scBtn=(act,cid,label,cls='btn-soft')=>`<button type="button" class="btn ${
 const scAsk=(label,cls='btn-soft',act='approve')=>`<button type="button" class="btn ${cls} sm" data-iact="${act}">${label}</button>`;
 const scApproval=c=>`data-ikind="approval" data-iid="${esc(c.id)}" data-iwho="${esc(c.requester?.name||'')}"`;
 
+// A gate's last word: whether it sent the prompt, skipped the run, or failed (and sent it anyway).
+const scGate=c=>{const g=c.gate_last;if(!c.gate)return '';if(!g)return 'gate not run yet';
+  const r={wake:'sent',skip:'skipped',error:'gate failed, sent anyway'}[g.result]||g.result;
+  return `${r} ${ago(g.ts)} ago${g.line?`: ${esc(g.line)}`:''}${c.gate_skips?` · ${c.gate_skips} skipped in all`:''}`};
 function scCard(c){const cad=PL.cadence(c),live=scLive(c);
   const meta=[live&&c.next_run?`<span><span class="sc-k">Next</span> ${esc(PL.when(c.next_run))}</span>`:'',
     c.last_run?`<span><span class="sc-k">Last</span> ${ago(c.last_run)} ago${c.note?' · '+scResult(c):''}</span>`:live&&c.status==='active'?'<span>Not run yet</span>':''].filter(Boolean).join('');
@@ -40,7 +44,7 @@ function scCard(c){const cad=PL.cadence(c),live=scLive(c);
   return `<article class="sc-card${c.status==='pending'?' sc-pending':''}" data-cid="${esc(c.id)}" ${c.status==='pending'?scApproval(c):''}>
   <div class="sc-main"><a class="sc-t" href="#schedules/${encodeURIComponent(c.id)}">${esc(scFirst(c))}</a>
     <div class="sc-when">${cad.words?esc(cad.text):`<span class="mono">${esc(cad.text)}</span>`} · ${scTarget(c)}${c.status!=='active'?' '+scStatus(c):''}</div>
-    ${meta?`<div class="sc-meta">${meta}</div>`:''}${c.prompt_file&&c.book_err?`<div class="sc-meta"><span class="sc-res sc-warn">Its playbook couldn’t be read last run</span></div>`:''}</div>
+    ${meta?`<div class="sc-meta">${meta}</div>`:''}${c.gate?`<div class="sc-meta"><span><span class="sc-k">Gate</span> ${scGate(c)}</span></div>`:''}${c.prompt_file&&c.book_err?`<div class="sc-meta"><span class="sc-res sc-warn">Its playbook couldn’t be read last run</span></div>`:''}</div>
   ${acts?`<div class="sc-acts">${acts}</div>`:''}</article>`}
 
 function schedRender(st,rt){
@@ -84,6 +88,7 @@ function scDetailHTML(c){const cad=PL.cadence(c),live=scLive(c);
     +(live&&c.next_run?row('schedules','Next run',esc(PL.when(c.next_run)),esc(PL.date(c.next_run))):'')
     +row('check','Last run',c.last_run?`${ago(c.last_run)} ago`:'never',c.last_run?`${scResult(c)}${c.runs?` · ran ${c.runs}×`:''}`:'')
     +(c.prompt_file?row('rules','Playbook','',`<span class="mono">${esc(PL.tilde(c.prompt_file))}</span>, read fresh at each run${c.book_err?` · <span class="sc-res sc-warn">couldn’t be read last run</span>`:''}`):'')
+    +(c.gate?row('check','Gate','',`<span class="mono">${esc(c.gate)}</span><br>Runs before each run: exit 0 sends the prompt, any other skips it · last: ${scGate(c)}`):'')
     +row('setup','Starts it',c.start?'yes':'no','When the agent isn’t running')
     +row('messages','Asked by',PL.agentLink(c.requester?.id||c.requester?.name||'you',c.requester?.name||'you'),c.created?esc(PL.date(c.created)):''))}
   ${PL.label('Prompt')}<div class="card sc-prompt md">${md(c.prompt)}</div>`}
@@ -109,11 +114,12 @@ function scEdit(cid){const c=cid?PL.state.schedules.find(x=>x.id===cid):null;if(
 <div class="chips sc-presets">${SC_PRESETS.map(([l,v])=>`<button type="button" class="chip" data-scpreset="${esc(v)}">${esc(l)}</button>`).join('')}</div>
 <label class="field">Prompt<textarea name="prompt" rows="5" placeholder="What the agent should do when it runs">${esc(c?.prompt||'')}</textarea></label>
 <label class="field">Playbook file (optional)<input name="prompt_file" value="${esc(c?.prompt_file?PL.tilde(c.prompt_file):'')}" placeholder="~/Repos/app/PLAYBOOK.md" autocomplete="off" spellcheck="false"><span class="hint">Read fresh at each run, so rules you add to it reach the next run.</span></label>
+<label class="field">Gate (optional)<input name="gate" value="${esc(c?.gate||'')}" placeholder="python -I C:\\tools\\anything_new.py" autocomplete="off" spellcheck="false"><span class="hint">A command run before each run, as you, with no model. Exit 0 sends the prompt; any other exit skips that run. If it fails or takes over 60 s, the prompt is sent anyway.</span></label>
 <label class="check"><input type="checkbox" name="start"${!c||c.start?' checked':''}> Start the agent when it isn’t running</label>`,
     onSave:async f=>{const v=n=>f.elements[n].value.trim(),w=v('when');
       if(!c&&!v('target'))return 'Pick an agent.';
       if(!w)return 'Say when: a cron, or “in 2h”, or a date and time.';
-      const body={...(v('target')||!c?{agent:v('target')}:{}),prompt:v('prompt'),prompt_file:v('prompt_file'),...(scIsCron(w)?{cron:w}:{at:w}),start:f.elements.start.checked};
+      const body={...(v('target')||!c?{agent:v('target')}:{}),prompt:v('prompt'),prompt_file:v('prompt_file'),gate:v('gate'),...(scIsCron(w)?{cron:w}:{at:w}),start:f.elements.start.checked};
       const r=await PL.post(c?`/api/schedules/${encodeURIComponent(c.id)}`:'/api/schedules',body);
       if(r.error)return r.error;
       PL.toast(c?`Saved ${c.id}`:`Added ${r.schedule?.id||'the schedule'}`);PL.refresh()}});

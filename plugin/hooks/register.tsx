@@ -1654,7 +1654,12 @@ export const register: Register = (on, options) => {
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['create', 'list', 'cancel'], description: 'create (the default), list, or cancel' },
+          action: { type: 'string', enum: ['create', 'list', 'cancel', 'gate'], description: 'create (the default), list, cancel, or gate (set or clear the gate on an existing schedule, by id)' },
+          gate: {
+            type: 'string',
+            description:
+              "create or gate: a command the daemon runs (no model, up to 60 s) before each run. Exit 0 sends the prompt, any other exit skips that run, and an error or timeout sends it anyway. Use it to skip runs with nothing to do. It runs as your user, so a new gate waits for their approval. Empty clears it",
+          },
           prompt: { type: 'string', description: 'create: what the agent should do when it runs, written so it stands on its own' },
           prompt_file: {
             type: 'string',
@@ -1954,7 +1959,9 @@ export const register: Register = (on, options) => {
       const live = all.filter(c => c.status === 'active' || c.status === 'pending')
       // Ones that stopped this past week stay in view, so one that expired or was cancelled doesn't just vanish.
       const ended = all.filter(c => !live.includes(c) && Date.now() / 1000 - (c.updated ?? 0) < 7 * 86400)
-      const row = (c: any) => `- ${c.id} ${c.status} · ${c.when_text} · ${c.agent ? `${c.agent} ` : ''}${c.folder}`
+      const gate = (c: any) =>
+        c.gate ? ` · gate \`${clip(c.gate, 80)}\`${c.gate_last ? `, last ${c.gate_last.result === 'skip' ? 'skipped' : c.gate_last.result === 'wake' ? 'sent' : 'failed (sent anyway)'} ${new Date(c.gate_last.ts * 1000).toLocaleString()}${c.gate_last.line ? `: ${clip(c.gate_last.line, 100)}` : ''}` : ''}${c.gate_skips ? `, ${c.gate_skips} skipped` : ''}` : ''
+      const row = (c: any) => `- ${c.id} ${c.status} · ${c.when_text} · ${c.agent ? `${c.agent} ` : ''}${c.folder}${gate(c)}`
       const lines = live.map(c => `${row(c)}${c.next_run ? ` · next ${new Date(c.next_run * 1000).toLocaleString()}` : ''} · ${clip(c.prompt, 100)}${c.prompt_file && !c.prompt.includes(c.prompt_file.split('/').pop()) ? ` (playbook ${c.prompt_file})` : ''}`)
       if (ended.length) lines.push('Ended this past week:', ...ended.map(c => `${row(c)} ${new Date(c.updated * 1000).toLocaleString()}${c.status === 'expired' ? ' (never approved)' : ''} · ${clip(c.prompt, 100)}`))
       return text(lines.length ? (live.length ? '' : 'No schedules are active.\n') + lines.join('\n') : 'No schedules are active.')
@@ -1963,13 +1970,25 @@ export const register: Register = (on, options) => {
       const res = await call($, 'POST', `/api/schedules/${encodeURIComponent(String(input.id ?? '').trim())}/cancel`, { by: sessionId })
       return text(res.ok ? `Cancelled ${res.data.schedule.id}.` : `Not cancelled: ${res.data.error ?? res.status}`)
     }
-    const res = await call($, 'POST', '/api/schedules', { by: sessionId, prompt: input.prompt, prompt_file: input.prompt_file, cron: input.cron, at: input.at, agent: input.agent, folder: input.folder, start: input.start })
+    if (action === 'gate') {
+      const res = await call($, 'POST', `/api/schedules/${encodeURIComponent(String(input.id ?? '').trim())}/gate`, { by: sessionId, gate: input.gate ?? '' })
+      if (!res.ok) return text(`Gate not set: ${res.data.error ?? res.status}`)
+      const c = res.data.schedule
+      return text(
+        !c.gate
+          ? `Schedule ${c.id} has no gate now: every run sends its prompt.`
+          : c.status === 'pending'
+            ? `The gate on ${c.id} waits for your user's approval, since it runs a command as them. Until then ${c.id} doesn't run; if they deny it, it runs on as it was.`
+            : `Schedule ${c.id}'s gate is \`${c.gate}\`.`,
+      )
+    }
+    const res = await call($, 'POST', '/api/schedules', { by: sessionId, prompt: input.prompt, prompt_file: input.prompt_file, cron: input.cron, at: input.at, agent: input.agent, folder: input.folder, start: input.start, gate: input.gate || undefined })
     if (!res.ok) return text(`Not scheduled: ${res.data.error ?? res.status}`)
     const c = res.data.schedule
     const next = c.next_run ? new Date(c.next_run * 1000).toLocaleString() : ''
     return text(
       c.status === 'pending'
-        ? `Schedule ${c.id} (${c.when_text}) waits for your user's approval, since it may start an agent. You'll get a message when they decide; carry on meanwhile.`
+        ? `Schedule ${c.id} (${c.when_text}) waits for your user's approval, since ${c.gate ? 'its gate runs a command as them' : 'it may start an agent'}. You'll get a message when they decide; carry on meanwhile.`
         : `Scheduled ${c.id} (${c.when_text}), first run ${next}. It runs whether or not this session is open.`,
     )
   }).catch(daemonDown)

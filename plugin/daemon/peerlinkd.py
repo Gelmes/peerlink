@@ -3084,7 +3084,8 @@ def inbox_items():
                 for x in spawns.values() if x["status"] == "pending"]
         out += [{"kind": "approval", "id": c["id"], "who": c["requester"].get("name", ""), "since": c["created"],
                  "title": f"Schedule for {tilde_path(c['folder'])}: {when_text(c)}",
-                 "text": f"{c['prompt']}\n\nApproving it: {start_note(c)}."}
+                 "text": f"{c['prompt']}\n\nApproving it: {start_note(c)}."
+                         + (f"\n\nGate: before each run, peerlink runs this command on your machine, as you, and sends the prompt only when it exits 0:\n`{c['gate']}`" if c.get("gate") else "")}
                 for c in schedules.values() if c["status"] == "pending"]
         out += [{"kind": "approval", "id": r["id"], "who": r["requester"].get("name", ""), "since": r["created"],
                  "title": f"Standing rule for {'every space' if r['space'] == '*' else r['space']}",
@@ -5472,7 +5473,79 @@ def read_playbook(path):
 def schedule_shown(c):
     """A schedule's prompt as your approval post shows it, naming the playbook it reads."""
     pf = c.get("prompt_file")
-    return c["prompt"][:600] + (f"\nIt reads the playbook `{tilde_path(pf)}` fresh at each run." if pf else "")
+    return (c["prompt"][:600] + (f"\nIt reads the playbook `{tilde_path(pf)}` fresh at each run." if pf else "")
+            + (f"\nBefore each run, peerlink runs this on your machine, as you: `{c['gate']}`. Exit 0 sends the prompt; any other skips that run." if c.get("gate") else ""))
+
+
+# A schedule's gate: a command the daemon runs (no model) before each run. Exit 0 sends the prompt, any other code
+# skips that run, and one that can't run or takes longer than GATE_TIMEOUT_S sends it anyway, so nothing is lost. It
+# runs as you, outside any agent's permission prompts, so an agent's gate always waits for your approval.
+GATE_TIMEOUT_S = 60
+GATE_MAX = 1000
+gating = set()  # ids of schedules whose gate is running now
+
+
+def gate_value(raw):
+    """The gate as kept: one line of text, or '' for none."""
+    gate = str(raw or "").strip()
+    if "\n" in gate or "\r" in gate:
+        raise ValueError("gate is one command line")
+    if len(gate) > GATE_MAX:
+        raise ValueError(f"gate is {len(gate)} characters, over {GATE_MAX}")
+    return gate
+
+
+def run_gate(c):
+    """Run c's gate; ('wake' | 'skip' | 'error', the exit code or None, the last line it printed). Without the lock."""
+    folder = c["folder"] if os.path.isdir(c.get("folder") or "") else HOME
+    try:
+        p = subprocess.run(c["gate"], shell=True, cwd=folder, capture_output=True, text=True, timeout=GATE_TIMEOUT_S,
+                           stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+                           creationflags=0x08000000 if os.name == "nt" else 0)  # CREATE_NO_WINDOW: no console flashes up
+    except subprocess.TimeoutExpired:
+        return "error", None, f"timed out after {GATE_TIMEOUT_S} s"
+    except OSError as err:
+        return "error", None, str(err)
+    lines = [l.strip() for l in ((p.stdout or "") + "\n" + (p.stderr or "")).splitlines() if l.strip()]
+    return ("wake" if p.returncode == 0 else "skip"), p.returncode, (lines[-1] if lines else "")[:300]
+
+
+def gate_then_fire(cid, due_at):
+    """A due schedule with a gate: run it, then send the prompt or skip this slot. Its own thread."""
+    with lock:
+        c = schedules.get(cid)
+    try:
+        result, code, line = run_gate(c) if c else ("error", None, "gone")
+        start = None
+        with lock:
+            c = schedules.get(cid)
+            if c is None or c["status"] != "active" or c.get("next_run") != due_at:
+                return  # cancelled, edited or run from the web UI meanwhile
+            now = time.time()
+            c["gate_last"] = {"ts": now, "result": result, "code": code, "line": line}
+            if result == "skip":
+                c["gate_skips"] = c.get("gate_skips", 0) + 1
+                try:
+                    c["next_run"] = cron_next(c["cron"], now) if c["cron"] else None
+                except ValueError:
+                    c["next_run"] = None
+                if not c["cron"]:
+                    c["status"] = "done"
+                c["note"], c["updated"] = f"skipped: the gate said {line or f'exit {code}'}", now
+                save_schedules()
+                log("schedule", cid, "skipped by its gate:", code, line)
+            else:
+                if result == "error":
+                    log("schedule", cid, "gate failed, so it runs anyway:", line)
+                start = fire_schedule(c, now)
+                if result == "error":
+                    c["note"] += f" (the gate failed: {line}; sent anyway)"
+                    save_schedules()
+        if start:
+            start_for_schedule(start)
+    finally:
+        with lock:
+            gating.discard(cid)
 
 
 def create_schedule(body, by=None):
@@ -5490,19 +5563,21 @@ def create_schedule(body, by=None):
         if not prompt:
             raise ValueError("prompt or prompt_file is required: what the agent should do when it runs")
         cron, at, next_run = schedule_when(body, now)
+        gate = gate_value(body.get("gate"))
     except ValueError as err:
         return 400, {"error": str(err)}
     with lock:
         n = max([int(i[1:]) for i in schedules] or [0]) + 1
         c = {"id": f"c{n}", "folder": folder, "agent": name, "prompt": prompt[:8000], "prompt_file": prompt_file, "cron": cron, "at": at,
-             "start": start, "next_run": next_run, "last_run": None, "runs": 0, "note": "",
+             "start": start, "next_run": next_run, "last_run": None, "runs": 0, "note": "", "gate": gate,
              "requester": {"id": by["id"], "name": display_name(by), "cwd": by.get("cwd", "")} if by else {"name": USER_NAME, "cwd": ""},
-             "status": "pending" if by and start and not auto_approved(by) else "active", "created": now, "updated": now}
+             # A gate runs a command as you: an agent's always waits for you, whatever auto-approve says.
+             "status": "pending" if by and ((start and not auto_approved(by)) or gate) else "active", "created": now, "updated": now}
         schedules[c["id"]] = c
         save_schedules()
         channel = approval_channel(by) if by else ""
     log("schedule", c["id"], c["status"], c["agent"] or tilde_path(folder), when_text(c))
-    if by and start and c["status"] == "active" and channel and chat_ready(channel):
+    if by and start and c["status"] == "active" and not gate and channel and chat_ready(channel):
         post_async([(channel, f"**{c['requester']['name']}** scheduled `{tilde_path(folder)}` ({when_text(c)}) without asking (auto-approve is on): {start_note(c)}.\n{schedule_shown(c)}", None)])
     if c["status"] == "pending" and channel and chat_ready(channel):
         try:
@@ -5524,10 +5599,16 @@ def decide_schedule(cid, approve, via):
             return 404, {"error": f"no schedule {cid}"}
         if c["status"] != "pending":
             return 409, {"error": f"{cid} is already {c['status']}"}
-        c["status"], c["updated"] = ("active" if approve else "denied"), time.time()
-        if approve and c["cron"]:
+        regate = "gate_prev" in c  # a new gate on a schedule that was running: denied, it runs on as it was
+        prev = c.pop("gate_prev", "")
+        c["status"], c["updated"] = ("active" if approve or regate else "denied"), time.time()
+        if regate and not approve:
+            c["gate"] = prev
+        if c["status"] == "active" and c["cron"]:
             c["next_run"] = cron_next(c["cron"], time.time())  # from now, not from when it was asked for
-        schedule_told(c, f"Your user {'approved' if approve else 'denied'} schedule {cid} ({when_text(c)}).")
+        schedule_told(c, f"Your user {'approved' if approve else 'denied'} "
+                         + (f"the gate on schedule {cid}" + ("" if approve else f"; it runs on {'with its old gate' if prev else 'without one'}") if regate
+                            else f"schedule {cid}") + f" ({when_text(c)}).")
         save_schedules()
     close_buttons(c)
     log("schedule", cid, c["status"], "via", via)
@@ -5585,16 +5666,47 @@ def edit_schedule(cid, body):
             if not prompt:
                 raise ValueError("prompt or prompt_file is required: what the agent should do when it runs")
             cron, at, next_run = schedule_when(body, now) if "cron" in body or "at" in body else (c["cron"], c.get("at"), c.get("next_run"))
+            gate = gate_value(body["gate"]) if "gate" in body else c.get("gate", "")
         except ValueError as err:
             return 400, {"error": str(err)}
         c.update({"folder": folder, "agent": name, "prompt": prompt[:8000], "prompt_file": prompt_file, "cron": cron, "at": at,
-                  "start": body["start"] is not False if "start" in body else c["start"], "updated": now})
+                  "start": body["start"] is not False if "start" in body else c["start"], "updated": now, "gate": gate})
         if c["status"] in ("active", "pending"):
             c["next_run"] = next_run
         schedule_told(c, f"Your user changed schedule {cid}: now {when_text(c)}, for {c['agent'] or tilde_path(folder)}.")
         save_schedules()
     log("schedule", cid, "edited:", c["agent"] or tilde_path(folder), when_text(c))
     return 200, {"schedule": sched_view(c)}
+
+
+def set_gate(cid, raw, by):
+    """An agent sets or clears the gate on a schedule it may cancel. Clearing one only takes a command away, so it
+    applies at once; a new one runs as you, so the schedule waits for your approval, and runs on as it was if you deny."""
+    try:
+        gate = gate_value(raw)
+    except ValueError as err:
+        return 400, {"error": str(err)}
+    with lock:
+        c = schedules.get(cid)
+        if c is None:
+            return 404, {"error": f"no schedule {cid}"}
+        if (by["id"] != c["requester"].get("id") and by.get("cwd") != c["requester"].get("cwd")
+                and not within(c["folder"], by.get("cwd"))):
+            return 403, {"error": f"{cid} isn't yours, and {tilde_path(c['folder'])} isn't your folder or inside it"}
+        if c["status"] not in ("active", "pending"):
+            return 409, {"error": f"{cid} is {c['status']}"}
+        now = time.time()
+        if not gate or gate == c.get("gate"):
+            c["gate"], c["updated"] = gate, now
+        else:
+            if c["status"] == "active":
+                c["gate_prev"] = c.get("gate", "")
+                c["status"], c["created"], c["reminded"] = "pending", now, False
+            c["gate"], c["updated"] = gate, now
+        save_schedules()
+        out = sched_view(c)
+    log("schedule", cid, "gate", "cleared" if not gate else "set, waiting for approval" if out["status"] == "pending" else "unchanged", "by", display_name(by))
+    return 200, {"schedule": out}
 
 
 def enable_schedule(cid):
@@ -6106,7 +6218,12 @@ def reap():
                 continue
             save_spawns()
         for c in [x for x in schedules.values() if x["status"] == "pending"]:
-            if now - c["created"] > SPAWN_TTL_S:
+            if now - c["created"] > SPAWN_TTL_S and "gate_prev" in c:
+                # A new gate nobody approved: the schedule runs on as it was.
+                c["gate"], c["status"], c["updated"] = c.pop("gate_prev"), "active", now
+                c["next_run"] = cron_next(c["cron"], now) if c["cron"] else c.get("next_run")
+                schedule_told(c, f"The gate you set on schedule {c['id']} expired: your user didn't approve it within a day. It runs on as it was.")
+            elif now - c["created"] > SPAWN_TTL_S:
                 c["status"], c["updated"], c["next_run"] = "expired", now, None
                 schedule_told(c, f"Your schedule {c['id']} expired: your user didn't approve it within a day.")
                 lapse(c, f"schedule {tilde_path(c['folder'])} ({when_text(c)})", schedule_told)
@@ -6124,8 +6241,13 @@ def reap():
         nudge_stale_tasks(now)
         lapsed = usage_limit and now >= (usage_limit.get("resets_at") or usage_limit["since"] + LIMIT_FALLBACK_S)
         # While the limit holds, a due schedule waits: it runs once the limit lifts.
-        due = [] if usage_limit else [c for c in schedules.values() if c["status"] == "active" and c.get("next_run") and c["next_run"] <= now]
-        starts = [fire_schedule(c, now) for c in due]
+        due = [] if usage_limit else [c for c in schedules.values() if c["status"] == "active" and c.get("next_run") and c["next_run"] <= now
+                                       and c["id"] not in gating]
+        # One with a gate runs it first, in a thread of its own: it may take up to a minute.
+        for c in [c for c in due if c.get("gate")]:
+            gating.add(c["id"])
+            threading.Thread(target=gate_then_fire, args=(c["id"], c["next_run"]), name=f"gate-{c['id']}", daemon=True).start()
+        starts = [fire_schedule(c, now) for c in due if not c.get("gate")]
         # Messages to an agent that has gone for an hour are not coming back.
         for sid in [s for s in inboxes if s not in sessions]:
             kept = [m for m in inboxes[sid] if now - m["ts"] < 3600]
@@ -6890,6 +7012,16 @@ class Handler(BaseHTTPRequestHandler):
             if not browser:
                 return self.reply(403, {"error": "only your user edits a schedule, from the web UI; cancel it and ask for a new one"})
             return self.reply(*edit_schedule(rest[1], self.body()))
+        # An agent sets or clears the gate on a schedule it may cancel; a new gate waits for your approval.
+        if len(rest) == 3 and rest[0] == "schedules" and rest[2] == "gate" and method == "POST":
+            b = self.body()
+            if browser and not self.key_ok():
+                return self.reply(*edit_schedule(rest[1], {"gate": b.get("gate", "")}))
+            with lock:
+                by = sessions.get(str(b.get("by") or ""))
+            if by is None:
+                return self.reply(403, {"error": "unknown agent; register again"})
+            return self.reply(*set_gate(rest[1], b.get("gate", ""), by))
         # Only you turn a schedule back on: an agent asks for a new one.
         if len(rest) == 3 and rest[0] == "schedules" and rest[2] == "enable" and method == "POST":
             if not browser:
