@@ -235,7 +235,7 @@ An AI agent that isn't on this machine, any MCP client (Grok, another company's 
 
 ## Paired apps (apps that act for you)
 
-An app on this machine, such as a companion app for your phone, can do what you do in the web UI: read your Inbox, agents, tasks and every message to you, answer questions, mark tasks done, approve or deny requests, send messages and add task notes, all in your name. It reaches the daemon on 127.0.0.1 only, with its own token, never the key or a browser's cookie.
+An app on this machine, such as a companion app for your phone, can do what you do in the web UI: read your Inbox, agents, tasks and every message to you, answer questions, mark tasks done, approve or deny requests, send messages, add task notes, and rename, re-role, mute, move, clear or make leads of agents, all in your name. Auto-approve, terminating and deleting agents stay in your browser. It reaches the daemon on 127.0.0.1 only, with its own token, never the key or a browser's cookie.
 
 - **Pairing.** The app calls `POST /api/client/register {"name": "phone"}` with no credentials. It gets back a `token` and a six-character `code`, and shows you the code. The request waits in your Inbox as *Pair the app "phone" (code …)*. Approve it there, in your browser, only if the codes match. Neither an agent holding the key, nor a chat channel, nor another paired app can approve a pairing. Pending requests expire after a day, and at most 3 wait at once.
 - **Calls.** Send `Authorization: Bearer <token>` and the usual `Host: 127.0.0.1:<port>`. `GET /api/client/me` says `pending`, `active` or `off`. Everything else answers 403 until you approve the pairing.
@@ -250,6 +250,11 @@ An app on this machine, such as a companion app for your phone, can do what you 
 | `POST /api/client/send` | `{to, text, kind}`: a message or task from you, as *you (phone)* |
 | `GET /api/client/peers`, `/tasks`, `/tasks/<id>`, `/snapshot` | the agents, the tasks, one task's record, everything the web UI shows |
 | `POST /api/client/tasks/<id>/note` | `{text}`: your note on a task |
+| `GET /api/client/spaces` | every named space, live agents or not: `name`, `agents` (live count), `parent`, `lead` (`name`, `cwd`, `live`) or null; `default` names the no-space space |
+| `POST /api/client/agents/<id>/config` | `{nickname?, role?, muted?}`, merged as the Agents page does. `<id>` is a peer's `id` (session) or `agent`. Auto-approve stays in your browser |
+| `POST /api/client/agents/<id>/space` | `{space}`: a space name, `unassigned`, or `""` for its folder's |
+| `POST /api/client/agents/<id>/clear` | the agent clears its context once its turn ends |
+| `POST /api/client/spaces/<name>/lead` | `{id}`: that agent leads the space; `""` clears the lead |
 
 - **States.** A question's state is `open`, `answered`, `dismissed`, or `settled` (answered in its chat channel, or more than 3 days old). An info message's state is `unread`, `read` or `dismissed`. A task message's state is its task's status.
 - **Yours to change.** Setup › Controls › Paired apps lists every app, with its own switch and Remove. Only your browser switches an app on. Switching one off or removing it only takes authority away, so the key may do that too (`PUT /api/clients/<name> {"enabled": false}`, `DELETE /api/clients/<name>`).

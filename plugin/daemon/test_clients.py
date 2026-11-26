@@ -133,6 +133,37 @@ class ClientTest(unittest.TestCase):
         code, res = self.app("POST", "/inbox", token, {"kind": "approval", "id": rid, "action": "approve"})
         self.assertEqual(code, 200, res)
 
+    def test_an_app_edits_an_agent_as_the_agents_page_does(self):
+        token = self.pair()
+        a = self.rig.agent("builder")
+        b = self.rig.agent("tester")
+        peer = lambda n: next(p for p in self.app("GET", "/peers", token)[1]["peers"] if p["name"] == n)
+        # Rename, role and mute; auto-approve stays in the browser.
+        code, out = self.app("POST", f"/agents/{a.sid}/config", token, {"nickname": "Bob", "role": "Builds things", "muted": True})
+        self.assertEqual(code, 200, out)
+        self.assertEqual((peer("Bob")["role"], out["sessions"][a.sid]["muted"]), ("Builds things", True))
+        self.assertEqual(self.app("POST", f"/agents/{a.sid}/config", token, {"auto_approve": True})[0], 400)
+        # A space, by agent id too; then the spaces list has it, and its lead once set.
+        aid = peer("Bob")["agent"]
+        code, out = self.app("POST", f"/agents/{aid}/space", token, {"space": "crew"})
+        self.assertEqual((code, out.get("space")), (200, "crew"), out)
+        self.assertEqual(self.app("POST", f"/agents/{b.sid}/space", token, {"space": "crew"})[0], 200)
+        code, out = self.app("POST", "/spaces/crew/lead", token, {"id": b.sid})
+        self.assertEqual(code, 200, out)
+        crew = next(x for x in self.app("GET", "/spaces", token)[1]["spaces"] if x["name"] == "crew")
+        self.assertEqual((crew["agents"], crew["lead"]["name"]), (2, "tester"))
+        self.assertEqual(self.app("POST", "/spaces/crew/lead", token, {"id": ""})[0], 200)
+        self.assertIsNone(next(x for x in self.app("GET", "/spaces", token)[1]["spaces"] if x["name"] == "crew")["lead"])
+        # Back to the folder's space, and clear.
+        self.assertEqual(self.app("POST", f"/agents/{a.sid}/space", token, {"space": ""})[0], 200)
+        code, out = self.app("POST", f"/agents/{a.sid}/clear", token, {})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.app("POST", "/agents/nobody/clear", token, {})[0], 404)
+        calls = [e["call"] for e in self.audit() if e.get("call")]
+        for c in (f"agent {a.sid} config muted,nickname,role", f"agent {aid} space crew", f"space crew lead {b.sid}",
+                  "space crew lead cleared", f"agent {a.sid} clear"):
+            self.assertIn(c, calls)
+
     def test_an_app_switched_off_or_removed_stops_at_once(self):
         token = self.pair()
         # The key may switch one off, never on.

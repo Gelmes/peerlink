@@ -33,7 +33,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.57"
+VERSION = "0.9.58"
 # A fingerprint of this file: an agent whose plugin ships different code at the same version replaces the daemon.
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
@@ -3902,6 +3902,65 @@ def save_agents():
         log("could not save agents:", err)
 
 
+def set_agent_config(sid, b, auto_approve_ok=False):
+    """One agent's settings, merged: a page, app or plugin holding an old copy of every agent's settings must not
+    overwrite changes made since. Auto-approve only from your browser (auto_approve_ok)."""
+    if "role" in b and role_too_long(b["role"]):
+        return 400, {"error": role_too_long(b["role"])}
+    with lock:
+        rec = sessions.get(sid)
+        if "auto_approve" in b and rec and rec.get("cwd") and not auto_approve_ok:
+            return 403, {"error": "auto-approve is set only from the web UI"}
+        cur = config["sessions"].setdefault(sid, {})
+        for k in ("nickname", "muted", "auto_wake"):
+            if k in b:
+                cur[k] = b[k]
+        if "auto_approve" in b and rec and rec.get("cwd"):
+            folders = [f for f in config.get("auto_approve_folders") or [] if f != rec["cwd"]]
+            config["auto_approve_folders"] = folders + [rec["cwd"]] if b["auto_approve"] else folders
+        # A role set here is this agent's alone, kept across /clear and resume; empty falls back to the folder's.
+        if "role" in b:
+            cur["role"] = str(b["role"] or "").strip()
+        if rec and "nickname" in b:
+            name_folder(rec, b["nickname"])
+        save_config()
+    forget_spaces()
+    with lock:
+        return 200, {"config": client_config(sid), "sessions": config["sessions"]}
+
+
+def live_sid(x):
+    """A paired app names an agent by its session id (a peer's "id") or its agent id ("agent"): the live session."""
+    with lock:
+        rec = sessions.get(x)
+        if rec is not None and is_live(rec):
+            return x
+        rec = agent_session(x)
+        return rec["id"] if rec else ""
+
+
+def spaces_view():
+    """Every named space you've made or an agent is in, live or not, with its lead and parent: a picker's list."""
+    with lock:
+        names = {space_of(r)[0] for r in sessions.values() if is_live(r)}
+        for key in ("folder_spaces", "agent_spaces"):
+            names |= set((config.get(key) or {}).values())
+        for key in ("space_members", "agent_members"):
+            for v in (config.get(key) or {}).values():
+                names |= set(v or [])
+        parents = config.get("space_parents") or {}
+        names |= set(parents) | set(parents.values()) | set(config.get("space_leads") or {})
+        names = sorted(clean_space(n) for n in names if clean_space(n) and clean_space(n) != DEFAULT_SPACE)
+        live = {}
+        for r in sessions.values():
+            if is_live(r):
+                live[space_of(r)[0]] = live.get(space_of(r)[0], 0) + 1
+    leads = leads_view()
+    return {"spaces": [{"name": n, "agents": live.get(n, 0), "parent": space_parent(n),
+                        "lead": {k: leads[n][k] for k in ("name", "cwd", "live")} if n in leads else None} for n in names],
+            "default": DEFAULT_SPACE}
+
+
 def agent_session(aid):
     """The live session an agent is running in now, or None."""
     live = [r for r in sessions.values() if aid and r.get("agent") == aid and is_live(r)]
@@ -6548,6 +6607,34 @@ class Handler(BaseHTTPRequestHandler):
             return wrote(web_send(b, via=name), f"send to {b.get('to', '')} {b.get('kind', 'message')}")
         if rest == ["peers"] and method == "GET":
             return self.reply(200, {"peers": local_peers()})
+        if rest == ["spaces"] and method == "GET":
+            return self.reply(200, spaces_view())
+        # Editing an agent as the web UI's Agents page does: rename, role, mute, space, lead, clear. <id> is its
+        # session id (a peer's "id") or its agent id. Auto-approve, terminate and delete stay in your browser.
+        if len(rest) == 3 and rest[0] == "agents" and rest[2] in ("config", "space", "clear") and method == "POST":
+            sid = live_sid(rest[1])
+            if not sid:
+                return wrote((404, {"error": "that agent isn't running"}), f"agent {rest[1]} {rest[2]}")
+            if rest[2] == "config":
+                keep = {k: b[k] for k in ("nickname", "role", "muted") if k in b}
+                if not keep:
+                    return self.reply(400, {"error": "send nickname, role or muted"})
+                return wrote(set_agent_config(sid, keep), f"agent {rest[1]} config {','.join(sorted(keep))}")
+            if rest[2] == "space":
+                if "space" not in b:
+                    return self.reply(400, {"error": "send space: a name, 'unassigned', or '' for its folder's"})
+                return wrote(set_agent_space(sid, b.get("space")), f"agent {rest[1]} space {b.get('space') or '(folder)'}")
+            return wrote(clear_context(sid, f"the app {name}"), f"agent {rest[1]} clear")
+        if len(rest) == 3 and rest[0] == "spaces" and rest[2] == "lead" and method == "POST":
+            aid = str(b.get("id") or "")
+            if not aid:
+                return wrote(set_lead(rest[1], ""), f"space {rest[1]} lead cleared")
+            sid = live_sid(aid)
+            if not sid:
+                return wrote((404, {"error": "that agent isn't running"}), f"space {rest[1]} lead {aid}")
+            with lock:
+                cwd = sessions[sid].get("cwd", "")
+            return wrote(set_lead(rest[1], cwd, sid), f"space {rest[1]} lead {aid}")
         if rest == ["tasks"] and method == "GET":
             with lock:
                 return self.reply(200, {"tasks": sorted(tasks.values(), key=lambda t: -t["created"])[:500]})
@@ -6942,31 +7029,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "config" and method == "POST":
             # One agent's settings, merged here: a page or plugin holding an old copy of every agent's
             # settings must not overwrite changes made since.
-            sid = rest[1]
-            b = self.body()
-            if "role" in b and role_too_long(b["role"]):
-                return self.reply(400, {"error": role_too_long(b["role"])})
-            with lock:
-                cur = config["sessions"].setdefault(sid, {})
-                for k in ("nickname", "muted", "auto_wake"):
-                    if k in b:
-                        cur[k] = b[k]
-                rec = sessions.get(sid)
-                if "auto_approve" in b and rec and rec.get("cwd"):
-                    if not browser or self.key_ok():
-                        return self.reply(403, {"error": "auto-approve is set only from the web UI"})
-                    folders = [f for f in config.get("auto_approve_folders") or [] if f != rec["cwd"]]
-                    config["auto_approve_folders"] = folders + [rec["cwd"]] if b["auto_approve"] else folders
-                # A role set here is this agent's alone, kept across /clear and resume; empty falls back to the folder's.
-                if "role" in b:
-                    cur["role"] = str(b["role"] or "").strip()
-                rec = sessions.get(sid)
-                if rec and "nickname" in b:
-                    name_folder(rec, b["nickname"])
-                save_config()
-            forget_spaces()
-            with lock:
-                return self.reply(200, {"config": client_config(sid), "sessions": config["sessions"]})
+            return self.reply(*set_agent_config(rest[1], self.body(), auto_approve_ok=browser and not self.key_ok()))
 
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("space", "space-file") and method == "POST":
             with lock:
