@@ -144,6 +144,52 @@ class AdminTest(unittest.TestCase):
         code, _ = rig.call("POST", "/api/shutdown", {"version": rig.call("GET", "/api/health")[1]["version"]})
         self.assertEqual(code, 202)
 
+    def signed_in_rig(self):
+        """A daemon whose screen says no, where the test can also act as you in the browser."""
+        rig = Rig(env={"PEERLINK_TEST_ANSWER": "no"})
+        rig.__enter__()
+        self.addCleanup(rig.__exit__, None, None, None)
+        return rig
+
+    def test_a_restart_waits_in_the_inbox_and_a_yes_there_restarts(self):
+        rig = self.signed_in_rig()
+        pid = rig.call("GET", "/api/health")[1]["pid"]
+        code, out = rig.call("POST", "/api/restart", {"by": "George"})
+        self.assertEqual((code, out.get("asked")), (202, True))
+        self.assertIn("Inbox", out["note"])
+        time.sleep(0.3)  # the screen says no: the Inbox still holds it
+        item = next(i for i in rig.user("GET", "/api/inbox")["items"] if i["id"] == "restart")
+        self.assertEqual((item["kind"], item["who"]), ("approval", "George"))
+        # Asking again keeps the one waiting.
+        rig.call("POST", "/api/restart", {"by": "Rex"})
+        self.assertEqual([i["who"] for i in rig.user("GET", "/api/inbox")["items"] if i["id"] == "restart"], ["George"])
+        # An agent with the key can't approve it for you.
+        self.assertEqual(rig.call("POST", "/api/inbox", {"kind": "approval", "id": "restart", "action": "approve"})[0], 403)
+        rig.user("POST", "/api/inbox", {"kind": "approval", "id": "restart", "action": "approve"})
+        # The new copy runs detached from the rig: stop it at the end, as an update would, so no daemon is left behind.
+        self.addCleanup(rig.call, "POST", "/api/shutdown", {"version": "99.0.0"})
+        new = pid
+        for _ in range(150):
+            time.sleep(0.1)
+            try:
+                new = rig.call("GET", "/api/health")[1].get("pid")
+            except OSError:
+                continue  # between the old copy letting go of the port and the new one taking it
+            if new != pid:
+                break
+        self.assertNotEqual(new, pid, rig.output())
+        self.assertFalse([i for i in rig.user("GET", "/api/inbox")["items"] if i["id"] == "restart"])
+
+    def test_a_no_in_the_inbox_leaves_the_daemon_running(self):
+        rig = self.signed_in_rig()
+        pid = rig.call("GET", "/api/health")[1]["pid"]
+        rig.call("POST", "/api/restart", {})
+        rig.user("POST", "/api/inbox", {"kind": "approval", "id": "restart", "action": "deny"})
+        self.assertEqual(rig.call("POST", "/api/inbox", {"kind": "approval", "id": "restart", "action": "approve"}, user=True)[0], 409)
+        time.sleep(0.5)
+        self.assertEqual(rig.call("GET", "/api/health")[1]["pid"], pid)
+        self.assertFalse([i for i in rig.user("GET", "/api/inbox")["items"] if i["id"] == "restart"])
+
     def test_a_newer_plugin_replaces_the_daemon_without_asking(self):
         rig = self.rig("no")
         code, out = rig.call("POST", "/api/shutdown", {"version": "99.0.0"})

@@ -385,8 +385,8 @@ document.addEventListener('change',async e=>{const t=e.target;
 // with data-itext for a one-tap answer (a question's options in Messages, a schedule's Approve on Schedules).
 // What an item is, from its kind and its id: t task, m question, c schedule, s start request, r rule, i feedback.
 const ITYPE={task:{label:'Task for you',badge:'info'},question:{label:'Question',badge:'warn'},schedule:{label:'Schedule',badge:'acc'},
-  spawn:{label:'New agent',badge:'acc'},rule:{label:'Rule',badge:'acc'},pairing:{label:'Pair an app',badge:'warn'},feedback:{label:'Feedback',badge:'mut'}};
-PL.itemType=i=>i.kind!=='approval'?i.kind:/^c\d+$/.test(i.id)?'schedule':/^r\d+$/.test(i.id)?'rule':/^pc\d+$/.test(i.id)?'pairing':'spawn';
+  spawn:{label:'New agent',badge:'acc'},rule:{label:'Rule',badge:'acc'},pairing:{label:'Pair an app',badge:'warn'},restart:{label:'Restart',badge:'warn'},feedback:{label:'Feedback',badge:'mut'}};
+PL.itemType=i=>i.kind!=='approval'?i.kind:/^c\d+$/.test(i.id)?'schedule':/^r\d+$/.test(i.id)?'rule':/^pc\d+$/.test(i.id)?'pairing':i.id==='restart'?'restart':'spawn';
 PL.itemLabel=i=>ITYPE[PL.itemType(i)]?.label||i.kind;
 // Items answered here leave every list at once; dropped from this set when the daemon's list no longer has them,
 // or on Undo. PL.waiting(st) is the inbox less those.
@@ -431,7 +431,7 @@ PL.inboxCard=(i,{who:showWho=true}={})=>{
     acts=`<form class="icard-line" data-iform="done"><input data-itext-in name="text" placeholder="Note for ${esc(who)} (optional)" aria-label="Note for ${esc(who)}" autocomplete="off" enterkeyhint="done"></form>`
       +`<div class="icard-acts">${btn('done','Done','btn-solid')}${btn('failed','Couldn’t do it')}</div>`}
   else if(i.kind==='approval'){body=t==='schedule'?ibody(i.text,''):ibody(i.text,i.title);
-    acts=`<div class="icard-acts">${btn('approve',t==='spawn'?'Approve and start':t==='rule'?'Approve rule':t==='pairing'?'Pair it':'Approve','btn-acc')}${btn('deny','Deny')}</div>`}
+    acts=`<div class="icard-acts">${btn('approve',t==='spawn'?'Approve and start':t==='rule'?'Approve rule':t==='pairing'?'Pair it':t==='restart'?'Approve restart':'Approve','btn-acc')}${btn('deny','Deny')}</div>`}
   else{body=ibody(i.text,i.title);
     acts=`<div class="icard-acts">${btn('accepted','Accept','btn-out')}${btn('dismissed','Dismiss')}</div>`}
   const badge=PL.badge(ty.badge,t==='feedback'&&i.type?`${ty.label} · ${i.type}`:ty.label);

@@ -33,7 +33,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.9.56"
+VERSION = "0.9.57"
 # A fingerprint of this file: an agent whose plugin ships different code at the same version replaces the daemon.
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
@@ -247,6 +247,8 @@ dir_summaries = {}  # cwd -> {summary, name, ts}: what the last agent there was 
 used_nonces = {}   # nonce -> expiry
 web_sessions = {}  # cookie_id(cookie) -> expiry; kept on disk, so a daemon restart doesn't sign browsers out
 paired = [None]  # clientlink.Clients: apps you paired to act for you (/api/client/*), set up by serve()
+pending_restart = {}  # a restart waiting for your yes in the Inbox: {id, created, who}; gone with the daemon
+server_ref = [None]  # the running server, so a yes from the Inbox can restart it
 WEB_SESSIONS_PATH = os.path.join(HOME, "web_sessions.json")
 
 
@@ -3091,6 +3093,13 @@ def inbox_items():
                  "title": f"Standing rule for {'every space' if r['space'] == '*' else r['space']}",
                  "text": f"{r['text']}\n\nApproving it: every agent in {'every space' if r['space'] == '*' else r['space'] + ' and the spaces inside it'} gets it in its instructions, and keeps it after a context clear."}
                 for r in rules.values() if r["status"] == "pending"]
+        if pending_restart:
+            new = disk_version()
+            out.append({"kind": "approval", "id": "restart", "who": pending_restart["who"], "since": pending_restart["created"],
+                        "title": "Restart the peerlink daemon" + (f" ({VERSION} → {new})" if new != VERSION else ""),
+                        "text": f"Restarting loads the code installed now (version {new}; running {VERSION}). Agents "
+                                f"reconnect by themselves and no messages or tasks are lost; the web UI and the app reload "
+                                f"in a few seconds."})
     if paired[0]:
         out += [{"kind": "approval", "id": p["id"], "who": p["name"], "since": p["created"], "pairing": True,
                  "title": f"Pair the app \"{p['name']}\" (code {p['code']})",
@@ -3125,6 +3134,8 @@ def inbox_act(body, discord_from=None, client=None):
     if kind == "approval":
         if action not in ("approve", "deny"):
             return 400, {"error": "a request to start an agent is approved or denied"}
+        if iid == "restart":
+            return decide_restart(action == "approve", chatlink.name(discord_from["channel_id"]) if discord_from else f"the app {client}" if client else "the web UI")
         decide = decide_schedule if iid in schedules else decide_rule if iid in rules else decide_spawn
         return decide(iid, action == "approve", chatlink.name(discord_from["channel_id"]) if discord_from else f"the app {client}" if client else "the web UI")
     if kind == "feedback":
@@ -7264,7 +7275,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if rest == ["restart"] and method == "POST":
             if not (browser and not self.key_ok()):
-                return self.reply(*ask_then("Restart the peerlink daemon?", "Restart", lambda: restart_self(self.server)))
+                # Asked in your Inbox (the phone and Discord's Inbox too) and on screen: the first yes restarts.
+                request_restart(self.body().get("by"))
+                code, out = ask_then("Restart the peerlink daemon?", "Restart", lambda: decide_restart(True, "the screen"))
+                return self.reply(202, {"asked": True, "note": "Asked in your Inbox (the web UI and the phone app)"
+                                        + (" and on this machine's screen" if code == 202 else "") + "; it restarts on your yes."})
             self.reply(200, {"ok": True})
             threading.Thread(target=restart_self, args=(self.server,), daemon=True).start()
             return
@@ -7360,6 +7375,37 @@ def detach():
     print(json.dumps({"running": bool(health()), "started": True}))
 
 
+def disk_version():
+    """The version in this file as it is on disk now, which a restart loads: newer than VERSION after an update."""
+    try:
+        with open(os.path.abspath(__file__), encoding="utf-8") as f:
+            m = re.search(r'^VERSION = "([^"]+)"', f.read(), re.M)
+        return m.group(1) if m else VERSION
+    except OSError:
+        return VERSION
+
+
+def request_restart(who=""):
+    """A restart a key holder asked for waits in your Inbox as an approval, so you can say yes from the phone or the
+    web UI as well as on this machine's screen. One at a time: asking again keeps the first."""
+    with lock:
+        if not pending_restart:
+            pending_restart.update({"id": "restart", "created": time.time(), "who": str(who or "")[:80] or "an agent"})
+        return dict(pending_restart)
+
+
+def decide_restart(approve, via):
+    """Yes or no for the waiting restart, from the Inbox, the phone or the screen: whichever answers first."""
+    with lock:
+        if not pending_restart:
+            return 409, {"error": "no restart is waiting: it was already answered"}
+        pending_restart.clear()
+    log("restart", "approved" if approve else "denied", "via", via)
+    if approve and server_ref[0]:
+        threading.Thread(target=restart_self, args=(server_ref[0],), daemon=True).start()
+    return 200, {"restart": "approved" if approve else "denied"}
+
+
 def restart_self(server):
     """Hand the port to a fresh copy of this file (it may be a newer version)."""
     subprocess.Popen([sys.executable, "-X", "utf8", os.path.abspath(__file__), "start", "--after-restart"],
@@ -7409,6 +7455,7 @@ def serve():
                 log("another daemon holds port", PORT, "-", err)
                 sys.exit(0)
             time.sleep(0.2)
+    server_ref[0] = server
     start_discord()
     start_telegram()
     start_slack()
@@ -7647,13 +7694,16 @@ def cli_stop(args):
 def cli_restart(args):
     before = health()
     if before:
-        local_call("POST", "/api/restart", {})
-        print("Asked on your screen: say Restart there.")
+        out = local_call("POST", "/api/restart", {"by": " ".join(args[args.index("--by") + 1:][:1]) if "--by" in args else ""})
+        print((out or {}).get("note") or "Asked in your Inbox and on your screen.")
         for _ in range((ASK_TIMEOUT_S + 15) * 10):
             time.sleep(0.1)
             now = health()
             if now and now.get("pid") != before.get("pid"):
                 break
+        else:
+            print("Not restarted yet: it waits in your Inbox until you approve it there.")
+            return
     else:
         detach_quiet()
     print("running" if health() else "peerlink: the daemon did not start; see " + LOG_PATH)
