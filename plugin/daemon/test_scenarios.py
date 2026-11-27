@@ -2,6 +2,7 @@
 restart. Run: python3 -m unittest discover -s plugin/daemon"""
 import os
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -10,7 +11,7 @@ import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from rig import Agent, Rig  # noqa: E402
+from rig import DAEMON, Agent, Rig  # noqa: E402
 
 
 class ScenarioTest(unittest.TestCase):
@@ -19,6 +20,16 @@ class ScenarioTest(unittest.TestCase):
         rig.__enter__()
         self.addCleanup(rig.__exit__, None, None, None)
         return rig
+
+    def test_a_second_daemon_that_finds_the_port_taken_leaves_every_state_file_alone(self):
+        # After a reboot or an upgrade, each agent's plugin may start a daemon at once: the losers must write nothing.
+        rig = self.rig()
+        before = {n: os.stat(os.path.join(rig.home, n)).st_mtime_ns for n in os.listdir(rig.home)}
+        out = subprocess.run([sys.executable, "-X", "utf8", DAEMON, "serve"], env=rig.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0)
+        self.assertIn("another daemon holds port", out.stdout)
+        after = {n: os.stat(os.path.join(rig.home, n)).st_mtime_ns for n in os.listdir(rig.home)}
+        self.assertEqual({n: t for n, t in after.items() if n != "rig.log"}, {n: t for n, t in before.items() if n != "rig.log"})
 
     def test_a_message_handed_out_but_not_acked_survives_kill_9(self):
         rig = self.rig()
@@ -34,6 +45,29 @@ class ScenarioTest(unittest.TestCase):
         self.assertEqual([(m["id"], m["text"]) for m in again], [(handed[0]["id"], "Deploy is blocked on you.")])
         rig.crash()  # acked this time: nothing comes back
         self.assertEqual(core.poll(), [])
+
+    def test_an_announcement_says_who_is_idle_and_wakes_them_only_when_asked(self):
+        rig = self.rig()
+        _, core, loop = self.team(rig)
+        loop.poll()  # idle, what it's told on joining read
+        out = core.send(to="space", text="Freeze on main.", kind="announcement")
+        self.assertIn("1 of them is idle and won't read it until", out["note"])
+        self.assertNotIn("wake", loop.expect("Freeze on main."))  # waits for its next turn
+        out = core.send(to="space", text="Everyone resume.", kind="announcement", wake=True)
+        self.assertEqual(out["note"], "1 idle agent starts a turn on it")
+        self.assertTrue(loop.expect("Everyone resume.")["wake"])
+
+    def test_setting_a_summary_never_takes_messages_a_new_agent_has_waiting(self):
+        # A hired worker sets its first summary a second after starting: that heartbeat once took its first prompt
+        # and dropped it.
+        rig = self.rig()
+        chief, core, _ = self.team(rig)
+        core.poll()
+        chief.send(to="core", text="Your first prompt.")
+        for body in ({"summary": "starting"}, {"summary": "starting", "inbox": False, "ack": []}):
+            code, out = rig.call("POST", f"/api/sessions/{core.sid}/heartbeat", body)
+            self.assertEqual((code, out.get("inbox", [])), (200, []))
+        self.assertEqual([m["text"] for m in core.poll()], ["Your first prompt."])
 
     def test_a_summary_posted_while_a_message_waits_does_not_swallow_it(self):
         # The plugin posts its seed summary as a session starts, when a spawn's first prompt is already queued, and
@@ -169,6 +203,14 @@ class ScenarioTest(unittest.TestCase):
         self.assertEqual(code, 404)
         self.assertIn("isn't approved", out["error"])
         self.assertEqual(rig.call("POST", "/api/approvals/da1/revoke", {})[0], 404)
+
+    def test_an_agent_closes_spaces_to_herdr_joins_but_only_you_open_one(self):
+        rig = self.rig()
+        self.assertEqual(rig.call("PUT", "/api/config", {"herdr_join_never": "ops"})[0], 200)
+        self.assertEqual(rig.call("PUT", "/api/config", {"herdr_join_never": "ops, ledger"})[0], 200)
+        code, out = rig.call("PUT", "/api/config", {"herdr_join_never": "ledger"})
+        self.assertEqual((code, out["error"]), (403, "only the web UI takes a space off herdr_join_never"))
+        self.assertEqual(rig.user("PUT", "/api/config", {"herdr_join_never": ""})["herdr_join_never"], "")
 
     def test_work_goes_down_a_tree_of_tasks_and_word_comes_back_without_a_relay(self):
         rig = self.rig()
@@ -503,6 +545,18 @@ class ScenarioTest(unittest.TestCase):
         self.assertEqual(register(loop.sid, "pixel", pixel.cwd, "pixel-2"), "pixel-2")
         self.assertEqual(lead.peers()["loop"]["cwd"], loop.cwd)
 
+    def test_a_plugin_that_reloads_as_it_restarts_the_daemon_keeps_its_agents_name(self):
+        # A hired worker named shop-client in app-wt-x: its plugin reloaded onto a new version and restarted the daemon
+        # in the same moment, so neither remembered the name, and it came back as its folder's.
+        rig = self.rig()
+        folder = rig.folder("app-wt-x")
+        worker = Agent(rig, "shop-client", folder)
+        worker.register()
+        self.assertEqual(worker.name, "shop-client")
+        rig.restart()
+        code, out = rig.call("POST", "/api/sessions", {"id": worker.sid, "name": "app-wt-x", "had_name": None, "cwd": folder, "plugin": "rig"})
+        self.assertEqual((code, out["name"]), (200, "shop-client"))
+
     def test_one_folder_spelled_two_ways_stays_one_agent(self):
         rig = self.rig()
         lead = rig.agent("lead", space="acme")
@@ -636,6 +690,23 @@ class ScenarioTest(unittest.TestCase):
         loop.call("POST", f"/api/tasks/{sub}", {"status": "done", "note": "Merged."})
         self.assertEqual(rig.call("POST", f"/api/tasks/{sub}/note", {"text": "Thanks."}, user=True)[0], 409)
 
+
+    def test_two_live_sessions_resuming_one_conversation_never_take_turns(self):
+        """The conversation resumed in a second terminal while the first still runs is another agent there."""
+        rig = self.rig()
+        cwd = rig.folder("shopfront")
+        reg = lambda sid, term, pid, succeeds=None: rig.call("POST", "/api/sessions", {
+            "id": sid, "name": "shopfront", "had_name": "shopfront" if succeeds else None, "cwd": cwd, "plugin": "rig",
+            "terminal": term, "pid": pid, "succeeds": succeeds})
+        self.assertEqual(reg("old", "tmux:%0@1", os.getppid())[1]["name"], "shopfront")
+        self.assertEqual(reg("new", "hc:t7@2", os.getpid(), succeeds="old")[1]["name"], "shopfront-2")
+        for _ in range(3):
+            for sid in ("old", "new"):
+                code, out = rig.call("POST", f"/api/sessions/{sid}/heartbeat", {"busy": False, "ack": []})
+                self.assertEqual(code, 200, out)
+        names = {p["id"]: p["name"] for p in rig.call("GET", "/api/peers?local=1")[1]["peers"]}
+        self.assertEqual((names.get("old"), names.get("new")), ("shopfront", "shopfront-2"))
+        self.assertIn("Two Claude sessions tried to be shopfront", rig.output())
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ const REPLY_HINT = '(Reply with send_message, reply_to the id, only if a reply i
 
 const DAEMON = 'http://127.0.0.1:7899'
 // The daemon this plugin ships; an older one running is replaced.
-const DAEMON_VERSION = '0.9.55'
+const DAEMON_VERSION = '0.9.115'
 // Recent work in this folder (Claude Code's own titles, commits) counts this far back.
 const HISTORY_DAYS = 14
 
@@ -35,6 +35,7 @@ type ClientConfig = {
   parent?: string
   // How this agent leads its space: you picked it, or it was alone there.
   leads?: '' | 'set' | 'only'
+  hired_by?: string
   space_parent?: string
   // Spaces your user added this agent's folder to, on top of its own.
   also?: string[]
@@ -78,6 +79,8 @@ const HELP = `peerlink commands:
   /peerlink [status]       daemon, this agent, its summary
   /peerlink web            open the web UI (one-time sign-in link)
   /peerlink issues         the last problems agents reported with peerlink
+  /peerlink approvals      what waits for your yes: new agents, schedules, rules, resuming after a restart
+  /peerlink approve <id> | deny <id>   answer one, confirmed on your screen
   /peerlink update         install the latest peerlink; every agent reloads itself when idle
   /peerlink restart        restart the daemon
   /peerlink rotate-key     new key; signs out every browser
@@ -117,6 +120,8 @@ let handoff = ''
 // its next prompt rather than starting a turn of its own.
 let nudge = ''
 let nudgedFor = ''
+let nudgedAt = 0
+const NUDGE_STEP = 50000
 // Messages that reached the session, so one the daemon hands out again isn't shown twice; and acks it hasn't taken yet.
 const placed = new Set<string>()
 let unacked: string[] = []
@@ -144,14 +149,28 @@ let turnGiven: string[] = []
 let lastGiven: string[] = []
 let failure = ''
 let pid: number | undefined
+// Since when Claude Code has refused to start this session's turns (a wake's prompt, its own reload), told to the
+// daemon so the agent shows as needing a prompt typed in, not idle; 0 once a turn starts. The messages a refused wake
+// put in the transcript wait there unread: held, not acked, until a turn takes them.
+let stuckSince = 0
+let stuckHeld: PeerMessage[] = []
 
 // Whether this runs on Windows, as the plugin's own path says: C:\\… or C:/….
 const onWindows = ($: EngineInterface) => /^[A-Za-z]:[\\/]/.test($.plugin.root)
 
-// This Claude Code process, so the daemon can end it if a requested exit doesn't happen, match it to the spawn that
-// started it, and title its terminal. On Windows Git Bash's sh would give its own process numbers, so Python says
-// (the daemon checks the process is Claude Code's, and walks up to it if Python's parent was a shell in between).
+// On Windows, Claude Code's own process id: the nearest claude or node process above this PowerShell. Git Bash's sh
+// would give its own process numbers, not Windows'.
+export const WINDOWS_PID_PS = [
+  '$p = Get-CimInstance Win32_Process -Filter "ProcessId=$PID"',
+  'for ($i = 0; $i -lt 8 -and $p; $i++) { $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)"; if ($p.Name -match "^(claude|node)(\\.exe)?$") { $p.ProcessId; break } }',
+].join('; ')
+// This Claude Code process, so the daemon can end it if a requested exit doesn't happen, and can tell which of the
+// agents it started this is.
 async function processId($: EngineInterface) {
+  if (pid === undefined && onWindows($)) {
+    const run = await $.process.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_PID_PS], { timeoutMs: 10000 }).catch(() => undefined)
+    pid = Number(run?.stdout.trim()) || 0
+  }
   if (pid === undefined) {
     const py = onWindows($) ? await pythonCmd($) : []
     const cmd = onWindows($) ? (py.length ? [...py, '-c', 'import os; print(os.getppid())'] : []) : ['sh', '-c', 'echo $PPID']
@@ -160,8 +179,39 @@ async function processId($: EngineInterface) {
   }
   return pid || undefined
 }
+// The terminal this session runs in, so a restart in the same pane is known as the same agent where several share a
+// folder: tmux's pane (a herdr terminal's id reaches every tmux pane inside it), else herdr's terminal id, else the
+// tty of the Claude Code process; '' when none can be told (no tty prints ? on Linux, ?? on macOS). Each of those is
+// handed out again (a closed tab's tty, tmux's pane ids after its server restarts), so the key ends in the pid of the
+// shell the pane started with, the topmost process on its tty: a restart in the same pane keeps it, a new tab doesn't.
+export const TERMINAL_SH = [
+  'y=$(ps -o tty= -p $PPID 2>/dev/null | tr -d " "); case "$y" in ""|"?"|"??") exit 0;; esac',
+  'if [ -n "$TMUX_PANE" ]; then t="tmux:$TMUX_PANE"; elif [ -n "$HC_TERMINAL_ID" ]; then t="hc:$HC_TERMINAL_ID"; else t="tty:$y"; fi',
+  'p=$PPID; i=0',
+  'while [ $i -lt 30 ]; do q=$(ps -o ppid= -p $p 2>/dev/null | tr -d " "); [ -n "$q" ] && [ "$q" -gt 1 ] || break; [ "$(ps -o tty= -p $q 2>/dev/null | tr -d " ")" = "$y" ] || break; p=$q; i=$((i+1)); done',
+  'echo "$t@$p"',
+].join('\n')
+let terminal: string | undefined
+async function terminalOf($: EngineInterface) {
+  if (terminal === undefined && onWindows($)) {
+    // No ps or tty on Windows: in a herdr terminal, its id and the pid hc reports for it (the program it started).
+    const id = (await $.env.get('HC_TERMINAL_ID')) || ''
+    let top = 0
+    if (id) {
+      const run = await $.process.run(['hc', 'get', id, '--json'], { timeoutMs: 5000 }).catch(() => undefined)
+      try { top = Number(JSON.parse(run?.stdout || '{}').pid) || 0 } catch {}
+    }
+    terminal = id && top ? `hc:${id}@${top}` : ''
+  }
+  if (terminal === undefined) {
+    const run = await $.process.run(['sh', '-c', TERMINAL_SH], { timeoutMs: 3000 }).catch(() => undefined)
+    terminal = run?.stdout.trim() || ''
+  }
+  return terminal || undefined
+}
 let cancelPoll: (() => void) | undefined
 let lastRoster = ''
+let lastPeers = new Map<string, { who: string; line: string }>() // the roster this conversation last saw, by agent
 // Whether this session's prompt.compose and prompt.context hooks have run. An org's managed plugin can send those
 // events past every user plugin; then what they carry (the role and guidance, open threads, announcements) rides on
 // the next prompt instead, sent again only when it changes or the conversation starts over.
@@ -172,6 +222,11 @@ let contextRan = false
 let turnsSinceLoad = 0
 let composeOff = false
 let sentGuidance = ''
+// Who this agent is among its peers (name, space, role, routes, leads) and its user's rules, as this conversation last
+// had them. They ride in the conversation, not the system prompt: a change to the system prompt rewrites the prompt
+// cache for the whole conversation, of every agent at once when a rule changes. Only what changed is sent.
+let sentPlace: string | undefined
+let sentRules: string[] = []
 let sentThreads = false
 let contextTokens = 0 // the context's size at the last prompt, to tell a compaction by
 let contextFor = ''
@@ -220,10 +275,14 @@ let reloading = false
 // When the reload was queued, told to the daemon: a queued command can sit unrun (a dialog open in the terminal,
 // no turn ever ending), and the web UI then says so rather than leaving the agent quietly behind.
 let reloadQueued = 0
+// A reload Claude Code refused is tried again after 30s, then 5 minutes, then every 30: not every check.
+const RELOAD_BACKOFF_MS = [30_000, 300_000, 1_800_000]
+let reloadFails = 0
+let reloadRetryAt = 0
 async function reloadIfUpdated($: EngineInterface) {
   if (reloading || cfg?.auto_reload === false) return
   const now = await $.clock.now()
-  if (now - lastInstallCheck < 30_000) return
+  if (now - lastInstallCheck < 30_000 || now < reloadRetryAt) return
   lastInstallCheck = now
   const installed = await installedVersion($)
   if (!installed || !isOlder(DAEMON_VERSION, installed)) return
@@ -231,10 +290,14 @@ async function reloadIfUpdated($: EngineInterface) {
   reloadQueued = now
   $.ui.toast(`peerlink: updating to ${installed}`)
   $.ui.log(`peerlink: ${installed} is installed; reloading plugins to use it`)
-  await $.command.run({ command: 'reload-plugins' }).catch(() => {
+  await $.command.run({ command: 'reload-plugins' }).catch(async () => {
     reloading = false
     reloadQueued = 0
-    $.ui.log(`peerlink: ${installed} is installed; run /reload-plugins to use it`)
+    const wait = RELOAD_BACKOFF_MS[Math.min(reloadFails, RELOAD_BACKOFF_MS.length - 1)]!
+    reloadFails++
+    reloadRetryAt = (await $.clock.now()) + wait
+    stuckSince ||= now
+    $.ui.log(`peerlink: ${installed} is installed, but Claude Code refused /reload-plugins; run it yourself (tried again in ${Math.round(wait / 60_000) || 1}m)`)
   })
 }
 
@@ -355,7 +418,7 @@ async function branchOf($: EngineInterface, cwd: string) {
   const sha = name ? '' : await git($, cwd, ['rev-parse', '--short', 'HEAD'])
   const head = name || (sha ? `detached @ ${sha}` : 'detached')
   // A linked worktree keeps its git dir apart from the main checkout's.
-  const worktree = dirs[0] !== dirs[1] ? dirs[2]?.split('/').filter(Boolean).at(-1) : ''
+  const worktree = dirs[0] !== dirs[1] ? dirs[2]?.split(/[\\/]/).filter(Boolean).at(-1) : ''
   return worktree ? `${head} (worktree ${worktree})` : head
 }
 
@@ -381,7 +444,7 @@ const FOLDERS_KEPT = 50
 // directory (it can follow a shell cd), and an agent that re-registers from ~/Repos must not become "Repos".
 // The pin holds only within the Claude Code process that set it: a new process resuming the same session id from
 // another folder (claude --resume there) is that folder's agent. A pin from before 0.9.49 has no process: it's kept and
-// this process stamped on it. Where there's no process id (Windows), a pin is kept as it was.
+// this process stamped on it. Where there's no process id, a pin is kept as it was.
 // `succeeds`: the session this one continues after a /clear or resume, whose folder it keeps.
 type Pin = { cwd: string; pid?: number }
 async function agentFolder($: EngineInterface, succeeds?: string) {
@@ -420,7 +483,7 @@ async function announce($: EngineInterface, succeeds?: string) {
     summary: summary || undefined,
     plugin: DAEMON_VERSION,
     pid: await processId($),
-    hc_terminal: (await $.env.get('HC_TERMINAL_ID')) || undefined,
+    terminal: await terminalOf($),
   })
   if (res.ok) {
     myName = res.data.name
@@ -540,14 +603,21 @@ function acked($: EngineInterface, batch: PeerMessage[], verify = false) {
 }
 
 // The messages that arrived mid-turn and are still owed a reply when it ends go back to the front of the queue.
+// Whom this turn's send_message calls went to: a sender the agent wrote back to this turn isn't chased, even when the
+// answer didn't name the message it answers (each chase costs the agent a whole turn).
+let sentThisTurn = new Set<string>()
 async function chase($: EngineInterface) {
   const arrived = midTurn
+  const talked = sentThisTurn
   midTurn = []
+  sentThisTurn = new Set()
   if (!arrived.length || !sessionId) return
   const res = await call($, 'GET', `/api/sessions/${sessionId}/threads`).catch(() => undefined)
   if (!res?.ok) return
   const owed = new Set(((res.data.owes ?? []) as any[]).map(t => t.id))
-  const again = arrived.filter(m => owed.has(m.id) && !chased.has(m.id) && !pending.some(p => p.id === m.id))
+  const again = arrived.filter(
+    m => owed.has(m.id) && !chased.has(m.id) && !pending.some(p => p.id === m.id) && !talked.has(m.from) && !talked.has(String(m.from_name ?? '').toLowerCase()),
+  )
   for (const m of again) chased.add(m.id)
   if (chased.size > 500) for (const id of [...chased].slice(0, chased.size - 500)) chased.delete(id)
   if (again.length) pending = [...again.map(m => ({ ...m, unanswered: true, wake: true })), ...pending]
@@ -668,7 +738,8 @@ async function deliverOnce($: EngineInterface) {
       notices = [...heard, ...notices]
       return
     }
-    acked($, batch)
+    stuckHeld.push(...batch)
+    stuckSince ||= now
     for (const m of batch.filter(m => !heard.includes(m))) $.ui.log(`${logLine(m)}  (couldn't start a turn: read with your next prompt)`)
     $.ui.toast(`Message from ${batch.map(m => m.from_name).join(', ')}, waiting for your next prompt`)
     return
@@ -686,6 +757,10 @@ function turnStarted($: EngineInterface, text: unknown) {
     pending = pending.filter(m => !framedIds.includes(m.id))
     acked($, framedIds.map(id => ({ id }) as PeerMessage))
   }
+  // Any turn reads the transcript: what a refused wake left there has reached the agent now.
+  if (stuckHeld.length) acked($, stuckHeld)
+  stuckHeld = []
+  stuckSince = 0
   // A turn you started by typing isn't the one the prompt asked for.
   if (!submitted || (typeof text === 'string' && text && !submitted.batch.some(m => text.includes(m.id)))) return
   acked($, submitted.batch, true)
@@ -797,9 +872,23 @@ async function clearNow($: EngineInterface) {
   if (!clearing) return
   clearing = false
   $.ui.toast(`peerlink: clearing context, as asked ${clearAskedBy || 'from the web UI'}`)
+  const own = !!handoff
   clearAskedBy = ''
   await $.command.run({ command: 'clear' }).catch(() => undefined)
+  // Cleared by its own choice between tasks: start the fresh context on its notes rather than leave it idle until
+  // someone writes, since the notes usually name what's next. Not while the usage limit holds, nor with wake off.
+  // The notes go in the prompt itself: the prompt hooks that carry them don't run for a submitted prompt, and taking
+  // them here means a host that does run those hooks doesn't show them twice.
+  if (own && !limit && cfg?.auto_wake_idle !== false) {
+    const notes = handoffBlock() || 'You cleared your context after your last task.'
+    await $.prompt
+      .submit({ text: `${notes}\n\nCarry on from the notes you left yourself: start what they name as next, or, if nothing is, end the turn in one line.` })
+      .catch(() => undefined)
+  }
 }
+
+let stepModel = ''
+let stepEffort = ''
 
 async function poll($: EngineInterface) {
   if (!sessionId) return
@@ -809,8 +898,13 @@ async function poll($: EngineInterface) {
     const old = sessionId
     sessionId = now
     lastRoster = ''
+    lastPeers = new Map()
     sentGuidance = ''
+    if (!contextRan) sentPlace = undefined // with prompt.context running, it sends the new conversation all of it
     sentThreads = false
+    // What a refused wake left in the old conversation's transcript is gone with it: put it to the new one.
+    pending = [...stuckHeld, ...pending.filter(p => !stuckHeld.some(m => m.id === p.id))]
+    stuckHeld = []
     await announce($, old)
     return
   }
@@ -819,8 +913,8 @@ async function poll($: EngineInterface) {
     const ack = unacked
     unacked = []
     // What's here on purpose, waiting for the next turn: the daemon needn't hand it out again while this says so.
-    const holding = [...pending, ...notices].map(m => m.id)
-    res = await call($, 'POST', `/api/sessions/${sessionId}/heartbeat`, { busy, activity: busy ? activity : undefined, context: await contextPercent($), branch: await freshBranch($), reload_queued: reloadQueued, ack, holding })
+    const holding = [...pending, ...notices, ...stuckHeld].map(m => m.id)
+    res = await call($, 'POST', `/api/sessions/${sessionId}/heartbeat`, { busy, activity: busy ? activity : undefined, context: await contextPercent($), branch: await freshBranch($), reload_queued: reloadQueued, ack, holding, stuck: stuckSince, model: (await $.session.model().catch(() => '')) || stepModel || undefined, effort: stepEffort || undefined })
     if (!res.ok) unacked.push(...ack)
   } catch {
     // Either may fail again (the daemon still starting): the next poll tries again.
@@ -867,13 +961,15 @@ async function poll($: EngineInterface) {
     await runNext($)
   }
   // The daemon hands a message out again until it's acked: skip one already here or already in the session.
-  const held = new Set([...pending, ...notices, ...(submitted?.batch ?? [])].map(m => m.id))
+  const held = new Set([...pending, ...notices, ...stuckHeld, ...(submitted?.batch ?? [])].map(m => m.id))
   const inbox = (res.data.inbox as PeerMessage[]).filter(m => !held.has(m.id) && !placed.has(m.id))
-  for (const m of inbox.filter(m => m.kind === 'announcement')) {
+  // An announcement sent with wake starts a turn like a message; any other waits for the next turn.
+  const quiet = (m: PeerMessage) => m.kind === 'announcement' && !m.wake
+  for (const m of inbox.filter(quiet)) {
     notices.push(m)
     $.ui.log(`${logLine(m)}  (read at the next turn)`)
   }
-  pending.push(...inbox.filter(m => m.kind !== 'announcement'))
+  pending.push(...inbox.filter(m => !quiet(m)))
   await resubmitLost($)
   await verifyLanded($).catch(() => undefined)
   if (cfg && before !== cfg.poll_interval_ms) startPolling($)
@@ -930,17 +1026,25 @@ async function rosterContext($: EngineInterface) {
   const peers = (res.data.peers as any[]).filter(p => !p.muted).slice(0, 12)
   const roster = peers.map(peerLine).join('\n')
   // Sent again only when who's there, or what they're for, changes: not each time a summary or context moves.
-  const who = peers.map(p => [p.name, p.cwd, p.space, p.role, spaceTag(p)].join('|')).join('\n')
+  const key = (p: any) => [p.name, p.cwd, p.space, p.role, spaceTag(p)].join('|')
+  const who = peers.map(key).join('\n')
   if (who === lastRoster) return undefined
+  const seen = lastRoster ? lastPeers : undefined
   lastRoster = who
-  return peers.length
-    ? `Peer agents now live (send_message to reach one):\n${roster}`
-    : 'peerlink: no other agents are live in your space now.'
+  lastPeers = new Map(peers.map(p => [p.remote ? `${p.name}@${p.host}` : p.name, { who: key(p), line: peerLine(p) }]))
+  if (!peers.length) return 'peerlink: no other agents are live in your space now.'
+  const full = `Peer agents now live (send_message to reach one):\n${roster}`
+  if (!seen) return full
+  // After that, only who came, changed or left: workers come and go all day, and the rest of the list stands.
+  const came = [...lastPeers].filter(([id, p]) => seen.get(id)?.who !== p.who).map(([, p]) => p.line)
+  const left = [...seen.keys()].filter(id => !lastPeers.has(id))
+  const diff = `Peer agents changed:${came.length ? `\n${came.join('\n')}` : ''}${left.length ? `\nNo longer live: ${left.join(', ')}.` : ''}`
+  return diff.length < full.length ? diff : full
 }
 
 async function postSummary($: EngineInterface, next: string, kind: 'seed' | 'model' | 'manual', headline = '') {
   summary = next.slice(0, 300)
-  await call($, 'POST', `/api/sessions/${sessionId}/heartbeat`, { summary, headline: headline.slice(0, 80), summary_kind: kind })
+  await call($, 'POST', `/api/sessions/${sessionId}/heartbeat`, { summary, headline: headline.slice(0, 80), summary_kind: kind, inbox: false })
 }
 
 function clip(text: string, n: number) {
@@ -998,7 +1102,7 @@ async function lastSessionTitle($: EngineInterface, cwd: string) {
 // A first summary with no model call: what the last agent here did, the project, and its recent commits.
 async function seedSummary($: EngineInterface, cwd: string) {
   const root = (await $.session.repo())?.root ?? cwd
-  const name = root.split('/').filter(Boolean).at(-1) ?? 'project'
+  const name = root.split(/[\\/]/).filter(Boolean).at(-1) ?? 'project'
   const [description, title, commits] = await Promise.all([
     projectDescription($, root),
     lastSessionTitle($, cwd),
@@ -1067,6 +1171,15 @@ function startPolling($: EngineInterface) {
   cancelPoll = () => timer.cancel()
 }
 
+// How long the rules lead's question waits in its terminal before it counts as dismissed.
+const RULE_ASK_MS = 180_000
+
+async function proposeRule($: EngineInterface, rule: string) {
+  const res = await call($, 'POST', '/api/rules', { by: sessionId, text: rule })
+  if (!res.ok) return `Not added: ${res.data.error ?? res.status}`
+  return `Rule ${res.data.rule.id} for ${res.data.rule.space} waits for your user's approval.${res.data.note ? ` ${res.data.note}` : ''} You'll get a message when they decide; follow it yourself meanwhile.`
+}
+
 function text(t: string) {
   return { result: t } as any
 }
@@ -1081,7 +1194,7 @@ async function listPeers($: EngineInterface, withIds: boolean) {
   return peers
     .map(
       p =>
-        `- ${p.name}${p.remote ? '@' + p.host : ''}${withIds ? ` (id ${p.id})` : ''}${spaceTag(p)} — ${p.busy ? 'busy' : 'idle'}${p.muted ? ', muted' : ''}\n  dir: ${p.cwd}${p.branch ? ` [${p.branch}]` : ''}${p.role ? `\n  role: ${oneLine(p.role, 400)}` : ''}\n  summary: ${p.summary ? p.summary + summaryAge(p) : '(none)'}${taskNote(p)}`,
+        `- ${p.name}${p.remote ? '@' + p.host : ''}${withIds ? ` (id ${p.id})` : ''}${spaceTag(p)} — ${p.stuck ? "can't start turns: needs a prompt typed in its terminal" : p.busy ? 'busy' : 'idle'}${p.muted ? ', muted' : ''}\n  dir: ${p.cwd}${p.branch ? ` [${p.branch}]` : ''}${p.role ? `\n  role: ${oneLine(p.role, 400)}` : ''}\n  summary: ${p.summary ? p.summary + summaryAge(p) : '(none)'}${taskNote(p)}`,
     )
     .join('\n')
 }
@@ -1135,10 +1248,37 @@ function rulesText() {
   return `\nStanding rules from your user. They hold in every task, and outrank a schedule's text and your own notes:\n${rules.map(r => `- ${r.text}`).join('\n')}`
 }
 
-// The system prompt's peerlink section: who this agent is to its peers, its role, and how to work with them.
+// The system prompt's peerlink section: how to work with peers. Only what rarely changes, so the prompt cache holds.
 function guidanceText() {
   if (!cfg || cfg.muted) return ''
-  return `# Peer agents\nPeers know you as "${myName}"${cfg.space && cfg.space !== 'default' ? ` in the "${cfg.space}" space; you only see agents in that space${[cfg.parent, ...(cfg.also ?? [])].filter(Boolean).map(s => ` and "${s}"`).join('')}` : ''}.${hierarchyGuidance()}\n${cfg.guidance ?? ''}${rulesText()}`
+  return `# Peer agents\n${cfg.guidance ?? ''}`
+}
+
+// Who this agent is to its peers: its name, space, role, routes and place in the hierarchy.
+function whoText() {
+  if (!cfg) return ''
+  return `Peers know you as "${myName}"${cfg.space && cfg.space !== 'default' ? ` in the "${cfg.space}" space; you only see agents in that space${[cfg.parent, ...(cfg.also ?? [])].filter(Boolean).map(s => ` and "${s}"`).join('')}` : ''}.${hierarchyGuidance()}`
+}
+
+// The place and rules for this conversation: all of them when it starts (fresh), and after that only what changed.
+function placeUpdate(fresh = false) {
+  if (!cfg || cfg.muted) return ''
+  const place = whoText()
+  const rules = (cfg.rules ?? []).map(r => r.text)
+  const out: string[] = []
+  if (fresh || sentPlace === undefined) {
+    out.push(`${place}${rulesText()}`)
+  } else {
+    if (place !== sentPlace) out.push(`Your place among your peers changed. It is now:\n${place}`)
+    const added = rules.filter(r => !sentRules.includes(r))
+    const gone = sentRules.filter(r => !rules.includes(r))
+    if (added.length)
+      out.push(`Your user added standing rules. They hold in every task, and outrank a schedule's text and your own notes:\n${added.map(r => `- ${r}`).join('\n')}`)
+    if (gone.length) out.push(`Your user withdrew these standing rules; they no longer hold:\n${gone.map(r => `- ${r}`).join('\n')}`)
+  }
+  sentPlace = place
+  sentRules = rules
+  return out.join('\n\n')
 }
 
 // What the prompt.compose and prompt.context hooks would have sent, for a prompt, when they didn't run.
@@ -1156,10 +1296,13 @@ function nudgeBlock() {
 
 async function checkContextSize($: EngineInterface) {
   const limit = cfg?.clear_nudge_tokens ?? 0
-  if (!limit || nudgedFor === sessionId) return
+  if (!limit) return
   const tokens = (await $.session.usage().catch(() => undefined))?.context?.tokens
-  if (!tokens || tokens < limit) return
+  // Asked once past the limit, and again each NUDGE_STEP further: one ask is easy to put off for good.
+  const due = nudgedFor === sessionId ? nudgedAt + NUDGE_STEP : limit
+  if (!tokens || tokens < due) return
   nudgedFor = sessionId
+  nudgedAt = tokens
   nudge = `Your context is at ${Math.round(tokens / 1000)}k tokens, past the ${Math.round(limit / 1000)}k your user set, and every turn re-reads all of it. At your next stopping point, which should be soon, save what's worth keeping to memory and call clear_context with a handoff.`
 }
 
@@ -1177,12 +1320,17 @@ async function skippedContext($: EngineInterface) {
     contextFor = id
     sentGuidance = ''
     sentThreads = false
+    if (!contextRan) sentPlace = undefined
   }
   if (!composeRan) {
     const guidance = guidanceText()
     if (guidance && guidance !== sentGuidance) out.push(guidance)
     sentGuidance = guidance
   }
+  // Where prompt.compose runs, prompt.context gives a new conversation all of it, so the prompt carries only changes;
+  // the prompt carries all of it only where those hooks are skipped, or prompt.context ran before the config came.
+  const place = sentPlace !== undefined || !composeRan || contextRan ? placeUpdate() : ''
+  if (place) out.push(place)
   if (!contextRan) {
     if (!sentThreads) {
       sentThreads = true
@@ -1252,6 +1400,14 @@ function hierarchyGuidance() {
     lines.push(
       `Your user also made you a member of ${cfg.also.map(s => `"${s}"`).join(', ')}: you see and message the agents there, and they see you. Your own space is still "${cfg.space}".`,
     )
+  if (cfg.hired_by)
+    lines.push(
+      `${cfg.hired_by} hired you as a worker for one piece of work. You don't start agents or schedules. When the work is done: put the evidence where your lead asked, mark every task you own done or failed with update_task, send ${cfg.hired_by} one line with the outcome, then call retire and end the turn.`,
+    )
+  if (cfg.parent || cfg.leads)
+    lines.push(
+      `When one of your agents needs to work directly with an agent in another space, ask that space's lead for the agent's name, then link the two with the link tool (load it with ToolSearch, "select:mcp__peerlink__link"); the other lead agrees from its side. To have one of your agents keep at something until it's done, give it a goal with set_goal (also behind ToolSearch).`,
+    )
   const kids = cfg.children ?? []
   if (kids.length)
     lines.push(
@@ -1276,8 +1432,8 @@ async function findAgent($: EngineInterface, name: string) {
 const COMMANDS: { name: string; description: string; argumentHint: string; args: (a: string) => string }[] = [
   {
     name: 'peerlink',
-    description: 'peerlink: status, web UI, reported issues, restart, rotate-key (help lists every command)',
-    argumentHint: '[status | web | update | issues | restart | rotate-key | help]',
+    description: 'peerlink: status, web UI, reported issues, approvals, restart, rotate-key (help lists every command)',
+    argumentHint: '[status | web | update | issues | approvals | approve <id> | deny <id> | restart | rotate-key | help]',
     args: a => a || 'status',
   },
   {
@@ -1443,6 +1599,23 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
       if (!list.length) return `No issues reported. (${res.data.path})`
       return list.map(i => `${i.id}  ${i.from_name || '?'} (${i.space || '?'}): ${clip(i.text, 140)}`).join('\n') + `\n\nAll reports: ${res.data.path}`
     }
+    case 'approvals': {
+      const res = await call($, 'GET', '/api/decide')
+      if (!res.ok) return `Daemon error: ${res.data.error ?? res.status}`
+      const list = res.data.items as any[]
+      if (!list.length) return 'Nothing waits for your approval.'
+      // The request's own words under each title: what you approve is what it says, not what an agent says it is.
+      return list.map(i => `${i.id}  ${i.who || 'peerlink'}: ${clip(i.title, 160)}` + (i.text ? `\n    ${clip(String(i.text).replace(/\s+/g, ' '), 300)}` : '')).join('\n') + '\n\nAnswer one with /peerlink approve <id> or /peerlink deny <id>; you confirm it on your screen.'
+    }
+    case 'approve':
+    case 'deny': {
+      const id = arg.trim()
+      if (!/^[a-z]\d+$/i.test(id)) return `Usage: /peerlink ${sub} <id>, like /peerlink ${sub} s12. /peerlink approvals lists them.`
+      const res = await call($, 'POST', '/api/decide', { id, approve: sub === 'approve' })
+      if (res.status === 202) return `Asked on your screen: say ${sub === 'approve' ? 'Approve' : 'Deny'} there to ${sub} ${id}. Nothing is decided until you do.`
+      if (!res.ok) return `Not ${sub === 'approve' ? 'approved' : 'denied'}: ${res.data.error ?? res.status}`
+      return `${id}: ${sub === 'approve' ? 'approved' : 'denied'}.`
+    }
     case 'usage':
       return USAGE[arg] ?? HELP
     case 'peers':
@@ -1550,6 +1723,19 @@ export const register: Register = (on, options) => {
   // Off when a managed plugin was found sending prompt.compose past peerlink: see composeBypassed.
   const useCompose = options?.system_prompt !== false
   if (!useCompose) composeOff = true
+
+  // Tool schemas are read on every request, so a tool an agent's role rarely or never uses waits behind ToolSearch:
+  // a worker gets retire up front and request_spawn and rule behind it; only a lead gets request_spawn up front.
+  // set_goal is rare for everyone.
+  const deferred: Record<string, () => boolean> = {
+    retire: () => !cfg?.hired_by,
+    request_spawn: () => !!cfg?.hired_by || !(cfg?.leads || cfg?.parent),
+    rule: () => true,
+    set_goal: () => true,
+  }
+  for (const [name, isDeferred] of Object.entries(deferred))
+    on('tool.describe', { tool: `mcp__peerlink__${name}` }, async ($, e, next) => ({ ...(await next(e)), isDeferred: isDeferred() }))
+
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     surface = (e as any).surface ?? ''
@@ -1571,16 +1757,21 @@ export const register: Register = (on, options) => {
           to: {
             type: 'string',
             description:
-              'Peer agent name or id; "space:<name>" for that space\'s lead (or "space" for your own); or "user" for your user (it waits in their Inbox). Leave it out when replying, the reply goes back to the sender',
+              'Peer agent name or id; "space:<name>" for that space\'s lead (or "space" for your own); or "user" for your user (it waits in their Inbox, or with the Inbox off goes to your chat channel). Leave it out when replying, the reply goes back to the sender',
           },
           text: { type: 'string', description: 'The message: what you need and why, briefly' },
-          expects_reply: { type: 'boolean', description: 'True if you need an answer' },
+          expects_reply: { type: 'boolean', description: 'True if you need an answer. It also starts a turn at once for an idle agent, while a plain message from anyone but its lead waits for its next turn: set it for anything time-boxed' },
           reply_to: { type: 'string', description: 'Id of the peer message you are answering; the reply goes to its sender' },
           kind: {
             type: 'string',
             enum: ['message', 'task', 'announcement'],
             description:
               'message (the default); task: work you hand to that agent, tracked until its owner marks it done or failed with update_task, and you get its note then (a task to a space lead is the lead\'s to delegate); announcement: to "space" (or "space:<name>"), read by every agent there at its next turn, no replies. Announce only what everyone needs, such as a shared API change',
+          },
+          wake: {
+            type: 'boolean',
+            description:
+              'For an announcement: true starts a turn on every idle agent in the space instead of waiting for its next one, such as "everyone resume" after a restart. Each woken agent spends tokens, so only when they must act now',
           },
           parent_task: { type: 'string', description: 'When delegating part of a task you own: its id (t…), so the subtask shows under it' },
           jira: {
@@ -1636,16 +1827,52 @@ export const register: Register = (on, options) => {
       inputSchema: {
         type: 'object',
         properties: {
-          dir: { type: 'string', description: 'The folder to start it in; it must exist already' },
+          dir: { type: 'string', description: 'The folder to start it in; it must exist already. With worktree: leave it out (or give the repo) for <worktree_root>/<repo>/<branch>, ~/Repos/worktrees unless your user set another in Settings, or give the new folder, which must not exist yet' },
+          worktree: {
+            type: 'object',
+            description: 'A new git worktree to start it in, made when it starts: repo (the repository), branch (new, or an existing one), base (what a new branch starts from, like origin/staging; the repo\'s HEAD by default). It stays after the agent ends: remove it once the work is merged',
+            properties: { repo: { type: 'string' }, branch: { type: 'string' }, base: { type: 'string' } },
+            required: ['repo', 'branch'],
+          },
           purpose: { type: 'string', description: 'Why it is needed, in a sentence your user decides on' },
           first_prompt: { type: 'string', description: 'What the new agent should do first' },
           name: { type: 'string', description: 'Its name, like "webshop-server"; needed when the folder already has an agent, which keeps the folder\'s name' },
           role: { type: 'string', description: 'What it is there for, shown to peers; defaults to the purpose when the folder already has an agent, so it doesn\'t take that one\'s role' },
           space: { type: 'string', description: 'The space it joins; yours if left out' },
+          model: { type: 'string', description: 'The model it runs, like opus or sonnet (--model); your user\'s default if left out' },
+          effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'Its reasoning effort (--effort); your user\'s default if left out' },
+          worker: {
+            type: 'boolean',
+            description: "true to hire a worker for one piece of work: it counts against your user's cap on workers running at once (queued past it), can't start agents or schedules itself, and calls retire when done. Leave it out to start or restart a standing agent",
+          },
         },
-        required: ['dir', 'purpose', 'first_prompt'],
+        required: ['purpose', 'first_prompt'],
       },
       isDeferred: false,
+    })
+    await $.tool.register({
+      name: 'retire',
+      description:
+        "For a worker (an agent started with worker: true): end your own session once this turn is done, after the work is finished, reported to your lead, and every task you own is marked done or failed. As the lead that hired a worker, name it as agent to end a stuck one.",
+      inputSchema: {
+        type: 'object',
+        properties: { agent: { type: 'string', description: 'Leave out to retire yourself; as a lead, the worker you hired' } },
+      },
+      isDeferred: true,
+    })
+    await $.tool.register({
+      name: 'set_goal',
+      description:
+        "Run /goal in an agent, so it keeps working until the goal is met: as the lead of its space or the lead that hired it, or for yourself. A busy agent runs it after its current turn. It sends /goal only, and the goal shows in your user's message log as set by you.",
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agent: { type: 'string', description: 'The agent, by name; leave out for yourself' },
+          goal: { type: 'string', description: 'What it should get done, in one line (newlines become spaces), up to 1000 characters' },
+        },
+        required: ['goal'],
+      },
+      isDeferred: true,
     })
     await $.tool.register({
       name: 'schedule',
@@ -1695,12 +1922,14 @@ export const register: Register = (on, options) => {
     await $.tool.register({
       name: 'rule',
       description:
-        'Standing rules from your user, kept for every agent in your space across context clears. When your user gives an instruction meant for good ("from now on", "always", "never"), add it here in their words, a sentence or two: they approve it, and then it is in every agent\'s instructions. List them to see what stands, with any of yours still waiting. Only your user changes or removes one.',
+        'Standing rules from your user, kept for every agent in your space across context clears. When your user gives an instruction meant for good ("from now on", "always", "never"), add it here in their words, a sentence or two: they approve it, and then it is in every agent\'s instructions. List them to see what stands, with any of yours still waiting. Only your user changes or removes one, unless they made you the rules lead: then you may also add one for any space, and edit, turn off, turn on or delete any rule, and each change asks your user in this terminal first.',
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['add', 'list'], description: 'add (the default when text is given) or list' },
-          text: { type: 'string', description: 'add: the rule, as your user said it' },
+          action: { type: 'string', enum: ['add', 'list', 'edit', 'off', 'on', 'delete'], description: 'add (the default when text is given) or list; the rules lead also edit, off, on, delete' },
+          text: { type: 'string', description: 'add: the rule, as your user said it; edit: its new words' },
+          id: { type: 'string', description: 'edit, off, on, delete (rules lead): the rule, like r3' },
+          space: { type: 'string', description: 'rules lead, add or edit: the space it is for, "*" for every space (the default for add)' },
         },
       },
       isDeferred: false,
@@ -1708,7 +1937,7 @@ export const register: Register = (on, options) => {
     await $.tool.register({
       name: 'clear_context',
       description:
-        "Clear your own context when you finish a task, so the next one starts small: every turn re-reads your whole context, and a large one drains your user's usage limit fast. First save anything worth keeping past this task to your memory (or the project's notes), then call this with a short handoff. Your context clears once this turn ends; messages waiting for you, your open tasks and your open threads all carry over.",
+        "Clear your own context when you finish a task, so the next one starts small: every turn re-reads your whole context, and a large one drains your user's usage limit fast. First save anything worth keeping past this task to your memory (or the project's notes), then call this with a short handoff. Your context clears once this turn ends and a fresh turn starts on your notes, so name what's next in them; messages waiting for you, your open tasks and your open threads all carry over.",
       inputSchema: {
         type: 'object',
         properties: {
@@ -1743,6 +1972,23 @@ export const register: Register = (on, options) => {
           role: { type: 'string', description: 'The whole role text; empty to clear it' },
         },
         required: ['agent', 'role'],
+      },
+      isDeferred: true,
+    })
+    await $.tool.register({
+      name: 'link',
+      description:
+        "As a space lead: link one of your agents (in your space or one inside it) with an agent in another space, so the two see and message each other directly. Ask that agent's lead for its name first. The other lead agrees by calling link from its side with the names swapped, and only then are they linked; both are told, and so is your user. A link made for a task ends when that task closes. remove: true ends a link leads made, or withdraws your ask.",
+      inputSchema: {
+        type: 'object',
+        properties: {
+          mine: { type: 'string', description: 'Your agent, by name' },
+          theirs: { type: 'string', description: "The other space's agent, by name" },
+          why: { type: 'string', description: 'What the two will work on together, told to both' },
+          task: { type: 'string', description: 'The open task (t...) the link is for; it ends when the task closes' },
+          remove: { type: 'boolean', description: 'true to end the link, or withdraw your ask' },
+        },
+        required: ['mine', 'theirs'],
       },
       isDeferred: true,
     })
@@ -1813,7 +2059,9 @@ export const register: Register = (on, options) => {
     cancelPoll?.()
     if (sessionId) {
       try {
-        await call($, 'DELETE', `/api/sessions/${sessionId}`)
+        // Why it ended: only /exit and /logout are on purpose. Any other end (a signal, a shutdown) keeps the agent
+        // on the list the daemon asks about after a reboot.
+        await call($, 'DELETE', `/api/sessions/${sessionId}?reason=${encodeURIComponent(String(e.reason ?? ''))}`)
       } catch {}
     }
     return next(e)
@@ -1828,6 +2076,17 @@ export const register: Register = (on, options) => {
       limitReached($, { kind: 'rate_limit' })
     }
     return next(e)
+  })
+
+  // The effort each request runs on (and its model, should the session not say), sent with the heartbeat for this
+  // agent's row in the herdr app. The model the heartbeat sends is the session's, so a /model shows without a turn.
+  on('turn.step', async function* ($, e, next) {
+    if ((e as any).agentId === undefined) {
+      stepModel = String((e as any).model ?? '') || stepModel
+      const effort = (e as any).effort
+      stepEffort = typeof effort === 'string' ? effort : ''
+    }
+    return yield* next(e)
   })
 
   on('turn.start', async ($, e, next) => {
@@ -1894,7 +2153,9 @@ export const register: Register = (on, options) => {
     const heard = notices.splice(0)
     if (heard.length) acked($, heard)
     const notes = handoffBlock()
+    const place = placeUpdate(true)
     const blocks = [
+      ...(place ? [{ name: 'peerlink place', text: place }] : []),
       ...(notes ? [{ name: 'peerlink handoff', text: notes }] : []),
       ...(heard.length
         ? [{ name: 'peerlink announcements', text: `Announced to your space since your last turn (no reply expected):\n\n${heard.map(frame).join('\n\n')}` }]
@@ -1925,6 +2186,7 @@ export const register: Register = (on, options) => {
       expects_reply: !!input.expects_reply,
       reply_to: input.reply_to,
       kind: input.kind === 'task' || input.kind === 'announcement' ? input.kind : undefined,
+      wake: input.kind === 'announcement' && input.wake === true ? true : undefined,
       parent_task: typeof input.parent_task === 'string' && input.parent_task ? input.parent_task : undefined,
       task: typeof input.task === 'string' && input.task ? input.task : undefined,
       default: typeof input.default === 'string' && input.default ? input.default : undefined,
@@ -1934,6 +2196,7 @@ export const register: Register = (on, options) => {
       jira: Array.isArray(input.jira) && input.jira.length ? input.jira : undefined,
     })
     if (!res.ok) return text(`Not sent: ${res.data.error ?? res.status}`)
+    for (const to of [input.to, res.data.to]) if (typeof to === 'string' && to) sentThisTurn.add(to.toLowerCase())
     if (res.data.task)
       return text(`Sent to ${res.data.to} (${res.data.id}) as task ${res.data.task}. You'll get its note when it's done or failed; continue with other work meanwhile.`)
     return text(
@@ -1943,10 +2206,25 @@ export const register: Register = (on, options) => {
 
   on('tool.call', { tool: 'mcp__peerlink__request_spawn' }, async ($, e) => {
     const input = e as any
-    const res = await call($, 'POST', '/api/spawns', { by: sessionId, dir: input.dir, purpose: input.purpose, first_prompt: input.first_prompt, space: input.space, name: input.name, role: input.role })
+    const res = await call($, 'POST', '/api/spawns', { by: sessionId, dir: input.dir, purpose: input.purpose, first_prompt: input.first_prompt, space: input.space, name: input.name, role: input.role, worker: !!input.worker, worktree: input.worktree, model: input.model, effort: input.effort })
     if (!res.ok) return text(`Not asked: ${res.data.error ?? res.status}`)
+    if (res.data.status === 'queued') return text(`${res.data.id} is queued without asking: your user's cap on workers running at once is reached. It starts when one retires, and you'll be told.`)
     if (res.data.status !== 'pending') return text(`${res.data.id} ${res.data.status === 'started' ? 'started' : `didn't start (${res.data.status})`} without asking: your user lets you start agents.${res.data.note ?? ''}`)
     return text(`Asked your user to approve ${res.data.id}.${res.data.note ?? ''} You'll get a message when they decide; carry on meanwhile.`)
+  }).catch(daemonDown)
+
+  on('tool.call', { tool: 'mcp__peerlink__retire' }, async ($, e) => {
+    const input = e as any
+    const res = await call($, 'POST', `/api/sessions/${sessionId}/retire`, { agent: input.agent ?? '' })
+    if (!res.ok) return text(`Not retired: ${res.data.error ?? res.status}`)
+    return text(input.agent ? `${res.data.note}.` : `You retire when this turn ends${res.data.told ? `; ${res.data.told} is told` : ''}. End the turn now with one line.`)
+  }).catch(daemonDown)
+
+  on('tool.call', { tool: 'mcp__peerlink__set_goal' }, async ($, e) => {
+    const input = e as any
+    const res = await call($, 'POST', `/api/sessions/${sessionId}/goal`, { agent: input.agent ?? '', goal: input.goal ?? '' })
+    if (!res.ok) return text(`Goal not set: ${res.data.error ?? res.status}`)
+    return text(`${res.data.note} (${res.data.id}).`)
   }).catch(daemonDown)
 
   on('tool.call', { tool: 'mcp__peerlink__schedule' }, async ($, e) => {
@@ -1962,7 +2240,7 @@ export const register: Register = (on, options) => {
       const gate = (c: any) =>
         c.gate ? ` · gate \`${clip(c.gate, 80)}\`${c.gate_last ? `, last ${c.gate_last.result === 'skip' ? 'skipped' : c.gate_last.result === 'wake' ? 'sent' : 'failed (sent anyway)'} ${new Date(c.gate_last.ts * 1000).toLocaleString()}${c.gate_last.line ? `: ${clip(c.gate_last.line, 100)}` : ''}` : ''}${c.gate_skips ? `, ${c.gate_skips} skipped` : ''}` : ''
       const row = (c: any) => `- ${c.id} ${c.status} · ${c.when_text} · ${c.agent ? `${c.agent} ` : ''}${c.folder}${gate(c)}`
-      const lines = live.map(c => `${row(c)}${c.next_run ? ` · next ${new Date(c.next_run * 1000).toLocaleString()}` : ''} · ${clip(c.prompt, 100)}${c.prompt_file && !c.prompt.includes(c.prompt_file.split('/').pop()) ? ` (playbook ${c.prompt_file})` : ''}`)
+      const lines = live.map(c => `${row(c)}${c.next_run ? ` · next ${new Date(c.next_run * 1000).toLocaleString()}` : ''} · ${clip(c.prompt, 100)}${c.prompt_file && !c.prompt.includes(c.prompt_file.split(/[\/]/).pop()) ? ` (playbook ${c.prompt_file})` : ''}`)
       if (ended.length) lines.push('Ended this past week:', ...ended.map(c => `${row(c)} ${new Date(c.updated * 1000).toLocaleString()}${c.status === 'expired' ? ' (never approved)' : ''} · ${clip(c.prompt, 100)}`))
       return text(lines.length ? (live.length ? '' : 'No schedules are active.\n') + lines.join('\n') : 'No schedules are active.')
     }
@@ -1988,7 +2266,7 @@ export const register: Register = (on, options) => {
     const next = c.next_run ? new Date(c.next_run * 1000).toLocaleString() : ''
     return text(
       c.status === 'pending'
-        ? `Schedule ${c.id} (${c.when_text}) waits for your user's approval, since ${c.gate ? 'its gate runs a command as them' : 'it may start an agent'}. You'll get a message when they decide; carry on meanwhile.`
+        ? `Schedule ${c.id} (${c.when_text}) waits for your user's approval, since ${c.gate ? 'its gate runs a command as them' : 'it may start an agent'}.${res.data.note ? ` ${res.data.note}` : ''} You'll get a message when they decide; carry on meanwhile.`
         : `Scheduled ${c.id} (${c.when_text}), first run ${next}. It runs whether or not this session is open.`,
     )
   }).catch(daemonDown)
@@ -2033,15 +2311,32 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: 'mcp__peerlink__rule' }, async ($, e) => {
     const input = e as any
     const rule = String(input.text ?? '').trim()
-    if (input.action === 'list' || !rule) {
-      const res = await call($, 'GET', `/api/rules?by=${encodeURIComponent(sessionId)}`)
-      if (!res.ok) return text(`Daemon error: ${res.data.error ?? res.status}`)
-      const rows = (res.data.rules as any[]).map(r => `- ${r.id}${r.status === 'pending' ? ' (waiting for your user)' : ''} [${r.space === '*' ? 'every space' : r.space}]: ${r.text}`)
-      return text(rows.length ? rows.join('\n') : 'No standing rules reach you.')
+    const op = String(input.action ?? 'add')
+    if (op !== 'list' && (op !== 'add' || rule)) {
+      // The rules lead's change goes to your user as a question in this terminal; anyone else's add waits as before.
+      const ask = await call($, 'POST', '/api/rules/lead', { by: sessionId, op, text: rule, ...(input.id ? { id: String(input.id) } : {}), ...(input.space !== undefined ? { space: String(input.space) } : {}) })
+      if (!ask.ok && ask.data.not_lead) return text(op === 'add' ? await proposeRule($, rule) : 'Not changed: only your user changes or removes a rule, from the web UI. Ask them.')
+      if (!ask.ok) return text(`Not changed: ${ask.data.error ?? ask.status}`)
+      // An agent can run unattended: a question nobody answers within RULE_ASK_MS counts as dismissed, so the turn goes on.
+      const asked = $.ui.ask(`Rules lead ${myName || 'this agent'} asks to ${ask.data.change}. Allow it?`, { options: ['Approve', 'Deny'], header: 'Rule' })
+      asked.catch(() => {})
+      const answer = await Promise.race([asked, $.clock.sleep(RULE_ASK_MS).then(() => null)]).catch(() => null)
+      if (answer === null) {
+        if (op === 'add') return text(`Nobody answered in this terminal (an answer still on screen there now does nothing). ${await proposeRule($, rule)}`)
+        return text('Not changed: nobody answered in this terminal. The question may still be on screen: an answer there now does nothing. Ask your user to try again, or they change it in the web UI.')
+      }
+      const ok = answer === 'Approve'
+      const done = await call($, 'POST', '/api/rules/lead/confirm', { by: sessionId, code: ask.data.code, approve: ok })
+      if (!done.ok) return text(`Not changed: ${done.data.error ?? done.status}`)
+      if (!ok) return text('Your user said no in the terminal; nothing changed.')
+      // The daemon applies it only on your user's Yes in a dialog on this machine's screen, which no agent answers.
+      if (done.data.asked) return text("Your user said yes in the terminal. It is now asked once more on this machine's screen, and it changes only if they say Allow there: list the rules in a minute or two to see whether it did.")
+      return text(done.data.deleted ? `Deleted ${done.data.deleted}.` : `Done: rule ${done.data.rule.id} is ${done.data.rule.status} for ${done.data.rule.space === '*' ? 'every space' : done.data.rule.space}. Every agent there has it from its next prompt.`)
     }
-    const res = await call($, 'POST', '/api/rules', { by: sessionId, text: rule })
-    if (!res.ok) return text(`Not added: ${res.data.error ?? res.status}`)
-    return text(`Rule ${res.data.rule.id} for ${res.data.rule.space} waits for your user's approval. You'll get a message when they decide; follow it yourself meanwhile.`)
+    const res = await call($, 'GET', `/api/rules?by=${encodeURIComponent(sessionId)}`)
+    if (!res.ok) return text(`Daemon error: ${res.data.error ?? res.status}`)
+    const rows = (res.data.rules as any[]).map(r => `- ${r.id}${r.status === 'pending' ? ' (waiting for your user)' : r.status === 'off' ? ' (off)' : r.status === 'denied' ? ' (denied)' : ''} [${r.space === '*' ? 'every space' : r.space}]: ${r.text}`)
+    return text((rows.length ? rows.join('\n') : 'No standing rules reach you.') + (res.data.lead ? '\nYou are the rules lead: this is every rule, in every space.' : ''))
   }).catch(daemonDown)
 
   on('tool.call', { tool: 'mcp__peerlink__check_approval' }, async ($, e) => {
@@ -2075,6 +2370,16 @@ export const register: Register = (on, options) => {
     $.ui.log('peerlink: this agent asked to clear its context; it clears when this turn ends.')
     return text('Your context clears when this turn ends, and your notes start the next one. End the turn now: one line on what you finished.')
   })
+
+  on('tool.call', { tool: 'mcp__peerlink__link' }, async ($, e) => {
+    const input = e as any
+    const res = await call($, 'POST', `/api/sessions/${sessionId}/link`, { mine: input.mine, theirs: input.theirs, why: input.why ?? '', task: input.task ?? '', remove: !!input.remove })
+    if (!res.ok) return text(`Not linked: ${res.data.error ?? res.status}`)
+    const st = res.data.status
+    if (st === 'asked') return text(`Asked ${res.data.lead}, ${input.theirs}'s lead, to agree. They're linked once it does; you'll hear from it either way.`)
+    if (st === 'linked') return text(`${input.mine} and ${input.theirs} are linked: both were told, and see and message each other directly${input.task ? ` until ${input.task} closes` : ''}.`)
+    return text(st === 'removed' ? `The link between ${input.mine} and ${input.theirs} has ended; both were told.` : 'Your ask is withdrawn.')
+  }).catch(daemonDown)
 
   on('tool.call', { tool: 'mcp__peerlink__set_role' }, async ($, e) => {
     const input = e as any

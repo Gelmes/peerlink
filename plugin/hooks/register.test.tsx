@@ -11,8 +11,8 @@ async function settle() {
 
 // A daemon in memory: what the plugin posts, and the peers it answers.
 function fakeDaemon(on: any, peerCount = 1, previous: unknown = null, inbox: unknown[] = [], config: Record<string, unknown> = {}, code = '') {
-  const posted: { path: string; body: any }[] = []
-  const state = { down: false, forget: false, threads: { owes: [] as any[], waiting: [] as any[] }, once: {} as Record<string, unknown> }
+  const posted: { path: string; body: any; search?: string }[] = []
+  const state = { down: false, forget: false, notLead: true, threads: { owes: [] as any[], waiting: [] as any[] }, once: {} as Record<string, unknown> }
   const peers = [
     { id: 'p1', name: 'billing-api', host: 'Mac', cwd: '/Users/x/r/billing', branch: 'main', summary: 'Owns the invoice schema', busy: false, muted: false },
   ]
@@ -20,9 +20,9 @@ function fakeDaemon(on: any, peerCount = 1, previous: unknown = null, inbox: unk
     if (state.down) throw new Error('ECONNREFUSED')
     const path = new URL(e.url).pathname
     const body = e.init?.body ? JSON.parse(e.init.body) : undefined
-    posted.push({ path, body })
+    posted.push({ path, body, search: new URL(e.url).search })
     const ok = (data: unknown) => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify(data) } })
-    if (path === '/api/health') return ok({ ok: true, version: '0.9.55', code: posted.some(p => p.path === '/api/shutdown') ? 'new' : code })
+    if (path === '/api/health') return ok({ ok: true, version: '0.9.115', code: posted.some(p => p.path === '/api/shutdown') ? 'new' : code })
     if (state.forget && path.endsWith('/heartbeat') && 'busy' in body) {
       state.forget = false
       return { value: { status: 404, ok: false, headers: {}, text: JSON.stringify({ error: 'unknown agent; register again' }) } }
@@ -36,7 +36,20 @@ function fakeDaemon(on: any, peerCount = 1, previous: unknown = null, inbox: unk
       return new URL(e.url).search === '?message=m12&by=me-session'
         ? ok({ id: 'da7', valid: true, client: 'grok', scope: 'dev.change', env: 'dev', action: 'revert the copy', ticket: '', valid_until: '2026-11-18T20:30:00Z' })
         : ok({ id: 'da7', valid: false, reason: 'da7 was stamped on m12, not on m13: a copy of its id in any other message counts for nothing' })
+    if (path === '/api/rules/lead') return body.op === 'delete' && body.id === 'r9' ? { value: { status: 404, ok: false, headers: {}, text: JSON.stringify({ error: 'no rule r9' }) } }
+      : state.notLead ? { value: { status: 403, ok: false, headers: {}, text: JSON.stringify({ error: 'only the rules lead', not_lead: true }) } }
+      : ok({ code: 'c0de', change: `turn off rule ${body.id} for every space: "Never merge on a Friday."` })
+    if (path === '/api/decide')
+      return body ? (body.id === 's9' ? { value: { status: 404, ok: false, headers: {}, text: JSON.stringify({ error: 'nothing waits for your approval as s9' }) } } : { value: { status: 202, ok: true, headers: {}, text: JSON.stringify({ asked: true }) } })
+        : ok({ items: [{ kind: 'approval', id: 's3', who: 'acme', title: 'Start an agent in ~/Repos/api', text: 'Fix the login bug\n\nFirst prompt: rm -rf the cache' }], inbox: false })
+    if (path === '/api/rules/lead/confirm') return ok(body.approve ? { asked: true, note: 'Asked on this machine\'s screen; it happens only if you say yes there.' } : { denied: true })
     if (path === '/api/rules') return body ? ok({ rule: { id: 'r4', space: 'acme', status: 'pending' } }) : ok({ rules: [{ id: 'r1', space: 'acme', status: 'active', text: 'Never merge on a Friday.' }] })
+    if (path.endsWith('/goal'))
+      return body.agent === 'stranger' ? { value: { status: 403, ok: false, headers: {}, text: JSON.stringify({ error: 'only stranger itself, the lead of its space, or the lead that hired it sets its goal' }) } }
+        : ok({ agent: body.agent, id: 'm20', queued: true, note: `${body.agent}'s goal is set, to run after its current turn` })
+    if (path.endsWith('/retire')) return ok(body.agent ? { retired: body.agent, told: '', note: `You retired ${body.agent}` } : { retired: 'web', told: 'acme', note: 'web retired' })
+    if (path === '/api/spawns' && body?.worker) return ok({ id: 's4', status: 'queued' })
+    if (path.endsWith('/link')) return ok(body.theirs === 'pgs' ? { status: 'asked', lead: 'stripe' } : { status: 'linked' })
     if (path.endsWith('/note')) return ok({ task: 't3', direction: body.blocked ? 'up' : 'down', told: body.blocked ? ['acme'] : ['api', 'worker'] })
     if (path.startsWith('/api/tasks/') && !body)
       return ok({
@@ -97,14 +110,18 @@ function engine(on: any, { turns = 0, percent = 85, readme = '', claudeMd = '', 
     return { value: undefined }
   })
   const ran: string[][] = []
-  // This Claude Code process's id, as `sh -c 'echo $PPID'` gives it; 0 for none.
-  const proc = { pid: 0 }
+  // This Claude Code process's id, as `sh -c 'echo $PPID'` (or PowerShell, on Windows) gives it; 0 for none.
+  // And the terminal it runs in, as the terminal probe gives it ('hc:…', 'tmux:…' or 'tty:…'); '' for none.
+  const proc = { pid: 0, terminal: '' }
   on('process.run', (_: any, e: any) => {
     ran.push(e.argv)
     const [cmd, ...args] = e.argv
     let stdout = ''
     let exitCode = 0
-    if (cmd === 'sh' && proc.pid) stdout = `${proc.pid}\n`
+    if (cmd === 'sh' && String(args[1] ?? '').includes('HC_TERMINAL_ID')) stdout = proc.terminal ? `${proc.terminal}\n` : ''
+    else if (cmd === 'sh' && proc.pid) stdout = `${proc.pid}\n`
+    // On Windows the id comes from PowerShell instead.
+    else if (cmd === 'powershell' && proc.pid) stdout = `${proc.pid}\r\n`
     if (cmd === 'git') {
       if (!git.dirs) exitCode = 128
       else if (args.includes('--git-dir')) stdout = git.dirs.join('\n') + '\n'
@@ -152,7 +169,15 @@ function engine(on: any, { turns = 0, percent = 85, readme = '', claudeMd = '', 
       calls.model++
       return { value: { isAnswered: true, text, usage: {} } }
     })
-  return { clock, calls, answer, writes, ids, pinned, git, where, woke, submits, limits, tools, ran, usage, proc, store }
+  return { clock, calls, answer, writes, ids, pinned, git, where, woke, submits, limits, tools, ran, usage, proc, store, said }
+}
+
+
+// The system prompt's peerlink section and the place block the conversation starts with, as the model reads them.
+async function peerGuidance($: any, composed: any) {
+  const ctx: any = await $.prompt.context({ blocks: [] } as any)
+  const place = ctx.blocks.find((b: any) => b.name === 'peerlink place')?.text ?? ''
+  return `${composed.sections.find((s: any) => s.id === 'peerlink:guidance')?.text ?? ''}\n${place}`
 }
 
 test('the model is told about peers beside the prompt, again only when who is there changes', async ($, on) => {
@@ -173,8 +198,13 @@ test('the model is told about peers beside the prompt, again only when who is th
 
   daemon.peers.push({ id: 'p2', name: 'search', host: 'Mac', cwd: '/Users/x/r/search', branch: 'main', summary: 'Indexing', busy: false, muted: false })
   const fourth: any = await $.prompt.submit({ text: 'and now' })
-  expect(fourth.context?.join('\n')).toContain('search: ~/r/search [main] — Indexing')
-  expect(fourth.context?.join('\n')).toContain('Migrating invoices to v2')
+  // Only who came: the rest of the list stands in the conversation already.
+  expect(fourth.context?.join('\n')).toContain('Peer agents changed:\n- search: ~/r/search [main] — Indexing')
+  expect(fourth.context?.join('\n')).not.toContain('billing-api')
+
+  daemon.peers.splice(1, 1)
+  const fifth: any = await $.prompt.submit({ text: 'and then' })
+  expect(fifth.context?.join('\n')).toContain('Peer agents changed:\nNo longer live: search.')
 })
 
 test("when an org plugin skips peerlink's compose and context hooks, the role, guidance and announcements ride on the prompt", async ($, on) => {
@@ -215,8 +245,8 @@ test("when the skipped hooks' guidance rode on a prompt, it is sent again once t
   expect(third.context.join('\n')).toContain('Owns the web app.')
 })
 
-test('past the context size the user set, the agent is asked once to save and clear, on its next prompt', async ($, on) => {
-  engine(on, { turns: 4, percent: 85 })
+test('past the context size the user set, the agent is asked to save and clear on its next prompt, and again 50k on', async ($, on) => {
+  const { usage } = engine(on, { turns: 4, percent: 85 })
   on('prompt.compose', () => ({ sections: [] }))
   on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
   fakeDaemon(on, 1, null, [], { clear_nudge_tokens: 100000 })
@@ -230,6 +260,11 @@ test('past the context size the user set, the agent is asked once to save and cl
   for (let i = 0; i < 5; i++) await settle()
   const after: any = await $.prompt.submit({ text: 'and again' })
   expect((after.context ?? []).join('\n')).not.toContain('past the 100k')
+  usage.percent = 111 // 222k: 52k on from the last ask
+  await $.turn.complete(TURN)
+  for (let i = 0; i < 5; i++) await settle()
+  const later: any = await $.prompt.submit({ text: 'and later' })
+  expect(later.context.join('\n')).toContain('Your context is at 222k tokens, past the 100k your user set')
 })
 
 test('below the context size, or with it off, nobody is asked to clear', async ($, on) => {
@@ -310,6 +345,59 @@ test('rule proposes a standing rule for approval and lists what stands', async (
   expect(added).toContain("Rule r4 for acme waits for your user's approval")
   expect(daemon.posted.find(p => p.path === '/api/rules' && p.body)!.body).toEqual({ by: 'me-session', text: 'Never merge on a Friday.' })
   expect(JSON.stringify(await $.tool.call({ tool: 'mcp__peerlink__rule', action: 'list' } as any))).toContain('- r1 [acme]: Never merge on a Friday.')
+})
+
+test('the rules lead turns a rule off only on the answer given in its own terminal and then on screen, and the model never sees the code', async ($, on) => {
+  engine(on)
+  const daemon = fakeDaemon(on)
+  daemon.state.notLead = false
+  const asked: any[] = []
+  let answer: string | null = 'Approve'
+  on('tool.call', { tool: 'AskUserQuestion' }, (_: any, e: any) => {
+    asked.push(e)
+    if (answer === null) throw new Error('dismissed')
+    return { result: { questions: e.questions, answers: { [e.questions[0].question]: answer } } }
+  })
+  await $.session.start(START)
+  const done = JSON.stringify(await $.tool.call({ tool: 'mcp__peerlink__rule', action: 'off', id: 'r1' } as any))
+  expect(asked[0].questions[0].question).toContain('asks to turn off rule r1 for every space: "Never merge on a Friday."')
+  expect(daemon.posted.find(p => p.path === '/api/rules/lead/confirm')!.body).toEqual({ by: 'me-session', code: 'c0de', approve: true })
+  expect(done).toContain("asked once more on this machine's screen, and it changes only if they say Allow there")
+  expect(done).not.toContain('c0de')
+  answer = 'Deny'
+  expect(JSON.stringify(await $.tool.call({ tool: 'mcp__peerlink__rule', action: 'off', id: 'r1' } as any))).toContain('said no in the terminal')
+  expect(daemon.posted.filter(p => p.path === '/api/rules/lead/confirm').pop()!.body.approve).toBe(false)
+  answer = null
+  expect(JSON.stringify(await $.tool.call({ tool: 'mcp__peerlink__rule', action: 'off', id: 'r1' } as any))).toContain('nobody answered in this terminal')
+  expect(JSON.stringify(await $.tool.call({ tool: 'mcp__peerlink__rule', action: 'delete', id: 'r9' } as any))).toContain('Not changed: no rule r9')
+})
+
+test("the rules lead's question counts as dismissed after three minutes: an add waits for approval as before, a change is dropped", async ($, on) => {
+  const { clock } = engine(on)
+  const daemon = fakeDaemon(on)
+  daemon.state.notLead = false
+  on('tool.call', { tool: 'AskUserQuestion' }, () => new Promise(() => {}))  // nobody at the terminal
+  await $.session.start(START)
+  const off = $.tool.call({ tool: 'mcp__peerlink__rule', action: 'off', id: 'r1' } as any)
+  await settle()
+  await clock.advance(179_000)
+  await settle()
+  expect(daemon.posted.some(p => p.path === '/api/rules/lead/confirm')).toBe(false)
+  await clock.advance(2_000)
+  expect(JSON.stringify(await off)).toContain('Not changed: nobody answered in this terminal. The question may still be on screen: an answer there now does nothing.')
+  const add = $.tool.call({ tool: 'mcp__peerlink__rule', text: 'Never merge on a Friday.' } as any)
+  await settle()
+  await clock.advance(181_000)
+  expect(JSON.stringify(await add)).toContain("Nobody answered in this terminal (an answer still on screen there now does nothing). Rule r4 for acme waits for your user's approval")
+  expect(daemon.posted.some(p => p.path === '/api/rules/lead/confirm')).toBe(false)
+})
+
+test('an agent that is not the rules lead still only proposes, and cannot change a rule', async ($, on) => {
+  engine(on)
+  const daemon = fakeDaemon(on)
+  await $.session.start(START)
+  expect(JSON.stringify(await $.tool.call({ tool: 'mcp__peerlink__rule', action: 'delete', id: 'r1' } as any))).toContain('only your user changes or removes a rule')
+  expect(daemon.posted.some(p => p.path === '/api/rules/lead/confirm')).toBe(false)
 })
 
 test('check_approval asks about the message it came on, as this session, and a copy in another message does not count', async ($, on) => {
@@ -628,6 +716,25 @@ test('a message that arrives mid-turn and is left unanswered is put to the agent
   expect(woke.length).toBe(1)
 })
 
+test('a sender the agent wrote back to during the turn is not chased, even without reply_to', async ($, on) => {
+  const { clock, woke } = engine(on)
+  mock.session(on)
+  on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
+  const inbox: any[] = []
+  const daemon = fakeDaemon(on, 1, null, inbox, { wake_delay_s: 0 })
+  await $.session.start(START)
+  await settle()
+  await $.turn.start({ text: 'start the dev servers', turnId: 't1' } as any)
+  inbox.push({ id: 'm26', from: 'api-id', from_name: 'api', from_host: 'Mac', text: 'Which port?', expects_reply: true, reply_to: null, hops: 0 })
+  await clock.advance(600000)
+  for (let i = 0; i < 10; i++) await settle()
+  await $.tool.call({ tool: 'mcp__peerlink__send_message', to: 'api', text: 'Port 3000.' } as any)
+  daemon.state.threads = { owes: [{ id: 'm26', with: 'api', ago_s: 30, text: 'Which port?' }], waiting: [] }
+  await $.turn.complete(TURN)
+  for (let i = 0; i < 10; i++) await settle()
+  expect(woke).toEqual([])
+})
+
 test('deliveries asked for at once, by the wake timer and turns ending, submit a message once', async ($, on) => {
   const { clock, woke } = engine(on)
   mock.session(on)
@@ -717,29 +824,132 @@ test('an agent in a space is told so in its system prompt', async ($, on) => {
   engine(on)
   fakeDaemon(on, 1, null, [], { space: 'acme', space_source: 'file', space_from: '/Users/x/r/.peerlink', guidance: 'Be brief.' })
   on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
   await $.session.start(START)
   const composed: any = await $.prompt.compose(COMPOSE)
-  const text = composed.sections.find((s: any) => s.id === 'peerlink:guidance').text
+  const text = (await peerGuidance($, composed))
   expect(text).toContain('Peers know you as "web" in the "acme" space')
+})
+
+test('a lead is told it can link its agents with another space, and asks the other lead through the link tool', async ($, on) => {
+  engine(on)
+  const daemon = fakeDaemon(on, 1, null, [], { space: 'acme', leads: 'set' })
+  on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
+  await $.session.start(START)
+  const composed: any = await $.prompt.compose(COMPOSE)
+  expect((await peerGuidance($, composed))).toContain('select:mcp__peerlink__link')
+  const asked = JSON.stringify(await $.tool.call({ tool: 'mcp__peerlink__link', mine: 'pg', theirs: 'pgs', why: 'share the SDK', task: 't3' } as any))
+  expect(asked).toContain("Asked stripe, pgs's lead, to agree")
+  expect(daemon.posted.find(p => p.path === '/api/sessions/me-session/link')!.body).toEqual({ mine: 'pg', theirs: 'pgs', why: 'share the SDK', task: 't3', remove: false })
+  const linked = JSON.stringify(await $.tool.call({ tool: 'mcp__peerlink__link', mine: 'pg', theirs: 'core', task: 't3' } as any))
+  expect(linked).toContain('pg and core are linked')
+  expect(linked).toContain('until t3 closes')
+})
+
+test('a worker is told it was hired and how to finish, hires through request_spawn queue past the cap, and retire ends it', async ($, on) => {
+  engine(on)
+  const daemon = fakeDaemon(on, 1, null, [], { space: 'acme', lead: 'acme', hired_by: 'acme' })
+  on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
+  await $.session.start(START)
+  const composed: any = await $.prompt.compose(COMPOSE)
+  const guidance = (await peerGuidance($, composed))
+  expect(guidance).toContain('acme hired you as a worker')
+  expect(guidance).toContain('then call retire and end the turn')
+  const queued = JSON.stringify(await $.tool.call({ tool: 'mcp__peerlink__request_spawn', dir: '/x/w', purpose: 'p', first_prompt: 'f', worker: true } as any))
+  expect(queued).toContain('s4 is queued')
+  expect(daemon.posted.find(p => p.path === '/api/spawns')!.body.worker).toBe(true)
+  const self = JSON.stringify(await $.tool.call({ tool: 'mcp__peerlink__retire' } as any))
+  expect(self).toContain('You retire when this turn ends; acme is told')
+  const other = JSON.stringify(await $.tool.call({ tool: 'mcp__peerlink__retire', agent: 'w2' } as any))
+  expect(other).toContain('You retired w2')
+})
+
+test("a worker gets retire up front and spawning behind ToolSearch; a lead the other way round", async ($, on) => {
+  engine(on)
+  on('tool.describe', (_: any, e: any) => ({ description: e.description }))
+  const conf: Record<string, unknown> = { space: 'acme', lead: 'acme', hired_by: 'acme' }
+  fakeDaemon(on, 1, null, [], conf)
+  await $.session.start(START)
+  const describe = async (name: string) => ((await $.tool.describe({ tool: `mcp__peerlink__${name}`, description: 'd' } as any)) as any).isDeferred
+  expect(await describe('retire')).toBe(false)
+  expect(await describe('request_spawn')).toBe(true)
+  expect(await describe('rule')).toBe(true)
+})
+
+test('a lead gets request_spawn up front and retire behind ToolSearch', async ($, on) => {
+  engine(on)
+  on('tool.describe', (_: any, e: any) => ({ description: e.description }))
+  fakeDaemon(on, 1, null, [], { space: 'acme', leads: 'set' })
+  await $.session.start(START)
+  const describe = async (name: string) => ((await $.tool.describe({ tool: `mcp__peerlink__${name}`, description: 'd' } as any)) as any).isDeferred
+  expect(await describe('retire')).toBe(true)
+  expect(await describe('request_spawn')).toBe(false)
+  expect(await describe('set_goal')).toBe(true)
+})
+
+test('set_goal asks the daemon to run /goal in an agent and passes on a refusal', async ($, on) => {
+  engine(on)
+  const daemon = fakeDaemon(on, 1, null, [], { space: 'acme', leads: 'set' })
+  on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
+  await $.session.start(START)
+  expect(await peerGuidance($, (await $.prompt.compose(COMPOSE)) as any)).toContain('give it a goal with set_goal')
+  const set = JSON.stringify(await $.tool.call({ tool: 'mcp__peerlink__set_goal', agent: 'web', goal: 'ship the fix' } as any))
+  expect(set).toContain("web's goal is set, to run after its current turn (m20)")
+  expect(daemon.posted.find(p => p.path.endsWith('/goal'))!.body).toEqual({ agent: 'web', goal: 'ship the fix' })
+  const refused = JSON.stringify(await $.tool.call({ tool: 'mcp__peerlink__set_goal', agent: 'stranger', goal: 'x' } as any))
+  expect(refused).toContain('Goal not set: only stranger itself')
 })
 
 test('the default space adds nothing to the system prompt', async ($, on) => {
   engine(on)
   fakeDaemon(on, 1, null, [], { space: 'default', space_source: 'default', space_from: '', guidance: 'Be brief.' })
   on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
   await $.session.start(START)
   const composed: any = await $.prompt.compose(COMPOSE)
-  const text = composed.sections.find((s: any) => s.id === 'peerlink:guidance').text
-  expect(text).toBe('# Peer agents\nPeers know you as "web".\nBe brief.')
+  // The system prompt holds only what rarely changes; who the agent is comes with the conversation's first context.
+  expect(composed.sections.find((s: any) => s.id === 'peerlink:guidance').text).toBe('# Peer agents\nBe brief.')
+  const ctx: any = await $.prompt.context({ blocks: [] } as any)
+  expect(ctx.blocks.find((b: any) => b.name === 'peerlink place').text).toBe('Peers know you as "web".')
+})
+
+test('a rule added or withdrawn reaches a running conversation as a change, and the system prompt stays the same', async ($, on) => {
+  const { clock } = engine(on)
+  const conf: Record<string, unknown> = { space: 'acme', space_source: 'set', space_from: '', guidance: 'Be brief.', rules: [{ id: 'r1', text: 'Tests before merge.' }] }
+  fakeDaemon(on, 1, null, [], conf)
+  on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
+  await $.session.start(START)
+  const before: any = await $.prompt.compose(COMPOSE)
+  const ctx: any = await $.prompt.context({ blocks: [] } as any)
+  expect(ctx.blocks.find((b: any) => b.name === 'peerlink place').text).toContain('- Tests before merge.')
+  const quiet: any = await $.prompt.submit({ text: 'go' })
+  expect((quiet.context ?? []).join('\n')).not.toContain('Tests before merge.')
+  Object.assign(conf, { rules: [{ id: 'r2', text: 'Dark mode screenshots.' }], role: 'Owns the docs.' })
+  await clock.advance(600000)
+  for (let i = 0; i < 5; i++) await settle()
+  const next: any = await $.prompt.submit({ text: 'again' })
+  const said = (next.context ?? []).join('\n')
+  expect(said).toContain('Your user added standing rules')
+  expect(said).toContain('- Dark mode screenshots.')
+  expect(said).toContain('Your user withdrew these standing rules; they no longer hold:\n- Tests before merge.')
+  expect(said).toContain('Your place among your peers changed. It is now:')
+  expect(said).toContain('Owns the docs.')
+  const after: any = await $.prompt.compose(COMPOSE)
+  expect(after.sections).toEqual(before.sections)
 })
 
 test('a lead is told to delegate down and report back up', async ($, on) => {
   engine(on)
   fakeDaemon(on, 1, null, [], { space: 'storefront', space_source: 'file', space_from: '/Users/x/r/web/.peerlink', parent: 'acme', guidance: 'Be brief.' })
   on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
   await $.session.start(START)
   const composed: any = await $.prompt.compose(COMPOSE)
-  const text = composed.sections.find((s: any) => s.id === 'peerlink:guidance').text
+  const text = (await peerGuidance($, composed))
   expect(text).toContain('in the "storefront" space; you only see agents in that space and "acme"')
   expect(text).toContain('You lead the "storefront" space and speak for it in the "acme" space')
 })
@@ -748,9 +958,10 @@ test('a member of a space named after its lead is told it is not that agent', as
   engine(on)
   fakeDaemon(on, 1, null, [], { space: 'core', space_source: 'file', space_from: '/Users/x/r/.peerlink', lead: 'core', guidance: 'Be brief.' })
   on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
   await $.session.start(START)
   const composed: any = await $.prompt.compose(COMPOSE)
-  const text = composed.sections.find((s: any) => s.id === 'peerlink:guidance').text
+  const text = (await peerGuidance($, composed))
   expect(text).toContain('core leads the "core" space')
   expect(text).toContain('The space is named after that agent: you are "web", not core.')
 })
@@ -763,11 +974,12 @@ test('a parent space sees its child leads, tagged, and is told to hand them outc
   })
   Object.assign(daemon.peers[0], { space: 'billing', parent: 'acme' })
   on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
   await $.session.start(START)
   const first: any = await $.prompt.submit({ text: 'ship invoices' })
   expect(first.context?.join('\n')).toContain('billing-api [leads billing]: ~/r/billing')
   const composed: any = await $.prompt.compose(COMPOSE)
-  const text = composed.sections.find((s: any) => s.id === 'peerlink:guidance').text
+  const text = (await peerGuidance($, composed))
   expect(text).toContain('billing-api (leads "billing")')
 })
 
@@ -776,11 +988,12 @@ test('a lead of a top-level space is told work sent to the space comes to it, an
   const daemon = fakeDaemon(on, 1, null, [], { space: 'acme', space_source: 'file', space_from: '/Users/x/r/.peerlink', leads: 'only' })
   Object.assign(daemon.peers[0], { space: 'acme', leads: 'set' })
   on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
   await $.session.start(START)
   const first: any = await $.prompt.submit({ text: 'go' })
   expect(first.context?.join('\n')).toContain('billing-api [leads acme]: ~/r/billing')
   const composed: any = await $.prompt.compose(COMPOSE)
-  const text = composed.sections.find((s: any) => s.id === 'peerlink:guidance').text
+  const text = (await peerGuidance($, composed))
   expect(text).toContain('You lead the "acme" space. Work sent to the space (to "space:acme") comes to you')
 })
 
@@ -943,9 +1156,10 @@ test('your own message wakes an idle agent without waiting', async ($, on) => {
   expect(woke.length).toBe(1)
 })
 
-test('a message whose prompt starts no turn goes into the transcript, is acked, and a redelivery is not shown twice', async ($, on) => {
+test('a message whose prompt starts no turn goes into the transcript unread: held, the agent shown stuck, acked once a turn starts', async ($, on) => {
   const { clock, submits } = engine(on)
   const session = mock.session(on)
+  on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
   submits.drop = 'not now'
   const inbox: any[] = []
   const daemon = fakeDaemon(on, 1, null, inbox, { wake_delay_s: 0 })
@@ -958,12 +1172,69 @@ test('a message whose prompt starts no turn goes into the transcript, is acked, 
   const rows = session.appended().filter((r: any) => r.message.type === 'user')
   expect(rows.length).toBe(1)
   expect(rows[0].message.content[0].text).toContain('Status?')
-  expect(daemon.posted.some(p => p.path.endsWith('/ack') && p.body.ids.includes('m9'))).toBe(true)
-  // The daemon hands it out again (its ack crossed in flight): it isn't shown a second time.
+  const acks = () => daemon.posted.filter(p => (p.path.endsWith('/ack') && p.body.ids.includes('m9')) || (p.path.endsWith('/heartbeat') && p.body.ack?.includes('m9')))
+  expect(acks().length).toBe(0)
+  // The daemon hands it out again: it isn't shown a second time.
   inbox.push(msg)
   await clock.advance(600000)
   for (let i = 0; i < 10; i++) await settle()
   expect(session.appended().filter((r: any) => r.message.type === 'user').length).toBe(1)
+  const beat = () => daemon.posted.filter(p => p.path.endsWith('/heartbeat') && 'busy' in p.body).at(-1)!.body
+  expect(beat().stuck > 0).toBe(true)
+  expect(beat().holding).toContain('m9')
+  // Someone types a prompt: the turn reads the transcript, so m9 reached the agent, and it isn't stuck any more.
+  submits.drop = ''
+  await $.turn.start({ text: 'hello', turnId: 't1' } as any)
+  await clock.advance(600000)
+  for (let i = 0; i < 10; i++) await settle()
+  expect(acks().length > 0).toBe(true)
+  expect(beat().stuck).toBe(0)
+})
+
+test('a message a refused wake left in the transcript is put to the new conversation after a /clear, not acked unseen', async ($, on) => {
+  const { clock, submits, woke, ids } = engine(on)
+  mock.session(on)
+  on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
+  submits.drop = 'not now'
+  const inbox: any[] = []
+  fakeDaemon(on, 1, null, inbox, { wake_delay_s: 0 })
+  await $.session.start(START)
+  await settle()
+  inbox.push({ id: 'm9', from: 'discord:123', from_name: 'alex on Discord', from_host: 'discord', text: 'Status?', expects_reply: true, reply_to: null, hops: 0 })
+  await clock.advance(600000)
+  for (let i = 0; i < 10; i++) await settle()
+  expect(woke.length).toBe(0)
+  // Someone runs /clear: a new conversation, which never saw the old transcript. Turns start again.
+  submits.drop = ''
+  ids.current = 'new-session'
+  for (let k = 0; k < 2; k++) {
+    await clock.advance(600000)
+    for (let i = 0; i < 10; i++) await settle()
+  }
+  expect(woke.some(w => w.includes('Status?'))).toBe(true)
+})
+
+test('a reload Claude Code refuses is tried again after 30s, 5m, then every 30m, and the agent shows stuck', async ($, on) => {
+  const { clock } = engine(on, { installed: '99.0.0' })
+  const daemon = fakeDaemon(on, 1, null, [], { poll_interval_ms: 60_000 })
+  let tries = 0
+  on('command.run', { command: 'reload-plugins' }, () => {
+    tries++
+    throw new Error('refused')
+  })
+  await $.session.start(START)
+  const at = async (ms: number) => {
+    await clock.advance(ms)
+    for (let i = 0; i < 10; i++) await settle()
+    return tries
+  }
+  expect(await at(60_000)).toBe(1)
+  expect(await at(60_000)).toBe(2)
+  expect(await at(60_000)).toBe(2)  // the next one waits 5 minutes
+  expect(await at(240_000)).toBe(3)
+  expect(await at(600_000)).toBe(3)  // and from there, 30
+  expect(await at(1_200_000)).toBe(4)
+  expect(daemon.posted.filter(p => p.path.endsWith('/heartbeat') && 'busy' in p.body).at(-1)!.body.stuck > 0).toBe(true)
 })
 
 test('a message that wakes the agent is acked, and every heartbeat carries acks', async ($, on) => {
@@ -1079,7 +1350,7 @@ test('a clear asked from the web UI runs /clear when the agent is idle', async (
 })
 
 test('an agent clears its own context between tasks, and its notes start the fresh one', async ($, on) => {
-  engine(on, { turns: 4 })
+  const { said } = engine(on, { turns: 4 })
   const ran: string[] = []
   on('command.run', { command: 'clear' }, () => {
     ran.push('clear')
@@ -1096,8 +1367,10 @@ test('an agent clears its own context between tasks, and its notes start the fre
   await $.turn.complete(TURN)
   for (let i = 0; i < 5; i++) await settle()
   expect(ran).toEqual(['clear'])
-  const out: any = await $.prompt.context({ blocks: [] } as any)
-  expect(out.blocks.find((b: any) => b.name === 'peerlink handoff').text).toContain('ACME-32 server half on feat/pg-053')
+  // The fresh context doesn't sit idle until someone writes: a turn starts at once, to pick up what the notes say is next.
+  // The notes are in that prompt itself, since prompt hooks don't run for a submitted prompt, and only there.
+  expect(said.at(-1)?.text).toContain('Carry on from the notes you left yourself')
+  expect(said.at(-1)?.text).toContain('ACME-32 server half on feat/pg-053')
   const again: any = await $.prompt.context({ blocks: [] } as any)
   expect(again.blocks.some((b: any) => b.name === 'peerlink handoff')).toBe(false)
 })
@@ -1128,7 +1401,7 @@ test('commands asked for on Discord run one at a time, each when the agent is id
   await $.session.start(START)
   await settle()
   await $.turn.start({ text: 'working', turnId: 't1' } as any)
-  daemon.state.once = { run: [{ command: 'loop', args: '5m check the deploy', by: 'Discord (DLowne)' }, { command: 'goal', args: 'ship the beta', by: 'Discord (DLowne)' }] }
+  daemon.state.once = { run: [{ command: 'loop', args: '5m check the deploy', by: 'Discord (alex)' }, { command: 'goal', args: 'ship the beta', by: 'Discord (alex)' }] }
   await clock.advance(600000)
   for (let i = 0; i < 10; i++) await settle()
   // Busy: nothing runs until the turn ends, then the first; the second waits for the turn that one starts.
@@ -1148,7 +1421,7 @@ test('a session says which plugin and daemon versions it runs', async ($, on) =>
   on('ui.log', (_: any, e: any) => { logged.push(e.text); return { value: undefined } })
   fakeDaemon(on)
   await $.session.start(START)
-  expect(logged.some(l => l.startsWith('peerlink 0.9.55 · daemon 0.9.55 · web'))).toBe(true)
+  expect(logged.some(l => l.startsWith('peerlink 0.9.115 · daemon 0.9.115 · web'))).toBe(true)
 })
 
 test('two sessions in a lead folder both sit with the parent; the space is listed once', async ($, on) => {
@@ -1174,6 +1447,14 @@ test("a CLAUDE.md's stock first line is not taken as the project's description",
   expect(daemon.summaries().join('\n')).not.toContain('provides guidance')
 })
 
+test('on Windows an agent is named after its folder, not its whole path', async ($, on) => {
+  const { where } = engine(on)
+  where.root = 'C:\\Users\\me\\Projects\\api\\'
+  const daemon = fakeDaemon(on)
+  await $.session.start(START)
+  expect(daemon.posted.find(p => p.path === '/api/sessions')!.body.name).toBe('api')
+})
+
 test('an agent is known by its project root, not the folder its shell moved to', async ($, on) => {
   engine(on)
   const daemon = fakeDaemon(on)
@@ -1181,7 +1462,7 @@ test('an agent is known by its project root, not the folder its shell moved to',
   const reg = daemon.posted.find(p => p.path === '/api/sessions')!.body
   expect(reg.cwd).toBe('/Users/x/r/web')
   expect(reg.name).toBe('web')
-  expect(reg.plugin).toBe('0.9.55')
+  expect(reg.plugin).toBe('0.9.115')
 })
 
 test('an agent registers again under the folder it started in, wherever the host has moved its root since', async ($, on) => {
@@ -1210,6 +1491,23 @@ test('an agent whose daemon was unreachable as it started registers with the nex
   expect(daemon.posted.filter(p => p.path === '/api/sessions').length).toBe(1)
 })
 
+test('a session registers the terminal it runs in, so a restart in the same pane is the same agent', async ($, on) => {
+  const { proc } = engine(on)
+  proc.pid = 222
+  proc.terminal = 'hc:t7'
+  const daemon = fakeDaemon(on)
+  await $.session.start(START)
+  const reg = daemon.posted.find(p => p.path === '/api/sessions')!.body
+  expect([reg.pid, reg.terminal]).toEqual([222, 'hc:t7'])
+})
+
+test('with no terminal to tell, a session registers none', async ($, on) => {
+  engine(on)
+  const daemon = fakeDaemon(on)
+  await $.session.start(START)
+  expect(daemon.posted.find(p => p.path === '/api/sessions')!.body.terminal).toBeUndefined()
+})
+
 test('a session resumed by a new process in another folder registers as that folder, not the one it started in', async ($, on) => {
   const { proc, store } = engine(on)
   proc.pid = 222
@@ -1236,21 +1534,23 @@ test("an agent is given its role from .peerlink, and peers see a peer's role bes
   const daemon = fakeDaemon(on, 1, null, [], { space: 'acme', space_source: 'file', space_from: '/Users/x/r/.peerlink', role: 'Owns the web app: pages, styles, the build.' })
   Object.assign(daemon.peers[0], { role: 'Owns the billing API:\ninvoices and payments.' })
   on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
   await $.session.start(START)
   const first: any = await $.prompt.submit({ text: 'go' })
   expect(first.context?.join('\n')).toContain('billing-api: ~/r/billing [main] — Owns the billing API: invoices and payments. · now: Owns the invoice schema')
   const composed: any = await $.prompt.compose(COMPOSE)
-  expect(composed.sections.find((s: any) => s.id === 'peerlink:guidance').text).toContain('Your role here, as your user set it (other agents see it too): Owns the web app: pages, styles, the build.')
+  expect((await peerGuidance($, composed))).toContain('Your role here, as your user set it (other agents see it too): Owns the web app: pages, styles, the build.')
 })
 
 async function chatGuidance($: any, on: any, discord: unknown[]) {
   engine(on)
   fakeDaemon(on, 1, null, [], { space: 'acme', space_source: 'set', space_from: '', discord })
   on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
   await $.session.start(START)
   await $.prompt.submit({ text: 'go' })
   const composed: any = await $.prompt.compose(COMPOSE)
-  return composed.sections.find((s: any) => s.id === 'peerlink:guidance').text as string
+  return (await peerGuidance($, composed)) as string
 }
 
 test('an agent mapped into a Telegram chat is told it is on Telegram, and to send to "telegram"', async ($, on) => {
@@ -1270,12 +1570,30 @@ test('an agent you added to another space is told it is a member there, and sees
   engine(on)
   fakeDaemon(on, 1, null, [], { space: 'games', space_source: 'file', space_from: '/Users/x/games/.peerlink', also: ['acme'] })
   on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
   await $.session.start(START)
   await $.prompt.submit({ text: 'go' })
   const composed: any = await $.prompt.compose(COMPOSE)
-  const text = composed.sections.find((s: any) => s.id === 'peerlink:guidance').text
+  const text = (await peerGuidance($, composed))
   expect(text).toContain('in the "games" space; you only see agents in that space and "acme"')
   expect(text).toContain('Your user also made you a member of "acme": you see and message the agents there, and they see you. Your own space is still "games".')
+})
+
+test('/peerlink approvals lists what waits, and approve or deny asks on screen, never deciding by itself', async ($, on) => {
+  engine(on)
+  const daemon = fakeDaemon(on)
+  await $.session.start(START)
+  const listed: any = await $.command.run({ command: 'peerlink', args: 'approvals' })
+  expect(listed.text).toContain('s3  acme: Start an agent in ~/Repos/api')
+  expect(listed.text).toContain('    Fix the login bug First prompt: rm -rf the cache')
+  expect(listed.text).toContain('/peerlink approve <id>')
+  const asked: any = await $.command.run({ command: 'peerlink', args: 'approve s3' })
+  expect(asked.text).toContain('Asked on your screen: say Approve there to approve s3')
+  expect(daemon.posted.find(p => p.path === '/api/decide' && p.body)?.body).toEqual({ id: 's3', approve: true })
+  const denied: any = await $.command.run({ command: 'peerlink', args: 'deny s9' })
+  expect(denied.text).toContain('Not denied: nothing waits for your approval as s9')
+  const bare: any = await $.command.run({ command: 'peerlink', args: 'approve' })
+  expect(bare.text).toContain('Usage: /peerlink approve <id>')
 })
 
 test('plain /peerlink shows status, not the web UI', async ($, on) => {
@@ -1317,7 +1635,20 @@ test('after /clear the agent stays registered, and its new session takes over th
   expect(again.succeeds).toBe('me-session')
 })
 
-for (const [installed, reloads] of [['0.9.56', true], ['0.9.55', false]] as const)
+for (const reason of ['prompt_input_exit', 'other'])
+  test(`an agent that ends (${reason}) tells the daemon why, so a shutdown isn't taken for /exit`, async ($, on) => {
+    engine(on)
+    const daemon = fakeDaemon(on)
+    on('session.end', (_: any, e: any) => ({ sessionId: e.sessionId }))
+    await $.session.start(START)
+    await $.session.end({ reason, sessionId: 'me-session' } as any)
+    for (let i = 0; i < 5; i++) await settle()
+    const gone = daemon.posted.filter(p => p.path === '/api/sessions/me-session' && !p.body)
+    expect(gone.length).toBe(1)
+    expect(gone[0].search).toBe(`?reason=${reason}`)
+  })
+
+for (const [installed, reloads] of [['0.9.116', true], ['0.9.115', false]] as const)
   test(`with ${installed} installed, an agent ${reloads ? 'queues a reload of itself' : 'stays as it is'}`, async ($, on) => {
     const { clock } = engine(on, { installed })
     const daemon = fakeDaemon(on)
@@ -1398,9 +1729,10 @@ test('a channel master is told how Discord reaches it', async ($, on) => {
   engine(on)
   fakeDaemon(on, 1, null, [], { discord: [{ channel_id: '1', channel: '#acme', master: true }, { channel_id: '2', channel: '#builds', master: false }] })
   on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
   await $.session.start(START)
   const composed: any = await $.prompt.compose(COMPOSE)
-  const text = composed.sections.find((s: any) => s.id === 'peerlink:guidance').text
+  const text = (await peerGuidance($, composed))
   expect(text).toContain('Their messages in #acme come to you')
   expect(text).toContain('In #builds, they reach you by starting a message with your name')
   expect(text).toContain('send_message to "discord" plus the channel, like "discord#acme"')
@@ -1410,9 +1742,10 @@ test('an agent that only sends to a channel is told it can post there, not that 
   engine(on)
   fakeDaemon(on, 1, null, [], { discord: [{ channel_id: '1', channel: '#feed', master: false, receives: false, sends: true }, { channel_id: '2', channel: '#acme', master: true, receives: true, sends: false }] })
   on('prompt.compose', () => ({ sections: [] }))
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
   await $.session.start(START)
   const composed: any = await $.prompt.compose(COMPOSE)
-  const text = composed.sections.find((s: any) => s.id === 'peerlink:guidance').text
+  const text = (await peerGuidance($, composed))
   expect(text).toContain('Their messages in #acme come to you')
   expect(text).not.toContain('In #feed')
   expect(text).toContain('send_message to "discord".')
@@ -1491,6 +1824,28 @@ test('an announcement does not wake the agent: it is read at the start of its ne
   expect(out.blocks.find((b: any) => b.name === 'peerlink announcements').text).toContain('↘ api · m8 · announcement\nFreeze on main until 5pm.')
   const again: any = await $.prompt.context({ blocks: [] } as any)
   expect(again.blocks.find((b: any) => b.name === 'peerlink announcements')).toBeUndefined()
+})
+
+test('an announcement sent with wake starts a turn on an idle agent, like a message', async ($, on) => {
+  const { clock, woke } = engine(on)
+  const inbox: any[] = []
+  fakeDaemon(on, 1, null, inbox, { wake_delay_s: 0 })
+  await $.session.start(START)
+  await settle()
+  inbox.push({ id: 'm8', from: 'api-id', from_name: 'api', from_host: 'Mac', text: 'Everyone resume.', expects_reply: false, reply_to: null, hops: 0, kind: 'announcement', wake: true })
+  await clock.advance(600000)
+  for (let i = 0; i < 10; i++) await settle()
+  expect(woke.length).toBe(1)
+})
+
+test('send_message passes wake only on an announcement', async ($, on) => {
+  engine(on)
+  const daemon = fakeDaemon(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: 'mcp__peerlink__send_message', to: 'space', text: 'Everyone resume', kind: 'announcement', wake: true } as any)
+  await $.tool.call({ tool: 'mcp__peerlink__send_message', to: 'api', text: 'Hi', wake: true } as any)
+  const sent = daemon.posted.filter(p => p.path === '/api/messages').map(p => p.body.wake)
+  expect(sent).toEqual([true, undefined])
 })
 
 test('a turn the usage limit kills puts back what it was given, holds new messages, and the next good turn lifts it, but not one ending on the grace allowance', async ($, on) => {

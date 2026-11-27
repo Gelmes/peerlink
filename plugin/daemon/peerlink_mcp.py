@@ -55,7 +55,7 @@ TOOLS = [
             "properties": {
                 "to": {"type": "string", "description": "Peer agent name or id, as list_peers shows it. Leave it out when replying: the reply goes to the sender"},
                 "text": {"type": "string", "description": "The message: what you need and why, briefly"},
-                "expects_reply": {"type": "boolean", "description": "True if you need an answer"},
+                "expects_reply": {"type": "boolean", "description": "True if you need an answer. It also starts a turn at once for an idle agent, while a plain message from anyone but its lead waits for its next turn: set it for anything time-boxed"},
                 "reply_to": {"type": "string", "description": "Id of a message you received or sent, which you are answering"},
             },
             "required": ["text"],
@@ -143,7 +143,7 @@ class Daemon:
 
     def register(self):
         code, out = self.call("POST", "/api/sessions", {
-            # had_name: the daemon otherwise names a peer after its folder's agent ("discord-voice-2"), not --name.
+            # had_name: the daemon otherwise names a peer after its folder's agent ("discord-bot-2"), not --name.
             "id": self.id, "name": self.name, "had_name": self.name, "cwd": self.cwd, "pid": os.getpid(), "plugin": f"peerlink-mcp {VERSION}",
             "summary": "A client outside Claude Code, over MCP", "busy": False,
         })
@@ -189,8 +189,10 @@ class Daemon:
     def heartbeat(self, hold=0):
         with self.lock:
             acks = list(self.to_ack)
+            holding = list(self.pending)
         # "ack" present tells the daemon to hand a message again until it is acked, so one never read is not lost.
-        body = {"busy": False, "ack": acks, **({"wait": hold} if hold else {})}
+        # "holding" names the ones received but not read yet: the daemon doesn't hand those again while we say so.
+        body = {"busy": False, "ack": acks, "holding": holding, **({"wait": hold} if hold else {})}
         code, out = self.call("POST", f"/api/sessions/{self.id}/heartbeat", body, timeout=5 + hold)
         if code == 404:
             self.register()
@@ -318,7 +320,9 @@ class Daemon:
 
 def handle(daemon, msg):
     """One JSON-RPC message in, its response out (None for a notification)."""
-    mid, method, params = msg.get("id"), msg.get("method", ""), msg.get("params") or {}
+    mid, method, params = msg.get("id"), msg.get("method", ""), msg.get("params")
+    if not isinstance(params, dict):
+        params = {}
 
     def ok(result):
         return {"jsonrpc": "2.0", "id": mid, "result": result}
@@ -341,8 +345,10 @@ def handle(daemon, msg):
         return ok({"tools": TOOLS})
     if method == "tools/call":
         name, args = params.get("name"), params.get("arguments") or {}
-        if name not in {t["name"] for t in TOOLS}:
+        if not isinstance(name, str) or name not in {t["name"] for t in TOOLS}:
             return err(-32602, f"unknown tool {name}")
+        if not isinstance(args, dict):
+            return err(-32602, "arguments must be an object")
         if daemon.wrong:
             return ok({"content": [{"type": "text", "text": daemon.wrong}], "isError": True})
         try:
@@ -350,6 +356,8 @@ def handle(daemon, msg):
             return ok({"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]})
         except Refused as e:
             return ok({"content": [{"type": "text", "text": str(e)}], "isError": True})
+        except Exception as e:  # noqa: BLE001 - one bad call answers with an error; the server stays up
+            return ok({"content": [{"type": "text", "text": f"{name} failed: {type(e).__name__}: {str(e)[:300]}"}], "isError": True})
     return err(-32601, f"method not found: {method}")
 
 
@@ -372,6 +380,8 @@ def serve_http(daemon, port):
     local = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
 
     class H(BaseHTTPRequestHandler):
+        timeout = 30 + WAIT_MAX_S  # a client that connects and sends nothing doesn't hold a thread for good
+
         def log_message(self, *a):
             pass
 

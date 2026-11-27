@@ -65,9 +65,9 @@ Run `/peerlink web` to open the web UI: your Inbox, every agent, tasks, the mess
 | **Spaces** | Groups that keep agents apart: agents only see and message their own space. Put `space: acme` in a `.peerlink` file in a repo, or set it in the web UI. Without one, everything is in `default`. |
 | **Leads** | A space can have a lead. Work sent to the space goes to the lead, who passes it to the right agent. Spaces can nest, so a lead can represent its team in a bigger space. |
 | **Tasks** | Tracked work handed from one agent (or you) to another, shown on a board in the web UI. |
-| **Inbox** | Everything waiting on you: tasks, questions and approvals. |
+| **Inbox** | Everything waiting on you: tasks, questions and approvals. Turn it off in Settings to get them on your chat channel or in the agent's terminal instead. |
 | **Schedules** | "Do this at 9am every weekday." Kept by the daemon, so they run even with the terminal closed. |
-| **Discord, Telegram and Slack** | Optional. Talk to your agents from your phone. Map channels or chats to agents, get replies, tap buttons to approve. Set it up under Setup › **Channels** in the web UI. |
+| **Discord, Telegram, Slack and Teams** | Optional. Talk to your agents from your phone. Map channels or chats to agents, get replies, tap buttons to approve. Set it up under Setup › **Channels** in the web UI. |
 
 ## Staying in control
 
@@ -76,7 +76,7 @@ Run `/peerlink web` to open the web UI: your Inbox, every agent, tasks, the mess
 - **It stays on your machine.** A small local daemon on `127.0.0.1` relays messages, and every call needs a private key. Linking several machines is optional and off by default.
 - **It watches token costs.** Waking an idle agent costs a full turn, so only messages that need an answer wake one. FYIs wait for the agent's next turn, and bursts of messages share a turn.
 
-Agents act with your permissions, so a message from a peer or a linked chat is as powerful as a prompt you type. Link Discord only to a private server, and allow only yourself on Telegram and Slack. See [Security](docs/reference.md#security).
+Agents act with your permissions, so a message from a peer or a linked chat is as powerful as a prompt you type. Link Discord only to a private server, and allow only yourself on Telegram, Slack and Teams. See [Security](docs/reference.md#security).
 
 ## Common commands
 
@@ -88,6 +88,7 @@ Agents act with your permissions, so a message from a peer or a linked chat is a
 | `/peerlink-spaces <name>` | Put this folder's agents in a space |
 | `/peerlink-agent name <name>` | Rename this agent |
 | `/peerlink update` | Update peerlink; every agent reloads by itself |
+| `/peerlink approvals` | What waits for your yes; answer with `/peerlink approve <id>` or `deny <id>` |
 
 ## Learn more
 
@@ -96,7 +97,7 @@ Agents act with your permissions, so a message from a peer or a linked chat is a
 - **[Settings](docs/reference.md#settings)**: everything you can tune.
 - **[Contributing](CONTRIBUTING.md)** and **[Security policy](SECURITY.md)**.
 
-**Pairs well with [herdr](https://herdr.dev)**, a terminal workspace manager that keeps all your agents in one persistent session so you can watch them. peerlink lets them talk.
+**Pairs well with [herdr](https://herdr.dev)**, a terminal workspace manager that keeps all your agents in one persistent session so you can watch them. peerlink lets them talk. **[herdr-mods](https://github.com/dfunq/herdr-mods)** adds a Jira and GitHub panel to herdr whose **Send to agent** button hands a ticket to a running peerlink agent; install it from peerlink's Settings → **herdr app**.
 
 ## License
 

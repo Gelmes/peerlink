@@ -166,12 +166,12 @@ def audit(home, log, **entry):
 
 class Server(ThreadingHTTPServer):
     request_queue_size = 64  # the default 5 resets a burst of connections, such as several clients waiting at once
+    # On Windows SO_REUSEADDR lets a second socket take a port another holds, so a second daemon would start beside
+    # the first (and read the same chat bots, which Telegram answers with 409). There, the port is held exclusively.
+    allow_reuse_address = os.name != "nt"
 
     def server_bind(self):
-        # On Windows SO_REUSEADDR lets a second socket bind a port that is already listening, so two daemons would
-        # share it and the port would stop being the lock that keeps one running. Take it exclusively there instead.
-        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-            self.allow_reuse_address = False
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         # HTTPServer's own asks DNS for this machine's name, which on a slow network holds up the port for a minute.
         socketserver.TCPServer.server_bind(self)
@@ -686,7 +686,8 @@ class Bot:
             limits = [(READS_PER_MIN, 60)]
         bucket = "post" if posting else name
         everyone = [(ALL_POSTS_PER_MIN if posting else ALL_READS_PER_MIN, 60)]
-        if not self.limiter.allow(f"all:{bucket}", everyone) or not self.limiter.allow(f"{client}:{bucket}", limits):
+        # The client's own allowance first: one client over its limit must not use up everyone's.
+        if not self.limiter.allow(f"{client}:{bucket}", limits) or not self.limiter.allow(f"all:{bucket}", everyone):
             self.audit(client=client, ip=ip, method=method, tool=name, result="rate-limited")
             return tool_error("rate limited: wait a minute and try again")
         try:
@@ -709,6 +710,7 @@ def handler(bot):
     class H(BaseHTTPRequestHandler):
         server_version = "peerlink-agents"
         sys_version = ""
+        timeout = 30  # a client that connects and sends nothing doesn't hold a thread for good
 
         def log_message(self, *a):
             pass

@@ -61,8 +61,6 @@ class Rig:
             with open(path, "w") as f:
                 json.dump(self.config, f)
         self.log = open(os.path.join(self.home, "rig.log"), "a")
-        # -X utf8 as the plugin starts it: without it, on Windows the daemon runs itself again as a child with the flag,
-        # and stopping self.proc would stop only that wrapper, leaving a daemon behind after every test.
         self.proc = subprocess.Popen([sys.executable, "-X", "utf8", DAEMON, "serve"], env=self.env, stdout=self.log, stderr=self.log)
         for _ in range(100):
             if self.proc.poll() is not None:

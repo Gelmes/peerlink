@@ -69,6 +69,8 @@ class RecordsTest(unittest.TestCase):
         peerlinkd.inboxes.clear()
         peerlinkd.task_note(sub, {"by": "s-loop", "text": "PR #166 is open."})
         progress = peerlinkd.inboxes["s-core"][-1]
+        # The note leads, so a preview cut short shows what's new rather than the task's title again.
+        self.assertTrue(progress["text"].startswith(f"loop on {sub}: PR #166 is open."), progress["text"])
         self.assertEqual((progress["wake"], progress["expects_reply"]), (False, False))
         peerlinkd.task_note(sub, {"by": "s-loop", "text": "Need the dev AI key's limit raised.", "blocked": True})
         self.assertTrue(peerlinkd.inboxes["s-core"][-1]["wake"])
@@ -145,6 +147,87 @@ class RecordsTest(unittest.TestCase):
         peerlinkd.edit_rule(rid, {"delete": True})
         self.assertEqual(peerlinkd.client_config("s-lead")["rules"], [])
 
+    def test_the_rules_lead_changes_any_rule_only_with_the_code_your_terminal_answer_sends_back(self):
+        lead, other = peerlinkd.sessions["s-lead"], peerlinkd.sessions["s-other"]
+        # The code only asks you on screen; "the screen" here answers as `screen` says, at once.
+        screen, asked = ["yes"], []
+
+        def ask_then(question, ok, do):
+            asked.append(question)
+            if screen[0] == "yes":
+                do()
+            return 202, {"asked": True}
+        patch = unittest.mock.patch.object(peerlinkd, "ask_then", ask_then)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(peerlinkd.config.update, {"rules_lead": "", "rules_lead_agent": ""})
+        lead["agent"], other["agent"] = "a-lead", "a-other"
+        peerlinkd.agents.update({"a-lead": {"id": "a-lead", "name": "lead", "seen": 1}, "a-other": {"id": "a-other", "name": "other", "seen": 1}})
+        self.addCleanup(lambda: [peerlinkd.agents.pop(a, None) for a in ("a-lead", "a-other")])
+        # Nobody is lead until you name one: an agent can't change a rule.
+        self.assertTrue(peerlinkd.propose_lead_change(lead, {"op": "add", "text": "Ship on Tuesdays."})[1]["not_lead"])
+        # You name it in Settings; it's held by the agent id the name had then.
+        self.assertEqual((peerlinkd.rules_lead_agent("Lead"), peerlinkd.rules_lead_agent("nobody")), ("a-lead", ""))
+        peerlinkd.config.update({"rules_lead": "lead", "rules_lead_agent": "a-lead"})
+        self.assertEqual(peerlinkd.propose_lead_change(other, {"op": "add", "text": "x"})[0], 403)
+        status, ask = peerlinkd.propose_lead_change(lead, {"op": "add", "text": "Ship  on Tuesdays."})
+        self.assertEqual(status, 200, ask)
+        self.assertEqual(ask["change"], 'add this standing rule for every space: "Ship on Tuesdays."')
+        self.assertFalse([r for r in peerlinkd.rules.values() if r["text"] == "Ship on Tuesdays."])  # nothing yet
+        # Another agent can't spend the lead's code, a wrong code does nothing, and a code works once.
+        self.assertEqual(peerlinkd.confirm_lead_change(other, {"code": ask["code"], "approve": True})[0], 403)
+        status, ask = peerlinkd.propose_lead_change(lead, {"op": "add", "text": "Ship on Tuesdays."})
+        self.assertEqual(peerlinkd.confirm_lead_change(lead, {"code": "nope", "approve": True})[0], 403)
+        # Your No on screen leaves it undone, and the code is spent.
+        screen[0] = "no"
+        self.assertEqual(peerlinkd.confirm_lead_change(lead, {"code": ask["code"], "approve": True}), (202, {"asked": True}))
+        self.assertEqual(asked[-1], 'Rules lead lead asks to add this standing rule for every space: "Ship on Tuesdays."\n\nAllow it?')
+        self.assertFalse([r for r in peerlinkd.rules.values() if r["text"] == "Ship on Tuesdays."])
+        self.assertEqual(peerlinkd.confirm_lead_change(lead, {"code": ask["code"], "approve": True})[0], 403)
+        screen[0] = "yes"
+        ask = peerlinkd.propose_lead_change(lead, {"op": "add", "text": "Ship on Tuesdays."})[1]
+        self.assertEqual(peerlinkd.confirm_lead_change(lead, {"code": ask["code"], "approve": True})[0], 202)
+        r = next(r for r in peerlinkd.rules.values() if r["text"] == "Ship on Tuesdays.")
+        rid = r["id"]
+        self.assertEqual((r["status"], r["space"], r["requester"]["name"], r["via"]), ("active", "*", "lead", "terminal"))
+        self.assertEqual(peerlinkd.confirm_lead_change(lead, {"code": ask["code"], "approve": True})[0], 403)
+        self.assertIn("Ship on Tuesdays.", [r["text"] for r in peerlinkd.client_config("s-other")["rules"]])
+        # A No drops it; edit, off and delete reach any rule, yours included.
+        mine = peerlinkd.add_rule({"text": "Answer in English.", "space": "*"})[1]["rule"]["id"]
+        ask = peerlinkd.propose_lead_change(lead, {"op": "off", "id": mine})[1]
+        self.assertIn(f'turn off rule {mine} for every space: "Answer in English."', ask["change"])
+        n = len(asked)
+        self.assertEqual(peerlinkd.confirm_lead_change(lead, {"code": ask["code"], "approve": False})[1], {"denied": True})
+        self.assertEqual((peerlinkd.rules[mine]["status"], len(asked)), ("active", n))  # a terminal No asks nothing on screen
+        ask = peerlinkd.propose_lead_change(lead, {"op": "edit", "id": mine, "text": "Answer in plain English.", "space": "elsewhere"})[1]
+        self.assertEqual(peerlinkd.confirm_lead_change(lead, {"code": ask["code"], "approve": True})[0], 202)
+        self.assertEqual((peerlinkd.rules[mine]["text"], peerlinkd.rules[mine]["space"]), ("Answer in plain English.", "elsewhere"))
+        ask = peerlinkd.propose_lead_change(lead, {"op": "delete", "id": rid})[1]
+        self.assertEqual(peerlinkd.confirm_lead_change(lead, {"code": ask["code"], "approve": True})[0], 202)
+        self.assertNotIn(rid, peerlinkd.rules)
+        # A code older than ten minutes is gone; renaming the lead in Settings takes the right away at once.
+        ask = peerlinkd.propose_lead_change(lead, {"op": "on", "id": mine})[1]
+        peerlinkd.lead_changes[ask["code"]]["expires"] = 0
+        self.assertEqual(peerlinkd.confirm_lead_change(lead, {"code": ask["code"], "approve": True})[0], 403)
+        # While the lead is offline, another agent can't take its name, and one going by it anyway isn't the lead.
+        was = lead["last_seen"]
+        lead["last_seen"] = 0
+        self.assertIn("rules lead's name", peerlinkd.rename_self("s-other", "lead")[1]["error"])
+        other["name"] = "lead"
+        self.assertEqual(peerlinkd.propose_lead_change(other, {"op": "add", "text": "z"})[0], 403)
+        other["name"] = "other"
+        lead["last_seen"] = was
+        # The lead renaming itself keeps the role, and Settings follows the name.
+        self.assertEqual(peerlinkd.rename_self("s-lead", "chief")[0], 200)
+        self.addCleanup(lambda: peerlinkd.config["sessions"].get("s-lead", {}).pop("nickname", None))
+        self.assertEqual((peerlinkd.config["rules_lead"], peerlinkd.is_rules_lead(lead)), ("chief", True))
+        ask = peerlinkd.propose_lead_change(lead, {"op": "on", "id": mine})[1]
+        peerlinkd.config.update({"rules_lead": "other", "rules_lead_agent": "a-other"})
+        self.assertEqual(peerlinkd.confirm_lead_change(lead, {"code": ask["code"], "approve": True})[0], 403)
+        self.assertEqual(peerlinkd.propose_lead_change(lead, {"op": "add", "text": "y"})[0], 403)
+        self.assertEqual(peerlinkd.config_value("rules_lead", "alex")[0], "alex")
+        self.assertIn("rules_lead", peerlinkd.BROWSER_ONLY_SETTINGS)
+
     def test_a_task_nobody_touched_is_raised_with_its_owner_then_with_whoever_asked(self):
         top, _ = self.tree()
         t = peerlinkd.tasks[top]
@@ -205,6 +288,64 @@ class RecordsTest(unittest.TestCase):
         peerlinkd.ack("s-core", [mid])
         self.assertEqual(peerlinkd.handed["s-core"], {})
 
+    def test_a_message_never_acked_is_handed_again_less_often_and_then_not_at_all(self):
+        mid = self.send("lead", to="core", text="FYI: nightly is green.")["id"]
+        self.assertEqual([m["id"] for m in peerlinkd.take_inbox("s-core", track=True)], [mid])
+        self.addCleanup(lambda: (peerlinkd.handed.pop("s-core", None), peerlinkd.redelivered.pop(mid, None)))
+        waits = []
+        for _ in range(peerlinkd.REDELIVER_TRIES):
+            m, ts = peerlinkd.handed["s-core"][mid]
+            wait = peerlinkd.redeliver_after(mid)
+            waits.append(wait)
+            peerlinkd.handed["s-core"][mid] = (m, ts - wait + 5)  # not quite long enough
+            self.assertEqual(peerlinkd.take_inbox("s-core", track=True), [])
+            peerlinkd.handed["s-core"][mid] = (m, ts - wait - 1)
+            self.assertEqual([x["id"] for x in peerlinkd.take_inbox("s-core", track=True)], [mid])
+        self.assertEqual(waits[:3], [peerlinkd.REDELIVER_S, 2 * peerlinkd.REDELIVER_S, 4 * peerlinkd.REDELIVER_S])
+        self.assertEqual(max(waits), peerlinkd.REDELIVER_MAX_S)
+        m, ts = peerlinkd.handed["s-core"][mid]
+        peerlinkd.handed["s-core"][mid] = (m, ts - peerlinkd.REDELIVER_MAX_S - 1)
+        self.assertEqual(peerlinkd.take_inbox("s-core", track=True), [])  # it gave up
+        self.assertNotIn(mid, peerlinkd.handed["s-core"])
+        self.assertNotIn(mid, peerlinkd.redelivered)
+        told = self.inbox("lead")
+        self.assertEqual(len(told), 1)
+        self.assertIn(f"Your message {mid} to core was never confirmed", told[0])
+
+    def test_a_redelivery_count_is_forgotten_once_no_one_holds_the_message(self):
+        mid = self.send("lead", to="core", text="FYI: staging is back.")["id"]
+        peerlinkd.take_inbox("s-core", track=True)
+        self.addCleanup(lambda: (peerlinkd.handed.pop("s-core", None), peerlinkd.inboxes.pop("s-core", None)))
+        peerlinkd.redelivered.update({mid: 2, "m-gone": 4})
+        with peerlinkd.lock:
+            peerlinkd.prune_redelivered()
+        self.assertEqual(peerlinkd.redelivered, {mid: 2})  # still handed out: kept
+        peerlinkd.inboxes["s-core"] = [peerlinkd.handed.pop("s-core")[mid][0]]  # its session ended: back in the queue
+        with peerlinkd.lock:
+            peerlinkd.prune_redelivered()
+        self.assertEqual(peerlinkd.redelivered, {mid: 2})  # waiting for the next agent there: kept
+        peerlinkd.inboxes.pop("s-core")
+        with peerlinkd.lock:
+            peerlinkd.prune_redelivered()
+        self.assertEqual(peerlinkd.redelivered, {})
+
+    def test_an_ack_starts_the_wait_over(self):
+        mid = self.send("lead", to="core", text="Ship it?", expects_reply=True)["id"]
+        peerlinkd.take_inbox("s-core", track=True)
+        self.addCleanup(lambda: peerlinkd.handed.pop("s-core", None))
+        peerlinkd.redelivered[mid] = 3
+        peerlinkd.ack("s-core", [mid])
+        self.assertNotIn(mid, peerlinkd.redelivered)
+
+    def test_a_rewritten_message_log_ends_well_under_its_cap_and_keeps_what_is_undelivered(self):
+        entries = [{"id": f"m{i}", "ts": i, "text": "x" * 1000, "status": "delivered"} for i in range(100)]
+        entries[3]["status"] = "queued"
+        kept = peerlinkd.kept_messages(entries, budget=20 * 1100)
+        ids = [e["id"] for e in kept]
+        self.assertEqual(ids[0], "m3")
+        self.assertEqual(ids[-1], "m99")
+        self.assertLess(sum(len(peerlinkd.json.dumps(e)) + 1 for e in kept), 22 * 1100)
+        self.assertEqual(ids, sorted(ids, key=lambda i: int(i[1:])))
 
     def restart(self):
         """The daemon dies (kill -9: nothing in memory is saved) and starts again from its log."""
@@ -405,6 +546,39 @@ class PeerCountTest(unittest.TestCase):
         self.assertLess(new * 5, old)
 
 
+class WebPageTest(unittest.TestCase):
+    def test_the_page_runs_only_its_own_script(self):
+        import base64, hashlib, re
+        csp = peerlinkd.UI_CSP
+        scripts = re.findall(r"<script>(.*?)</script>", peerlinkd.UI_HTML, re.S)
+        self.assertTrue(scripts)
+        for script in scripts:  # one per file in ui/, each allowed by its own hash
+            digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+            self.assertIn(f"'sha256-{digest}'", csp)
+        self.assertIn("default-src 'none'", csp)
+        self.assertIn("connect-src 'self'", csp)
+        self.assertNotIn("script-src 'unsafe-inline'", csp)
+        self.assertEqual(peerlinkd.UI_HTML.count("<script"), len(scripts))  # a script with attributes or a src would be refused
+
+    def test_the_page_gets_open_tasks_whole_and_only_recent_ended_ones_clipped(self):
+        now = peerlinkd.time.time()
+        saved = dict(peerlinkd.tasks)
+        self.addCleanup(lambda: (peerlinkd.tasks.clear(), peerlinkd.tasks.update(saved)))
+        peerlinkd.tasks.clear()
+        long = "x" * 5000
+        peerlinkd.tasks.update({
+            "t1": {"id": "t1", "status": "open", "created": now - 90 * 86400, "text": long},
+            "t2": {"id": "t2", "status": "done", "created": now - 2 * 86400, "updated": now - 86400, "text": long, "note": long},
+            "t3": {"id": "t3", "status": "done", "created": now - 60 * 86400, "updated": now - 50 * 86400, "text": "old"},
+        })
+        shown = {t["id"]: t for t in peerlinkd.page_tasks(now)}
+        self.assertEqual(set(shown), {"t1", "t2"})
+        self.assertEqual(shown["t1"]["text"], long)
+        self.assertEqual(len(shown["t2"]["text"]), peerlinkd.SHOWN_TEXT)
+        self.assertEqual(len(shown["t2"]["note"]), peerlinkd.SHOWN_TEXT)
+        self.assertEqual(peerlinkd.tasks["t2"]["text"], long)  # the record itself is untouched
+
+
 class StateFileTest(unittest.TestCase):
     """State files are written whole or not at all, and a damaged one is kept and recovered, never just replaced."""
 
@@ -447,6 +621,15 @@ class StateFileTest(unittest.TestCase):
             f.write("{half")
         self.assertEqual(peerlinkd.read_json(self.path), {"keep": "me"})
 
+    def test_a_backup_that_is_already_the_same_file_leaves_no_tmp_behind(self):
+        # Two writers at once can leave path.bak a second name of path itself; renaming a link over another link of the
+        # same file does nothing, so the tmp name used to stay for good (30 of them in one config folder).
+        peerlinkd.write_json(self.path, {"a": 1})
+        os.link(self.path, self.path + ".bak")
+        peerlinkd.write_json(self.path, {"a": 2})
+        self.assertEqual([n for n in os.listdir(self.dir) if ".tmp" in n], [])
+        self.assertEqual(peerlinkd.read_json(self.path), {"a": 2})
+
     def test_writers_at_once_never_share_a_tmp_file(self):
         import threading
         errors = []
@@ -463,7 +646,8 @@ class StateFileTest(unittest.TestCase):
             t.join()
         self.assertEqual(errors, [])
         self.assertIn(peerlinkd.read_json(self.path)["writer"], range(8))
-        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+        if os.name != "nt":  # Windows has no such modes
+            self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
 
     def test_a_rotated_key_leaves_no_copy(self):
         old = (peerlinkd.KEY_PATH, peerlinkd.HOME)
@@ -648,3 +832,67 @@ class CleanTest(unittest.TestCase):
         self.assertNotIn("team", d.config["space_leads"])  # it led from a folder where nothing runs now
         self.assertIn("sub", d.config["space_leads"])
         self.assertEqual(d.offline_agents(), [])
+
+
+class FolderNameTest(unittest.TestCase):
+    def test_a_folder_is_named_by_its_last_part_with_either_separator(self):
+        peerlinkd.load_config()
+        import ntpath
+        with unittest.mock.patch.object(peerlinkd.os, "path", ntpath):
+            self.assertEqual([peerlinkd.folder_name(c) for c in ("C:\\Users\\me\\api\\", "C:\\Users\\me\\api", "C:/x/infra/")], ["api", "api", "infra"])
+        self.assertEqual(peerlinkd.folder_name("/Users/me/web/"), "web")
+
+
+class BossWakeTest(unittest.TestCase):
+    """Under wake_for "needed", a plain message from the agent's lead or the agent that started it starts a turn; a
+    peer's plain message still waits for the next one."""
+
+    NAMES = ("lead", "boss", "worker", "peer")
+
+    def setUp(self):
+        d = peerlinkd
+        d.load_config()
+        d.load_discord()
+        kept = (json.loads(json.dumps(d.config)), dict(d.spawns), list(d.messages))
+        def restore():
+            d.config.clear(), d.config.update(kept[0])
+            d.spawns.clear(), d.spawns.update(kept[1])
+            d.messages[:] = kept[2]
+            d.inboxes.clear()
+            for n in self.NAMES:
+                d.sessions.pop("s-" + n, None)
+        self.addCleanup(restore)
+        d.config.update({"rate_limit_per_min": 100, "wake_for": "needed",
+                         "agent_spaces": {"a-lead": "acme", "a-worker": "acme", "a-peer": "acme", "a-boss": "acme"},
+                         "space_leads": {"acme": {"cwd": "/x/lead", "agent": "a-lead", "how": "set"}}})
+        now = time.time()
+        for n in self.NAMES:
+            d.sessions["s-" + n] = {"id": "s-" + n, "agent": "a-" + n, "name": n, "cwd": "/x/" + n, "last_seen": now}
+        d.spawns.clear()
+        d.spawns["s1"] = {"id": "s1", "worker": True, "status": "started", "agent_id": "s-worker", "dir": "/x/worker",
+                          "created": now, "requester": {"id": "s-boss", "agent": "a-boss", "name": "boss", "cwd": "/x/boss"}}
+        d.messages.clear()
+        d.inboxes.clear()
+
+    def wakes(self, frm, **body):
+        status, out = peerlinkd.send({"from": "s-" + frm, "to": "worker", "text": "Run the checks now.", **body})
+        self.assertEqual(status, 200, out)
+        return peerlinkd.inboxes["s-worker"][-1]["wake"]
+
+    def test_the_lead_and_the_agent_that_started_it_wake_it(self):
+        self.assertTrue(self.wakes("lead"))
+        self.assertTrue(self.wakes("boss"))
+
+    def test_a_peers_plain_message_still_waits(self):
+        self.assertFalse(self.wakes("peer"))
+        self.assertTrue(self.wakes("peer", expects_reply=True))  # a question from anyone still wakes it
+
+    def test_the_agent_that_started_it_still_wakes_it_after_a_clear(self):
+        d = peerlinkd
+        d.sessions["s-boss2"] = {**d.sessions.pop("s-boss"), "id": "s-boss2"}  # /clear: a new session, same agent
+        self.addCleanup(d.sessions.pop, "s-boss2", None)
+        self.assertTrue(self.wakes("boss2"))
+
+    def test_wake_for_all_is_unchanged(self):
+        peerlinkd.config["wake_for"] = "all"
+        self.assertTrue(self.wakes("peer"))
