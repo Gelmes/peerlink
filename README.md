@@ -4,6 +4,8 @@
 
 peerlink lets the Claude Code sessions on your machine find each other and work together, like a team instead of a row of strangers in separate terminals.
 
+> This is [@Gelmes](https://github.com/Gelmes)'s copy of [dfunq/peerlink](https://github.com/dfunq/peerlink), the original by dfunq (MIT, see [LICENSE](LICENSE)). It tracks upstream and adds a redesigned web UI, Windows fixes, a paired phone-app API, Jira links on tasks, schedule gates, and restart approval from the Inbox.
+
 ## The problem
 
 You have Claude running in several repos at once: the API, the web client, the infra scripts. Each one only knows its own folder. When the web agent needs a new endpoint, *you* carry the request to the API agent, copy back the answer, and remember who's waiting on what. You become the message bus.

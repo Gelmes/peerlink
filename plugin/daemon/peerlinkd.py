@@ -5258,7 +5258,7 @@ def save_tasks():
     write_json(TASKS_PATH, list(tasks.values()), indent=1)
 
 
-# A task's Jira tickets: keys given with it, or written in its title or text ("[ABC-445] …"). peerlink never calls Jira;
+# A task's Jira tickets: keys given with it, or written in its title or text ("[APP-445] …"). peerlink never calls Jira;
 # it links the keys, groups tasks by them, and reminds whoever posts on the ticket when the task's status changes.
 JIRA_KEY = re.compile(r"(?<![A-Za-z0-9-])([A-Z][A-Z0-9]{1,9}-[1-9]\d{0,6})(?![A-Za-z0-9-])")
 JIRA_NOT_KEYS = {"UTF", "SHA", "ISO", "RFC", "AES", "TLS", "SSL", "MD", "USB", "BLE", "IEEE", "CVE", "HTTP", "WPA", "LTE", "IP", "IPV",
@@ -5271,7 +5271,7 @@ def jira_bad(given):
     if given is None:
         return ""
     if not isinstance(given, list):
-        return "jira is a list of ticket keys, like [\"ABC-445\"]"
+        return "jira is a list of ticket keys, like [\"APP-445\"]"
     bad = [str(k) for k in given if not JIRA_KEY.fullmatch(str(k).strip().upper())]
     return f"not Jira keys: {', '.join(bad)} (a key is PROJECT-123)" if bad else ""
 

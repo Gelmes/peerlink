@@ -21,31 +21,31 @@ class JiraTest(unittest.TestCase):
 
     def test_a_task_gets_its_tickets_from_jira_and_from_keys_in_its_title(self):
         lead, dev = self.rig.agent("lead"), self.rig.agent("dev")
-        out = lead.send(to="dev", kind="task", text="[ABC-445] Fix the carrier offset\nSee also XYZ-3208. UTF-8 and SHA-256 aren't tickets.", jira=["smar-374"])
-        self.assertEqual(self.task(out["task"])["jira"], ["SMAR-374", "ABC-445", "XYZ-3208"])
+        out = lead.send(to="dev", kind="task", text="[APP-445] Fix the login timeout\nSee also OPS-3208. UTF-8 and SHA-256 aren't tickets.", jira=["web-374"])
+        self.assertEqual(self.task(out["task"])["jira"], ["WEB-374", "APP-445", "OPS-3208"])
         code, err = lead.send(ok=False, to="dev", kind="task", text="x", jira=["not a key"])
         self.assertEqual(code, 400, err)
         # The task tool's view links them.
         _, view = dev.call("GET", f"/api/tasks/{out['task']}?by={dev.sid}")
-        self.assertIn({"key": "ABC-445", "url": "https://acme.atlassian.net/browse/ABC-445"}, view["task"]["jira"])
+        self.assertIn({"key": "APP-445", "url": "https://acme.atlassian.net/browse/APP-445"}, view["task"]["jira"])
 
     def test_tickets_are_changed_with_update_task_or_a_note_and_listed_by_ticket(self):
         lead, dev = self.rig.agent("lead"), self.rig.agent("dev")
         tid = lead.send(to="dev", kind="task", text="Probe the hub")["task"]
-        code, out = dev.call("POST", f"/api/tasks/{tid}", {"jira": ["ABC-1"]})
-        self.assertEqual((code, out["task"]["jira"]), (200, ["ABC-1"]))
+        code, out = dev.call("POST", f"/api/tasks/{tid}", {"jira": ["APP-1"]})
+        self.assertEqual((code, out["task"]["jira"]), (200, ["APP-1"]))
         self.assertEqual(out["task"]["status"], "open", "linking alone changes no status")
-        code, _ = dev.call("POST", f"/api/tasks/{tid}/note", {"text": "on it", "jira_add": ["ABC-2"]})
+        code, _ = dev.call("POST", f"/api/tasks/{tid}/note", {"text": "on it", "jira_add": ["APP-2"]})
         self.assertEqual(code, 200)
-        self.assertEqual(self.task(tid)["jira"], ["ABC-1", "ABC-2"])
-        other = lead.send(to="dev", kind="task", text="[ABC-2] Second part")["task"]
+        self.assertEqual(self.task(tid)["jira"], ["APP-1", "APP-2"])
+        other = lead.send(to="dev", kind="task", text="[APP-2] Second part")["task"]
         dev.call("POST", f"/api/tasks/{other}", {"status": "done", "note": "ok"})
-        self.assertEqual([t["id"] for t in self.rig.user("GET", "/api/tasks?jira=ch-2")["tasks"]], [other, tid])
+        self.assertEqual([t["id"] for t in self.rig.user("GET", "/api/tasks?jira=app-2")["tasks"]], [other, tid])
         tickets = {x["key"]: x for x in self.rig.user("GET", "/api/jira")["tickets"]}
-        self.assertEqual((tickets["ABC-2"]["open"], tickets["ABC-2"]["closed"]), ([tid], [other]))
+        self.assertEqual((tickets["APP-2"]["open"], tickets["APP-2"]["closed"]), ([tid], [other]))
         dev.call("POST", f"/api/tasks/{tid}", {"status": "done", "note": "ok"})
         tickets = {x["key"]: x for x in self.rig.user("GET", "/api/jira")["tickets"]}
-        self.assertTrue(tickets["ABC-1"]["no_open_task"])
+        self.assertTrue(tickets["APP-1"]["no_open_task"])
         # Someone off the task's tree can't relink it.
         stranger = self.rig.agent("stranger")
         self.assertEqual(stranger.call("POST", f"/api/tasks/{tid}", {"jira": []})[0], 403)
@@ -55,16 +55,16 @@ class JiraTest(unittest.TestCase):
         self.rig.user("POST", "/api/spaces/bench/lead", {"cwd": lead.cwd})
         mid = self.rig.agent("mid", space="bench")
         dev = self.rig.agent("dev", space="bench")
-        tid = mid.send(to="dev", kind="task", text="[ABC-445] Measure ch 72")["task"]
+        tid = mid.send(to="dev", kind="task", text="[APP-445] Measure ch 72")["task"]
         dev.call("POST", f"/api/tasks/{tid}", {"status": "done", "note": "offset 1.2 kHz"})
         got = lead.expect("Task " + tid)
-        self.assertIn("ABC-445", got["text"])
+        self.assertIn("APP-445", got["text"])
         self.assertIn("post it to Jira", got["text"])
         # Whoever asked hears it closed, with the tickets on that one message.
         closed = mid.expect(f"Task {tid} ✅ done")
-        self.assertIn("Jira: ABC-445", closed["text"])
+        self.assertIn("Jira: APP-445", closed["text"])
         # The lead asking: one message, not two.
-        tid2 = lead.send(to="dev", kind="task", text="[ABC-446] Measure ch 30")["task"]
+        tid2 = lead.send(to="dev", kind="task", text="[APP-446] Measure ch 30")["task"]
         dev.call("POST", f"/api/tasks/{tid2}", {"status": "done", "note": "done"})
         lead.expect(f"Task {tid2} ✅ done")
         lead.poll()
@@ -75,7 +75,7 @@ class JiraTest(unittest.TestCase):
         lead = self.rig.agent("lead", space="bench")
         self.rig.user("POST", "/api/spaces/bench/lead", {"cwd": lead.cwd})
         mid, dev = self.rig.agent("mid", space="bench"), self.rig.agent("dev", space="bench")
-        tid = mid.send(to="dev", kind="task", text="[ABC-445] Measure")["task"]
+        tid = mid.send(to="dev", kind="task", text="[APP-445] Measure")["task"]
         dev.call("POST", f"/api/tasks/{tid}", {"status": "done", "note": "ok"})
         closed = mid.expect(f"Task {tid} ✅ done")
         self.assertNotIn("Jira:", closed["text"])
