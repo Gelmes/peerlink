@@ -310,10 +310,10 @@ function agentSelect(val,attrs,placeholder){const opts=agentFolders();const extr
 const DISCORD_LOGO='<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#fff" d="M20.317 4.37a19.79 19.79 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.865-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.74 19.74 0 0 0 3.677 4.37a.07.07 0 0 0-.032.028C.533 9.046-.32 13.58.099 18.058a.082.082 0 0 0 .031.056 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.1 13.1 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.094.252-.192.372-.291a.074.074 0 0 1 .078-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.009c.12.099.246.198.373.292a.077.077 0 0 1-.007.128 12.3 12.3 0 0 1-1.873.891.077.077 0 0 0-.041.107c.36.698.772 1.363 1.225 1.993a.076.076 0 0 0 .084.029 19.84 19.84 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03zM8.02 15.331c-1.183 0-2.157-1.086-2.157-2.42 0-1.333.956-2.418 2.157-2.418 1.21 0 2.176 1.095 2.157 2.419 0 1.333-.956 2.419-2.157 2.419zm7.975 0c-1.183 0-2.157-1.086-2.157-2.42 0-1.333.955-2.418 2.157-2.418 1.21 0 2.176 1.095 2.157 2.419 0 1.333-.946 2.419-2.157 2.419z"/></svg>',TG_LOGO='<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#fff" d="M4.6 11.6l13.1-5.05c.6-.22 1.13.15.93 1.06l-2.23 10.5c-.17.75-.6.93-1.23.58l-3.4-2.5-1.64 1.58c-.18.18-.33.33-.68.33l.24-3.46 6.3-5.69c.27-.24-.06-.38-.43-.14l-7.78 4.9-3.35-1.05c-.73-.23-.74-.73.15-1.07z"/></svg>';
 // A chat's platform from its id, and that platform's logo.
 const SLACK_LOGO='<svg viewBox="0 0 24 24" aria-hidden="true"><path stroke="#fff" stroke-width="2.6" stroke-linecap="round" fill="none" d="M9 4.5v15M15 4.5v15M4.5 9h15M4.5 15h15"/></svg>';
-const PLAT={discord:['Discord','#5865F2',DISCORD_LOGO],telegram:['Telegram','#26A5E4',TG_LOGO],slack:['Slack','#4A154B',SLACK_LOGO],agents:['Agents','#0F766E','<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M8 9l-4 3 4 3M16 9l4 3-4 3M13.5 6l-3 12"/></svg>']};
-const platOf=id=>String(id).startsWith('tg:')?'telegram':String(id).startsWith('slack:')?'slack':String(id).startsWith('agents:')?'agents':'discord';
+const PLAT={discord:['Discord','#5865F2',DISCORD_LOGO],telegram:['Telegram','#26A5E4',TG_LOGO],slack:['Slack','#4A154B',SLACK_LOGO],teams:['Teams','#4B53BC','<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#fff" d="M4 6.5h10v2.6h-3.6V18H7.6V9.1H4z"/><circle cx="18" cy="7.5" r="2" fill="#fff"/><path fill="#fff" d="M15.5 10.5h5v4.8a2.5 2.5 0 0 1-5 0z"/></svg>'],agents:['Agents','#0F766E','<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M8 9l-4 3 4 3M16 9l4 3-4 3M13.5 6l-3 12"/></svg>']};
+const platOf=id=>String(id).startsWith('tg:')?'telegram':String(id).startsWith('slack:')?'slack':String(id).startsWith('teams:')?'teams':String(id).startsWith('agents:')?'agents':'discord';
 const platLogo=id=>{const [name,color,logo]=PLAT[platOf(id)];return `<span class="mlogo" title="${name}" style="background:${color}">${logo}</span>`};
-const OTHER=g=>g.id==='telegram'||g.id==='slack'||g.id==='agents';
+const OTHER=g=>g.id==='telegram'||g.id==='slack'||g.id==='teams'||g.id==='agents';
 // The org tree of spaces, shared by the Agents page (chart and list) and Setup's Spaces section.
 PL.org=st=>{const peers=st.peers,leadOf=st.leads||{};
   const groups={};for(const x of peers)(groups[x.space||'default']??=[]).push(x);
@@ -383,10 +383,11 @@ document.addEventListener('change',async e=>{const t=e.target;
 // PL.inboxCard(item, {who}) draws it; the handlers below answer it. Anything inside an element with data-ikind,
 // data-iid (and data-iwho) can use its buttons: data-iact="reply|dismiss|done|failed|approve|deny|accepted|dismissed",
 // with data-itext for a one-tap answer (a question's options in Messages, a schedule's Approve on Schedules).
-// What an item is, from its kind and its id: t task, m question, c schedule, s start request, r rule, i feedback.
+// What an item is, from its kind and its id: t task, m question, c schedule, s start request, r rule, b resuming the
+// agents that ran before a reboot, pc pairing an app, i feedback.
 const ITYPE={task:{label:'Task for you',badge:'info'},question:{label:'Question',badge:'warn'},schedule:{label:'Schedule',badge:'acc'},
-  spawn:{label:'New agent',badge:'acc'},rule:{label:'Rule',badge:'acc'},pairing:{label:'Pair an app',badge:'warn'},restart:{label:'Restart',badge:'warn'},feedback:{label:'Feedback',badge:'mut'}};
-PL.itemType=i=>i.kind!=='approval'?i.kind:/^c\d+$/.test(i.id)?'schedule':/^r\d+$/.test(i.id)?'rule':/^pc\d+$/.test(i.id)?'pairing':i.id==='restart'?'restart':'spawn';
+  spawn:{label:'New agent',badge:'acc'},rule:{label:'Rule',badge:'acc'},pairing:{label:'Pair an app',badge:'warn'},restart:{label:'Restart',badge:'warn'},resume:{label:'After a restart',badge:'warn'},feedback:{label:'Feedback',badge:'mut'}};
+PL.itemType=i=>i.kind!=='approval'?i.kind:/^c\d+$/.test(i.id)?'schedule':/^r\d+$/.test(i.id)?'rule':/^pc\d+$/.test(i.id)?'pairing':/^b\d+$/.test(i.id)?'resume':i.id==='restart'?'restart':'spawn';
 PL.itemLabel=i=>ITYPE[PL.itemType(i)]?.label||i.kind;
 // Items answered here leave every list at once; dropped from this set when the daemon's list no longer has them,
 // or on Undo. PL.waiting(st) is the inbox less those.
@@ -431,7 +432,7 @@ PL.inboxCard=(i,{who:showWho=true}={})=>{
     acts=`<form class="icard-line" data-iform="done"><input data-itext-in name="text" placeholder="Note for ${esc(who)} (optional)" aria-label="Note for ${esc(who)}" autocomplete="off" enterkeyhint="done"></form>`
       +`<div class="icard-acts">${btn('done','Done','btn-solid')}${btn('failed','Couldn’t do it')}</div>`}
   else if(i.kind==='approval'){body=t==='schedule'?ibody(i.text,''):ibody(i.text,i.title);
-    acts=`<div class="icard-acts">${btn('approve',t==='spawn'?'Approve and start':t==='rule'?'Approve rule':t==='pairing'?'Pair it':t==='restart'?'Approve restart':'Approve','btn-acc')}${btn('deny','Deny')}</div>`}
+    acts=`<div class="icard-acts">${btn('approve',t==='spawn'?'Approve and start':t==='rule'?'Approve rule':t==='pairing'?'Pair it':t==='restart'?'Approve restart':t==='resume'?'Resume them':'Approve','btn-acc')}${btn('deny','Deny')}</div>`}
   else{body=ibody(i.text,i.title);
     acts=`<div class="icard-acts">${btn('accepted','Accept','btn-out')}${btn('dismissed','Dismiss')}</div>`}
   const badge=PL.badge(ty.badge,t==='feedback'&&i.type?`${ty.label} · ${i.type}`:ty.label);
@@ -446,6 +447,8 @@ async function answer(box,action,text){
   if(action==='reply'&&!text.trim()){inp?.focus();return}
   // Approving a start request starts a Claude Code session: asked first, as the terminal does.
   if(kind==='approval'&&action==='approve'&&PL.itemType({kind,id})==='spawn'&&!await ask('Start a new Claude Code session in that folder?',{ok:'Start'}))return;
+  // Resuming starts every agent on the list again, each in its folder with claude --resume: asked first too.
+  if(kind==='approval'&&action==='approve'&&PL.itemType({kind,id})==='resume'&&!await ask('Resume these agents? Each starts again in its folder with claude --resume.',{ok:'Resume'}))return;
   // Pairing lets an app answer, approve and send in your name: asked first, with the code to compare.
   if(kind==='approval'&&action==='approve'&&PL.itemType({kind,id})==='pairing'&&!await ask(`Let ${who} act for you? It can answer, approve and send messages in your name. Pair it only if the app shows the same code.`,{ok:'Pair it'}))return;
   const ctl=[...box.querySelectorAll('button,input')];ctl.forEach(b=>b.disabled=true);
@@ -532,7 +535,8 @@ PL.render=()=>{const st=PL.state;if(!st)return;
   for(const [name,pg] of Object.entries(PL.pages)){let c='';try{c=pg.count?pg.count(st):''}catch(e){console.error(e)}
     document.querySelectorAll(`[data-count="${name}"]`).forEach(e=>e.textContent=c||'')}
   banners(st);notify(st);
-  document.title=(inbox.length?`(${inbox.length}) `:'')+(TITLES[PL.route.page]?TITLES[PL.route.page]+' · ':'')+'Peerlink';
+  document.querySelectorAll('[data-tlabel="inbox"]').forEach(e=>e.textContent=inboxOn?'Inbox':'Approvals');
+  document.title=(inboxOn&&inbox.length?`(${inbox.length}) `:'')+(TITLES[PL.route.page]?TITLES[PL.route.page]+' · ':'')+'Peerlink';
   // A new peerlink version brings a new page: load it once nothing on this one is being changed.
   if(pageVersion&&st.status.version!==pageVersion&&!PL.held($('#main'))&&!curSheet)location.reload();pageVersion=pageVersion||st.status.version;
   const pg=PL.pages[PL.route.page],err=$('#pageerr');if(!pg){err.hidden=true;return}
@@ -542,9 +546,12 @@ PL.render=()=>{const st=PL.state;if(!st)return;
 // ---- The snapshot -----------------------------------------------------------------------------------------------
 // What the page shows comes in one snapshot: pushed by /api/stream as it changes, or fetched when the stream is down.
 let lastSnap=null,streamOk=false,live=null;
+// Off (Settings › Inbox and approvals), the Inbox shows only what still needs your yes, as Approvals, with no count in
+// the title and no desktop alerts: tasks and questions go to a chat channel or the agent's terminal instead.
+let inboxOn=true;
 const applySnap=snap=>{lastSnap=snap;const {status,peers:p,messages:m,tasks:tk,issues:fb,inbox:ib}=snap;
-  livePeers=p.peers||[];leadOf=p.leads||{};offList=p.offline||[];allTasks=tk.tasks||[];allFeedback=fb.issues||[];inbox=ib.items||[];allSched=snap.schedules?.schedules||[];
-  PL.state={snap,status,peers:livePeers,leads:leadOf,offline:offList,messages:m.messages||[],tasks:allTasks,issues:allFeedback,inbox,schedules:allSched,cfg};
+  livePeers=p.peers||[];leadOf=p.leads||{};offList=p.offline||[];allTasks=tk.tasks||[];allFeedback=fb.issues||[];inboxOn=ib.enabled!==false;inbox=(ib.items||[]).filter(i=>inboxOn||i.kind==='approval');allSched=snap.schedules?.schedules||[];
+  PL.state={snap,status,peers:livePeers,leads:leadOf,offline:offList,messages:m.messages||[],tasks:allTasks,issues:allFeedback,inbox,inboxOn,schedules:allSched,cfg};
   if(!PL.route.page)route()};
 // refresh(): fetch the snapshot (or take the one given) and draw. Pages call refresh(true) after an action.
 async function refresh(force,snap){if(signedOut)return;
@@ -575,7 +582,7 @@ let seenInbox=null;
 const notifyOn=()=>pref('notify','')==='1'&&window.Notification&&Notification.permission==='granted';
 PL.notifyOn=notifyOn;
 function notify(st){const ids=new Set(st.inbox.map(i=>i.kind+i.id));
-  if(seenInbox&&notifyOn()&&document.hidden)for(const i of st.inbox)if(!seenInbox.has(i.kind+i.id)){
+  if(inboxOn&&seenInbox&&notifyOn()&&document.hidden)for(const i of st.inbox)if(!seenInbox.has(i.kind+i.id)){
     try{const n=new Notification(`Peerlink · ${i.who||'an agent'}`,{body:i.title,tag:i.kind+i.id});n.onclick=()=>{focus();location.hash='#inbox';n.close()}}catch{}}
   seenInbox=ids}
 
@@ -608,8 +615,8 @@ document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLower
 
 // ---- The frame: tabs along the top, a tab bar at the bottom of a phone, the More sheet ----------------------------
 function buildFrame(){
-  $('#tabs').innerHTML=TABS.map(n=>`<a class="tab" href="#${n}" data-tab="${n}">${TITLES[n]}<span class="count${n==='inbox'?' hot':''}" data-count="${n}"></span></a>`).join('');
-  $('#tabbar').innerHTML=TABS.slice(0,4).map(n=>`<a href="#${n}" data-tab="${n}"><i>${PL.icon(n,22)}<span class="count${n==='inbox'?' hot':''}" data-count="${n}"></span></i>${TITLES[n]}</a>`).join('')
+  $('#tabs').innerHTML=TABS.map(n=>`<a class="tab" href="#${n}" data-tab="${n}"><span data-tlabel="${n}">${TITLES[n]}</span><span class="count${n==='inbox'?' hot':''}" data-count="${n}"></span></a>`).join('');
+  $('#tabbar').innerHTML=TABS.slice(0,4).map(n=>`<a href="#${n}" data-tab="${n}"><i>${PL.icon(n,22)}<span class="count${n==='inbox'?' hot':''}" data-count="${n}"></span></i><span data-tlabel="${n}">${TITLES[n]}</span></a>`).join('')
     +`<button type="button" data-tab="more" data-more><i>${PL.icon('more',22)}</i>More</button>`;
   $('#setupbtn').innerHTML=PL.icon('setup',20)+'<span class="count dot" data-count="setup"></span>';
   $('#jumpbtn').innerHTML=PL.icon('search',20);

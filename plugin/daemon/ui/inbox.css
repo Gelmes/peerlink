@@ -22,3 +22,5 @@ body[data-page="inbox"] .ib-help-p{margin:0;color:var(--fg2);line-height:1.55}
 #page-inbox .ib-bar{display:flex;justify-content:flex-end}
 #page-inbox .ib-old .icard-body{max-height:9em;overflow:hidden}
 #page-inbox .ib-old{opacity:.92}
+#page-inbox #iboff .callout{margin-bottom:12px}
+#page-inbox #iboff .callout-b p{margin:0}

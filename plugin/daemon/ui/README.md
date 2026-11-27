@@ -71,7 +71,8 @@ PL.page('tasks', {
 | `st.messages` | the last 100 messages, oldest first. A conversation's full history is `GET /api/conversation?a=&b=` |
 | `st.tasks` | up to 500 tasks |
 | `st.issues` | feedback (bugs and ideas) |
-| `st.inbox` | what waits on you: `{kind: task, question, feedback or approval, id, who, since, title, text}`. An approval's id says what it is: `s…` a new agent, `c…` a schedule, `r…` a rule, `pc…` an app asking to pair |
+| `st.inbox` | what waits on you: `{kind: task, question, feedback or approval, id, who, since, title, text}`. An approval's id says what it is: `s…` a new agent, `c…` a schedule, `r…` a rule, `pc…` an app asking to pair, `b…` resuming the agents that ran before a reboot. With the Inbox off (`inbox_enabled`), only approvals are here |
+| `st.inboxOn` | whether the Inbox is on; off, the Inbox page is Approvals and the title shows no count |
 | `st.schedules` | up to 200 schedules |
 | `st.cfg` | `GET /api/config` (loaded at start and after a reconnect) |
 | `st.snap` | the raw snapshot |

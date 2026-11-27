@@ -119,3 +119,8 @@ body[data-page="setup"] .su-help-b p{margin:0 0 10px;color:var(--fg2);font-size:
 body[data-page="setup"] .su-legend{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:14px;color:var(--fg2)}
 
 body[data-page="setup"] .step>div>.field,body[data-page="setup"] .step>div>.su-list{align-self:stretch}
+
+/* ---- Teams' sign-in code, the herdr sync preview ------------------------------------------------------------------ */
+body[data-page="setup"] .su-code{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:4px 0 8px}
+body[data-page="setup"] .su-code .mono{font-size:24px;letter-spacing:.12em;font-weight:600}
+body[data-page="setup"] .su-pre{white-space:pre-wrap;word-break:break-word;margin:0;background:var(--well);border-radius:var(--r12);padding:12px}

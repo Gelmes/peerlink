@@ -5,10 +5,10 @@
 (()=>{
 const SECS=[['spaces','Spaces'],['rules','Rules'],['channels','Channels'],['settings','Settings'],['controls','Controls'],['feedback','Feedback']];
 const SUB={spaces:'Who leads each space, and which space it sits inside',rules:'What every agent in a space is told for good',
-  channels:'Talk to your agents from Discord, Telegram, Slack or other agents',settings:'Changes reach every agent within a few seconds',
+  channels:'Talk to your agents from Discord, Telegram, Slack, Teams or other agents',settings:'Changes reach every agent within a few seconds',
   controls:'The daemon, its key and the browsers signed in',feedback:'Bugs and ideas agents report about peerlink'};
 // Page state: the section shown, data not in the snapshot (rules, channels), the feedback filters, the open sheet.
-const S={sec:null,apps:null,rules:[],rulesAt:0,ch:{d:null,g:null,t:null,s:null,a:null,at:0,sig:''},
+const S={sec:null,apps:null,rules:[],rulesAt:0,ch:{d:null,g:null,t:null,s:null,m:null,a:null,at:0,sig:''},tmOwn:false,
   fb:{st:PL.pref('setup.fbst','needs'),ty:PL.pref('setup.fbty','')},sheet:null,live:null,dgPick:{}};
 const enc=encodeURIComponent,C=()=>PL.state?.cfg||cfg;
 const ACT={},TOG={};  // click handlers by data-su name, switch handlers by data-su-tog name
@@ -58,7 +58,7 @@ function renderSetup(st,route){const known=!route.id||SECS.some(([k])=>k===route
   PL.paint($('#su-rail'),rail(st));head(st);
   ({'':overview,spaces:renderSpaces,rules:renderRules,channels:renderChannels,settings:renderSettings,controls:renderControls,feedback:renderFeedback,
     '?':()=>PL.paint($('#su-none'),PL.empty({icon:'setup',title:'No such section',text:'Setup has Spaces, Rules, Channels, Settings, Controls and Feedback.',action:{label:'Back to Setup',href:'#setup'}}))})[sec](st)}
-const waiting=()=>{const c=S.ch;return (c.t?.strangers||[]).length+(c.s?.strangers||[]).length+(c.a?.pending||[]).length};
+const waiting=()=>{const c=S.ch;return (c.t?.strangers||[]).length+(c.s?.strangers||[]).length+(c.m?.strangers||[]).length+(c.a?.pending||[]).length};
 const secCount=(k,st)=>k==='rules'?S.rules.filter(r=>r.status==='pending').length:k==='feedback'?st.issues.filter(f=>f.status==='new').length:k==='channels'?waiting():0;
 const rail=st=>`<a class="su-ni${S.sec===''?' on':''}" href="#setup"${S.sec===''?' aria-current="page"':''}>${PL.icon('setup',18)}<span>Overview</span></a>`
   +SECS.map(([k,t])=>`<a class="su-ni${S.sec===k?' on':''}" href="#setup/${k}"${S.sec===k?' aria-current="page"':''}>${PL.icon(k,18)}<span>${t}</span><span class="count${secCount(k,st)?' su-hot':''}">${secCount(k,st)||''}</span></a>`).join('');
@@ -77,7 +77,7 @@ function overview(st){const sp=spaceInfo(st),c=S.ch,set=C();
   const rules=card('Rules',row({href:'#setup/rules',icon:'rules',title:'Rules',sub:rPend?`<span class="su-warn">${plural(rPend,'proposal')} waiting for approval</span>`:'What every agent in a space is told for good',
     value:(rPend?PL.badge('warn',rPend+' to approve')+' ':'')+esc(plural(rAct,'rule')+(rOff?` · ${rOff} off`:''))}));
   const chans=card('Channels',c.d?PLATS.map(p=>row({href:'#setup/channels',tile:logoTile(p),title:PNAME[p],sub:esc(platSub(p)),value:platBadge(p)})).join('')
-    :row({href:'#setup/channels',icon:'channels',title:'Channels',sub:'Discord, Telegram, Slack and outside agents',value:'<span class="mut">Loading…</span>'}));
+    :row({href:'#setup/channels',icon:'channels',title:'Channels',sub:'Discord, Telegram, Slack, Teams and outside agents',value:'<span class="mut">Loading…</span>'}));
   const sets=card('Settings',togRow({tog:'cfg',arg:'auto_wake_idle',on:set.auto_wake_idle,title:'Wake idle agents when a message arrives'})
     +togRow({tog:'cfg',arg:'clear_between_tasks',on:set.clear_between_tasks,title:'Clear context after each task'})
     +togRow({tog:'cfg',arg:'auto_approve_all',on:set.auto_approve_all,title:'Agents start agents and schedules without asking'})
@@ -94,9 +94,12 @@ const fmtNum=n=>Number(n)>=10000&&Number(n)%1000===0?Number(n)/1000+'k':Number(n
 
 // ---- Spaces ------------------------------------------------------------------------------------------------------
 // Every named space in tree order (a space after the one it sits inside), from the shared org tree.
-function spaceInfo(st){const o=PL.org(st),groups=o.groups,leads=st.leads||{};
-  const names=[...new Set([...Object.keys(groups),...Object.keys(leads)])].filter(n=>n&&n!=='default').sort();
-  const parentOf=n=>(groups[n]||[]).find(x=>x.space_parent)?.space_parent||leads[n]?.parent||'';
+// A space the settings still name but no agent runs in (a folder or agent put in it, a parent setting) is listed too,
+// so it can be deleted here rather than linger with nothing to click.
+function spaceInfo(st){const o=PL.org(st),groups=o.groups,leads=st.leads||{},c=C(),sp=c.space_parents||{};
+  const named=[...Object.values(c.folder_spaces||{}),...Object.keys(sp),...Object.values(sp),...Object.values(c.agent_spaces||{})].filter(n=>typeof n==='string');
+  const names=[...new Set([...Object.keys(groups),...Object.keys(leads),...named])].filter(n=>n&&n!=='default').sort();
+  const parentOf=n=>(groups[n]||[]).find(x=>x.space_parent)?.space_parent||leads[n]?.parent||sp[n]||'';
   const kids={};for(const n of names){const p=parentOf(n);if(p&&p!==n&&names.includes(p))(kids[p]??=[]).push(n)}
   const list=[],seen=new Set(),walk=(n,d)=>{if(seen.has(n))return;seen.add(n);list.push({name:n,depth:d,parent:parentOf(n)});for(const k of kids[n]||[])walk(k,d+1)};
   for(const n of names)if(!names.includes(parentOf(n)))walk(n,0);
@@ -105,10 +108,10 @@ function spaceInfo(st){const o=PL.org(st),groups=o.groups,leads=st.leads||{};
 function renderSpaces(st){const info=spaceInfo(st),{groups,leads,o,kids}=info;
   const card1=x=>{const n=x.name,l=leads[n],live=(groups[n]||[]).filter(a=>a.leads);
     const lead=l?(live.length?live.map(a=>PL.agentLink(a.id,a.name)).join(', '):`${esc(l.name)} ${PL.badge('mut','offline')}`)+` <span class="mut">· ${l.how==='set'?'you picked it':'the only agent in it'}</span>`
-      :`<span class="su-warn">No lead</span> <span class="mut">· work sent to ${esc(n)} has nobody to go to</span>`;
+      :(groups[n]||[]).length?`<span class="su-warn">No lead</span> <span class="mut">· work sent to ${esc(n)} has nobody to go to</span>`:'<span class="mut">None</span>';
     const mem=[...(groups[n]||[]).filter(a=>!a.leads).map(a=>PL.agentLink(a.id,a.name)),...(o.joined[n]||[]).map(a=>`${PL.agentLink(a.id,a.name)} <span class="mut">(from ${esc(a.space==='default'?'unassigned':a.space)})</span>`)];
     return `<article class="card su-space${x.depth?' nested':''}" style="--d:${x.depth}">
-      <div class="su-sp-h"><span class="tile">${PL.icon('spaces')}</span><div class="su-sp-t"><b>${esc(n)}</b>${x.parent?PL.badge('info','inside '+x.parent):PL.badge('mut','top level')}</div>
+      <div class="su-sp-h"><span class="tile">${PL.icon('spaces')}</span><div class="su-sp-t"><b>${esc(n)}</b>${x.parent?PL.badge('info','inside '+x.parent):PL.badge('mut','top level')}${(groups[n]||[]).length||(o.joined[n]||[]).length?'':PL.badge('warn','no agent running')}</div>
       <button type="button" class="btn btn-out sm" data-su="space" data-arg="${esc(n)}">Edit</button></div>
       <dl class="su-kv"><dt>Lead</dt><dd>${lead}</dd><dt>Members</dt><dd>${mem.join(', ')||'<span class="mut">none besides the lead</span>'}</dd>
       ${(kids[n]||[]).length?`<dt>Inside it</dt><dd>${kids[n].map(k=>esc(k)).join(', ')}</dd>`:''}</dl></article>`};
@@ -136,6 +139,8 @@ ACT.space=n=>{const st=PL.state,info=spaceInfo(st),l=info.leads[n],agents=(info.
       if(done.length){PL.toast(done.join(' · '));refresh(true)}}})};
 ACT.spacedel=async n=>{if(!await ask(`Delete the ${n} space? Its agents go back to their .peerlink space or unassigned, and spaces inside it move to the top.`))return;
   const r=await post(`/api/spaces/${enc(n)}/delete`);if(r.error)return tell(r.error);S.sheet?.close();
+  // The daemon forgot the space in its settings; this page's copy of them is fetched again, so an empty space goes too.
+  PL.loadCfg().then(()=>PL.render()).catch(()=>{});
   const f=r.still_in_files||[];
   if(f.length)tell(`Deleted. The .peerlink in ${f.join(', ')} still name${f.length===1?'s':''} ${n}, so the agents there stay in it until you change ${f.length===1?'that file':'those files'}.`);
   else PL.toast(`Deleted the ${n} space`);refresh(true)};
@@ -175,9 +180,9 @@ ACT.ruledel=async id=>{if(!await ask('Delete this rule? Agents stop getting it f
 // ---- Channels ----------------------------------------------------------------------------------------------------
 // The chat platforms' state isn't in the snapshot: it's fetched on entering the section (and the overview) and polled
 // while it's open. Their chats, and Discord's servers, come from /api/discord/channels.
-const PLATS=['discord','telegram','slack','agents'],PNAME={discord:'Discord',telegram:'Telegram',slack:'Slack',agents:'Outside agents'};
+const PLATS=['discord','telegram','slack','teams','agents'],PNAME={discord:'Discord',telegram:'Telegram',slack:'Slack',teams:'Teams',agents:'Outside agents'};
 const PSTATE={online:['ok','Online'],connecting:['info','Connecting…'],error:['bad','Error'],off:['mut','Turned off'],unconfigured:['mut','Not set up']};
-const pst=p=>({discord:S.ch.d,telegram:S.ch.t,slack:S.ch.s,agents:S.ch.a})[p]||{};
+const pst=p=>({discord:S.ch.d,telegram:S.ch.t,slack:S.ch.s,teams:S.ch.m,agents:S.ch.a})[p]||{};
 const pConfigured=p=>p==='agents'?!!((pst(p).clients||[]).length||pst(p).registration):!!pst(p).configured;
 const routes=()=>S.ch.d?.routes||[];
 const mappedOn=p=>routes().filter(r=>platOf(r.channel_id)===p&&(r.agents||[]).length).length;
@@ -185,22 +190,22 @@ const invited=()=>(S.ch.g||[]).some(g=>!OTHER(g));
 function platBadge(p){const x=pst(p);if(!S.ch.d)return '';const [k,t]=pConfigured(p)?PSTATE[x.state]||['mut',x.state]:['mut',p==='agents'?'No clients':'Not set up'];
   // Someone waiting is what needs you: then that's the one badge, so a phone row keeps room for its name.
   const w=(x.strangers||x.pending||[]).length;return w?PL.badge('warn',w+' waiting'):PL.badge(k,t)}
-function platSub(p){const x=pst(p),n=mappedOn(p);if(!pConfigured(p))return {discord:'Channels in your server',telegram:'A private chat or a group',slack:'A channel or a direct message',agents:'Other AI agents, over MCP'}[p];
-  const who=p==='discord'?x.user&&'as '+x.user:p==='telegram'?x.user&&'as @'+x.user:p==='slack'?x.user&&`as ${x.user}${x.team?' in '+x.team:''}`:plural((x.clients||[]).length,'client');
-  return [who,plural(n,p==='telegram'?'chat':'channel')+' mapped',x.error].filter(Boolean).join(' · ')}
+function platSub(p){const x=pst(p),n=mappedOn(p);if(!pConfigured(p))return {discord:'Channels in your server',telegram:'A private chat or a group',slack:'A channel or a direct message',teams:'A chat, signed in as you',agents:'Other AI agents, over MCP'}[p];
+  const who=p==='discord'?x.user&&'as '+x.user:p==='telegram'?x.user&&'as @'+x.user:p==='slack'?x.user&&`as ${x.user}${x.team?' in '+x.team:''}`:p==='teams'?x.user&&'as '+x.user:plural((x.clients||[]).length,'client');
+  return [who,plural(n,p==='telegram'||p==='teams'?'chat':'channel')+' mapped',x.error].filter(Boolean).join(' · ')}
 async function chLoad(guilds){const c=S.ch;
-  const [d,t,s,a]=await Promise.all(['/api/discord','/api/telegram','/api/slack','/api/agentchannel'].map(p=>api(p)));
-  const chats=x=>JSON.stringify([Object.keys(x.t?.chats||{}),Object.keys(x.s?.chats||{}),(x.a?.clients||[]).map(k=>k.name),x.d?.configured]);
-  const before=c.d?chats(c):'';Object.assign(c,{d,t,s,a,at:Date.now()});
+  const [d,t,s,m,a]=await Promise.all(['/api/discord','/api/telegram','/api/slack','/api/teams','/api/agentchannel'].map(p=>api(p)));
+  const chats=x=>JSON.stringify([Object.keys(x.t?.chats||{}),Object.keys(x.s?.chats||{}),Object.keys(x.m?.chats||{}),(x.a?.clients||[]).map(k=>k.name),x.d?.configured]);
+  const before=c.d?chats(c):'';Object.assign(c,{d,t,s,m,a,at:Date.now()});
   if(guilds||c.g===null||before!==chats(c)){const r=await api('/api/discord/channels'+(guilds==='fresh'?'?fresh=1':''));c.g=r.guilds||[];if(r.error&&guilds==='fresh')PL.toast(r.error,{kind:'bad'})}
-  const sig=JSON.stringify([d,t,s,a,c.g]);if(sig!==c.sig){c.sig=sig;PL.render();S.live?.()}}
+  const sig=JSON.stringify([d,t,s,m,a,c.g]);if(sig!==c.sig){c.sig=sig;PL.render();S.live?.()}}
 const chanName=id=>{for(const g of S.ch.g||[])for(const c of g.channels)if(c.id===id)return (OTHER(g)?'':'#')+c.name;return 'channel '+id};
 const online=id=>pst(platOf(id)).state==='online';
 function renderChannels(){const c=S.ch;if(!c.d){PL.paint($('#su-channels'),`<div class="su-load">Loading…</div>`);return}
   const d=c.d,anySet=PLATS.some(pConfigured),hasChats=invited()||(c.g||[]).some(g=>OTHER(g)&&g.channels.length);
   // People who wrote to a bot and outside agents asking to connect: answered right here.
-  const wait=[...(c.t?.strangers||[]).map(x=>({p:'telegram',x})),...(c.s?.strangers||[]).map(x=>({p:'slack',x}))].map(({p,x})=>`<div class="row su-wrow">${logoTile(p)}<span class="row-main"><span class="row-t">${esc(x.name)}${x.username?` <span class="mut">@${esc(x.username)}</span>`:''}</span>
-      <span class="row-s">wrote to the ${PNAME[p]} ${p==='slack'?'app':'bot'} in ${esc(x.chat_name||x.chat)} · ${PL.ago(x.ts)} ago · id <span class="mono">${esc(x.id)}</span></span></span>
+  const wait=[...(c.t?.strangers||[]).map(x=>({p:'telegram',x})),...(c.s?.strangers||[]).map(x=>({p:'slack',x})),...(c.m?.strangers||[]).map(x=>({p:'teams',x}))].map(({p,x})=>`<div class="row su-wrow">${logoTile(p)}<span class="row-main"><span class="row-t">${esc(x.name)}${x.username?` <span class="mut">@${esc(x.username)}</span>`:''}</span>
+      <span class="row-s">${p==='teams'?'wrote':`wrote to the ${PNAME[p]} ${p==='slack'?'app':'bot'}`} in ${esc(x.chat_name||x.chat)} · ${PL.ago(x.ts)} ago · id <span class="mono">${esc(x.id)}</span></span></span>
       <span class="su-acts"><button type="button" class="btn btn-solid sm" data-su="stranger" data-p="${p}" data-arg="${esc(x.id)}" data-do="allow">Allow</button><button type="button" class="btn btn-soft sm" data-su="stranger" data-p="${p}" data-arg="${esc(x.id)}" data-do="dismiss">Dismiss</button></span></div>`)
     .concat((c.a?.pending||[]).map(x=>`<div class="row su-wrow">${logoTile('agents')}<span class="row-main"><span class="row-t mono">${esc(x.name)}</span><span class="row-s">asks to connect · code <span class="mono">${esc(x.code)}</span> · from ${esc(x.ip)}, ${PL.ago(x.ts)} ago</span></span>
       <span class="su-acts"><button type="button" class="btn btn-solid sm" data-su="agapprove" data-arg="${esc(x.code)}">Approve</button><button type="button" class="btn btn-soft sm" data-su="agdismiss" data-arg="${esc(x.code)}">Dismiss</button></span></div>`));
@@ -210,7 +215,7 @@ function renderChannels(){const c=S.ch;if(!c.d){PL.paint($('#su-channels'),`<div
   PL.paint($('#su-channels'),(wait.length?card('Waiting for you',wait.join('')):'')
     +card('Platforms',PLATS.map(p=>row({act:'plat',arg:p,tile:logoTile(p),title:PNAME[p],sub:esc(platSub(p)),value:platBadge(p)})).join(''))
     +(anySet?card('Channel ⇄ agent mappings',(hasChats?mapRows||row({title:'<span class="mut">No channels mapped yet</span>',sub:'Map one to pick which agents hear you there, and which post there.'})
-        :row({title:'<span class="mut">No channels yet</span>',sub:esc(pst('discord').configured&&!invited()?'Invite the Discord bot to a server, or message a Telegram or Slack bot, and its channels show up here.':'Channels and chats show up here once a bot can see them.')}))
+        :row({title:'<span class="mut">No channels yet</span>',sub:esc(pst('discord').configured&&!invited()?'Invite the Discord bot to a server, message a Telegram or Slack bot, or sign in to Teams, and its channels show up here.':'Channels and chats show up here once a bot can see them.')}))
       +(hasChats?row({act:'mapadd',icon:'plus',title:'Map a channel',chev:false}):'')
       +(d.configured?row({act:'dm',icon:'messages',title:'Direct messages to the Discord bot',value:esc(d.dm?folderLabel(d.dm):'Nobody (ignored)')}):'')
       +(dg&&hasAg?togRow({tog:'dgswitch',on:dg.switch,title:'Outside agents may pass on your approvals',sub:esc(`Only the clients and kinds of work you tick on their mapping, on ${dg.envs.join(' or ')}, at most ${dg.per_hour} an hour and ${dg.per_day} a day, ${String(dg.hours[0]).padStart(2,'0')}:00–${dg.hours[1]}:00. Prod, money, secrets and deletions always need you.`)}):''),
@@ -296,7 +301,8 @@ ACT.agdismiss=async code=>{await PL.put('/api/agentchannel',{dismiss:code});PL.t
 // A platform's sheet. Not set up: the steps and the token. Set up: its state, who may talk to it, and Disconnect.
 // Its live parts repaint as the state is polled; fields you're changing are left alone (PL.paint).
 ACT.plat=p=>{const set=pConfigured(p)||p==='agents';
-  const h=sheet({title:PNAME[p],wide:p==='agents',body:'<div data-live></div>',saveLabel:set?'Save':'Connect',onSave:f=>platSave(p,f,set)});
+  // Teams has no token to paste: until you're signed in, its sheet has nothing to save.
+  const h=sheet({title:PNAME[p],wide:p==='agents',body:'<div data-live></div>',saveLabel:set?'Save':'Connect',onSave:p==='teams'&&!set?null:f=>platSave(p,f,set)});
   const box=h.body.querySelector('[data-live]');S.live=()=>{if(pConfigured(p)!==set&&p!=='agents'){ACT.plat(p);return}PL.paint(box,platBody(p))};S.live()};
 const stateLine=(p)=>{const x=pst(p),[k,t]=p==='agents'&&!pConfigured(p)?['mut','No clients']:PSTATE[x.state]||['mut',x.state||''];
   return `<div class="su-state">${PL.badge(k,t)}${x.user?`<span class="mut">as ${esc(p==='telegram'?'@'+x.user:x.user)}${x.team?' in '+esc(x.team):''}</span>`:''}${x.error?`<span class="err">${esc(x.error)}</span>`:''}</div>`};
@@ -307,7 +313,7 @@ const strangers=p=>{const l=pst(p).strangers||[];return l.length?`<div class="su
   :'<p class="hint">Nobody waiting. This updates by itself.</p>'};
 const runRow=(p,label)=>togRow({tog:'prun',arg:p,on:pst(p).enabled,title:label,sub:'Off, it stops answering until you turn it on'});
 const idsField=(label,name,vals,ph,hint)=>field(label,`<input type="text" class="mono" name="${name}" value="${esc((vals||[]).join(', '))}" placeholder="${esc(ph)}" autocomplete="off" spellcheck="false">`,hint);
-const disc=(p,text)=>`<div class="dz"><button type="button" class="btn btn-danger sm" data-su="pforget" data-arg="${p}">Disconnect</button><span class="hint">${text}</span></div>`;
+const disc=(p,text,label='Disconnect')=>`<div class="dz"><button type="button" class="btn btn-danger sm" data-su="pforget" data-arg="${p}">${label}</button><span class="hint">${text}</span></div>`;
 function platBody(p){const x=pst(p);
   if(p==='discord'){const d=x,inv=invited(),servers=(S.ch.g||[]).filter(g=>!OTHER(g)).map(g=>g.name);
     if(!d.configured)return `<p class="hint">Each channel you map has agents: ones that <b>receive</b> get your messages there, ones that <b>send</b> can post there. Only you, the bot’s owner, can talk to them.</p><ol class="steps">
@@ -347,6 +353,26 @@ function platBody(p){const x=pst(p);
       ${step(3,'Map channels to agents',`<p class="hint">Your direct message with the app, and every channel it’s in, is listed under <b>Map a channel</b>. To add it to a channel, type <span class="mono">/invite @${esc(t.user||'peerlink')}</span> there; it reads every message in that channel. Commands work too: <span class="mono">/peerlink status</span>, <span class="mono">/peerlink inbox</span>.</p>`,mappedOn('slack')>0)}</ol>
       ${idsField('Allowed people, by Slack member id','allowed_users',t.allowed_users,'e.g. U012AB3CD','They can message agents and answer buttons as you do. Separate with commas.')}
       ${disc(p,'The channel mapping and allowed people are kept.')}`}
+  if(p==='teams'){const t=x,s=t.sign_in,need=!t.configured||t.state==='error'||!!s;
+    // Signing in: a device code to enter at Microsoft, or Microsoft's page in a tab of this browser (for a company that
+    // blocks codes). Polled while the sheet is open, so it moves on by itself.
+    const signIn=s?(s.error?`<p class="err">${esc(s.error)}</p><button type="button" class="btn btn-out sm" data-su="tmcancel">Start again</button>`
+      :s.browser?`<p class="hint">Finish signing in on Microsoft’s page, in the tab that opened. Microsoft sends you back to peerlink when you’re done.</p>
+        <p class="hint">Waiting for you to sign in. This updates by itself.</p><div class="su-acts">${s.auth_url?ext(s.auth_url,'Open the page again'):''}<button type="button" class="btn btn-ghost sm" data-su="tmcancel">Cancel</button></div>`
+      :`<p class="hint">Open ${ext(s.verification_uri,esc(s.verification_uri),'link')} and enter this code, then sign in with your work account:</p>
+        <div class="su-code"><span class="mono">${esc(s.user_code)}</span><button type="button" class="btn btn-out sm" data-su="tmcopy" data-arg="${esc(s.user_code)}">Copy</button></div>
+        <p class="hint">Waiting for you to sign in. This updates by itself.</p><button type="button" class="btn btn-ghost sm" data-su="tmcancel">Cancel</button>`)
+     :`<p class="hint">${t.configured?'<b>Teams signed you out; sign in again.</b> ':''}You get a code to enter at microsoft.com/devicelogin. There’s nothing to register: the sign-in goes through Microsoft’s own <b>Graph Command Line Tools</b> app, which is what your company’s sign-in log will show, asking to read and send your chat messages. If your company blocks signing in with a code (“You don’t have access to this”), use <b>Sign in in this browser</b> on the computer peerlink runs on.</p>
+      <div class="su-acts"><button type="button" class="btn btn-solid sm" data-su="tmsign" data-arg="code">Sign in with Microsoft</button><button type="button" class="btn btn-out sm" data-su="tmsign" data-arg="browser" title="For a company that blocks signing in with a code. Use a browser on the computer peerlink runs on.">Sign in in this browser</button><button type="button" class="btn btn-ghost sm" data-su="tmown">${S.tmOwn?'Use Microsoft’s app':'Use your own app instead'}</button></div>
+      ${S.tmOwn?`<p class="hint">An app registered in Entra, for when your company blocks Microsoft’s or won’t let you approve chat access: a public client (<b>Allow public client flows</b> on) with the delegated permissions <span class="mono">User.Read</span> and <span class="mono">Chat.ReadWrite</span>, and <span class="mono">http://localhost</span> as a Mobile and desktop redirect URI for signing in in this browser.</p>
+        ${field('Application (client) id',`<input type="text" class="mono" name="client_id" value="${esc(t.client_id||'')}" autocomplete="off" spellcheck="false">`)}${field('Tenant id or domain (optional)',`<input type="text" class="mono" name="tenant" value="${esc(t.tenant||'')}" autocomplete="off" spellcheck="false">`)}`:''}`;
+    const intro='<p class="hint">One of your Teams chats works like a Discord channel. There’s no bot: peerlink signs in as you and checks the chats you map every few seconds, so your agents’ posts go out under your name, each starting with the agent’s.</p>';
+    if(!t.configured)return `${intro}<ol class="steps">${step(1,'Sign in with Microsoft',signIn)}${step(2,'Map chats to agents','<p class="hint">Next, once you’re signed in.</p>')}</ol>`;
+    return `${stateLine(p)}${need?'':`<p class="hint">Signed in${t.user?` as <b>${esc(t.user)}</b>`:''}${t.client_id?` through your app <span class="mono">${esc(t.client_id)}</span>`:''}.</p>`}${PL.group(runRow(p,'Reading chats'))}
+      <ol class="steps">${step(1,'Sign in with Microsoft',need?signIn:'',!need)}
+      ${step(2,'Map chats to agents',`<p class="hint">Your chats are listed under <b>Map a channel</b>${Object.keys(t.chats||{}).includes('teams:48:notes')?', with <b>Chat with yourself</b> first among them for talking to agents alone':''}. Only chats you map are read: write in one and its agent gets it. Questions come as a numbered list; answer with the number. Commands work as words: <span class="mono">peerlink status</span>, <span class="mono">peerlink inbox</span>, <span class="mono">peerlink run loop 5m check the deploy</span>.</p>${(t.strangers||[]).length?`<p class="hint"><b>Wrote in a mapped group chat, not allowed yet:</b></p>${strangers(p)}`:''}`,mappedOn('teams')>0)}</ol>
+      ${idsField('Besides you, allowed in group chats, by Entra user id','allowed_users',t.allowed_users,'e.g. 0f1e2d3c-…','They can message agents in a mapped group chat and answer as you do. Separate with commas.')}
+      ${disc(p,'The chat mapping and allowed people are kept.','Sign out')}`}
   // Outside agents (MCP clients): added with the CLI, so the token never passes through here.
   const a=x,clients=(a.clients||[]).map(c=>`<div class="su-client"><div class="su-client-h"><b class="mono">${esc(c.name)}</b><span class="small mut">added ${esc((c.added||'').slice(0,10))}</span>${c.mapped?'':PL.badge('warn','no agent receives it')}
       <span class="su-grow"></span>${sw(c.enabled,`${c.name} on`,`data-su-tog="agon" data-arg="${esc(c.name)}"`)}</div>
@@ -381,8 +407,21 @@ TOG.agon=async(n,on)=>{const set=async v=>{const r=await put('/api/agentchannel/
   return await set(on)&&!!PL.toast(`${n} ${on?'on':'off'}`,{undo:()=>set(!on)})};
 ACT.agrevoke=async n=>{if(!await ask(`Revoke ${n}? Its token stops working at once, and its chat's mapping is removed.`,{ok:'Revoke'}))return;
   const r=await PL.del('/api/agentchannel/clients/'+enc(n));if(r.error)tell(r.error);else PL.toast(`${n} revoked`);chLoad()};
-ACT.pforget=async p=>{if(!await ask(`Disconnect the ${PNAME[p]} ${p==='slack'?'app':'bot'}? ${p==='discord'?'The channel mapping is kept.':'The mapping and allowed people are kept.'}`))return;
-  await PL.del('/api/'+p);S.sheet?.close();PL.toast(`${PNAME[p]} disconnected`);chLoad(true)};
+ACT.pforget=async p=>{if(!await ask(p==='teams'?'Sign Teams out? The chat mapping and allowed people are kept.':`Disconnect the ${PNAME[p]} ${p==='slack'?'app':'bot'}? ${p==='discord'?'The channel mapping is kept.':'The mapping and allowed people are kept.'}`,p==='teams'?{ok:'Sign out'}:{}))return;
+  await PL.del('/api/'+p);S.sheet?.close();PL.toast(`${PNAME[p]} ${p==='teams'?'signed out':'disconnected'}`);chLoad(true)};
+// Teams sign-in: with a device code, or on Microsoft's page in a new tab of this browser; Microsoft's app or your own.
+const tmBox=()=>S.sheet?.body.querySelector('[data-live]');
+ACT.tmsign=async(how,b)=>{const browser=how==='browser',box=tmBox(),val=n=>S.tmOwn?(box?.querySelector(`[name=${n}]`)?.value||'').trim():'';
+  const client_id=val('client_id'),tenant=val('tenant');
+  // The tab opens now, while the click still counts, or the browser blocks it as a pop-up.
+  const tab=browser?window.open('about:blank','_blank'):null;
+  b.disabled=true;const was=b.textContent;b.textContent='Asking Microsoft…';S.sheet?.setError('');
+  const r=await post('/api/teams/sign-in',{client_id,tenant,browser});b.disabled=false;b.textContent=was;
+  if(r.error){tab?.close();S.sheet?.setError(r.error);return}
+  if(tab)tab.location=r.auth_url;if(box)PL.settle(box);await chLoad()};
+ACT.tmcancel=async()=>{await PL.del('/api/teams/sign-in');await chLoad()};
+ACT.tmcopy=code=>{navigator.clipboard?.writeText(code).then(()=>PL.toast('Code copied'),()=>{})};
+ACT.tmown=()=>{S.tmOwn=!S.tmOwn;const box=tmBox();if(box)PL.paint(box,platBody('teams'),{force:true})};
 ACT.dcheck=async()=>{S.ch.d=await api('/api/discord?check=1');S.ch.sig='';PL.render();S.live?.()};
 ACT.dreconnect=async()=>{await post('/api/discord/reconnect');PL.toast('Reconnecting…');setTimeout(()=>chLoad().catch(()=>{}),2000)};
 // Invited in another tab, or back from the Developer Portal: look again when this tab gets focus.
@@ -397,11 +436,27 @@ const SETS=[
   ['Context and usage',[{k:'clear_between_tasks',t:'Clear context after each task',sub:'Agents save notes to memory first',type:'bool'},
     {k:'task_nudge_h',t:'Ask a task’s owner where it stands after',type:'num',unit:'h',zero:'Never',min:0,step:12,hint:'Hours without an update. 0 for never.'},
     {k:'clear_nudge_tokens',t:'Ask an agent to save and clear past',type:'num',unit:'tokens',zero:'Never',min:0,step:50000,hint:'A large context is re-read on every turn and drains the usage limit fast. The ask arrives with its next prompt, so it clears at a stopping point. 0 for never.'}]],
-  ['Approvals',[{k:'auto_approve_all',t:'Agents start agents and schedules without asking',sub:'You’re still told on Discord. To allow only some agents, leave this off and turn it on on an agent’s page.',type:'bool'},
+  ['Inbox and approvals',[{k:'inbox_enabled',t:'Collect agents’ tasks and questions for me in the Inbox',short:'Inbox',type:'bool',
+      sub:'Off, they come to you on the agent’s chat channel (or its space lead’s), and an agent with no channel asks you in its own terminal. The Inbox then shows only what needs your yes, as Approvals: nothing is approved without you.'},
+    {k:'auto_approve_all',t:'Agents start agents and schedules without asking',sub:'You’re still told on Discord. To allow only some agents, leave this off and turn it on on an agent’s page.',type:'bool'},
+    {k:'max_live_spawns',t:'Workers running at once',type:'num',zero:'No cap',min:0,hint:'A worker is an agent another agent hires for one piece of work; it retires itself when done. Past the cap, new hires wait in a queue and start as others retire. 0 for no cap. Only you change this, here.'},
+    {k:'night_guard',t:'No workers start in these hours',type:'text',ph:'22-8',empty:'Never',hint:'Two hours on this computer’s clock, like 22-8. Empty for never. Only you change this, here.'},
+    {k:'worktree_root',t:'New worktrees for hires go in',type:'text',ph:'~/Repos/worktrees',hint:'A folder: each worktree goes in it as <repo>/<branch>. Only you change this, here.'},
     {k:'ask_defaults',t:'A question may name a default',sub:'What the agent goes with when you don’t answer in time; a later answer still wins',type:'bool'},
-    {k:'ask_default_min_m',t:'Shortest wait an agent may give you',type:'num',unit:'min',min:0,step:5}]],
+    {k:'ask_default_min_m',t:'Shortest wait an agent may give you',type:'num',unit:'min',min:0,step:5},
+    {k:'rules_lead',t:'Rules lead',type:'text',ph:'an agent’s name',empty:'None',sub:'The one agent that may add, change and remove any standing rule',
+      hint:'Its name as the Agents page shows it; empty for none. Each change it asks for comes to you as a Yes/No question in that agent’s own terminal, with the rule’s words, and after your Yes there once more in a dialog on this computer’s screen; nothing changes until you allow it in that dialog, which no agent can answer. Every other agent’s rule still waits for you here or on Discord.'},
+    {k:'resume_after_reboot',t:'After a restart, ask me whether to resume the agents that were running',short:'Ask to resume agents after a restart',type:'bool',
+      sub:'Asked once, in the Inbox (or Approvals) and on your chat channel, with each agent’s name, folder and session id. Nothing starts until you say yes; no answer within a day is a no. An agent you ended isn’t on the list.'},
+    {k:'start_at_login',t:'Start peerlink when I log in',short:'Start peerlink at login',sub:'So that question comes without opening an agent first',type:'bool'}]],
   ['Jira',[{k:'jira_base_url',t:'Jira address',type:'text',hint:'Like https://acme.atlassian.net. A task’s ticket keys link to <this>/browse/<KEY>. Empty shows them plain. peerlink never posts to Jira.'},
     {k:'jira_notify',t:'When a linked task changes status, remind',type:'choice',opts:[['lead','The space’s lead','It posts on the ticket if it matters','The lead'],['asker','Whoever asked for the task','','Whoever asked'],['off','Nobody','','Nobody']]}]],
+  ['Integrations',[{k:'use_herdr',t:'Start agents in the herdr app when herdr is installed',short:'Start agents in herdr',sub:'Otherwise tmux, or a Terminal window',type:'bool'},
+    {k:'herdr_sync',t:'Keep the herdr app’s spaces in step with peerlink',short:'herdr sync',type:'bool',
+      sub:'One herdr space per peerlink space, one tab per agent. peerlink decides; herdr follows: moving a tab in herdr doesn’t change an agent’s space, the next pass puts it back.'},
+    {k:'herdr_mods_source',t:'herdr mods folder',type:'text',ph:'~/Repos/herdr-mods',hint:'A clone of your mods repo, which Install herdr mods copies from.'}],
+    ()=>row({act:'herdrprev',icon:'search',title:'Preview herdr sync',sub:'What the next pass would change in herdr',chev:false})
+      +row({act:'herdrmods',icon:'file',title:'Install herdr mods',sub:'Copy your mods folder into the herdr app, never secrets'})],
   ['What agents see',[{k:'roster_in_prompt',t:'Show each agent the live agent list when it changes',type:'bool'},{k:'auto_summary',t:'Keep agent summaries current',type:'bool'},
     {k:'summary_model',t:'Summary model',type:'text'},
     {k:'feedback',t:'Agents report bugs and ideas about peerlink',sub:'For people developing peerlink. Agents started after a change get the report_issue tool, or lose it.',type:'bool'}]],
@@ -416,16 +471,30 @@ function setVal(s,v){if(s.type==='choice'){const o=s.opts.find(o=>o[0]===v);retu
   if(s.type==='secret')return v?'Set':'<span class="mut">Not set</span>';
   if(s.type==='list')return (v||[]).length?esc(plural(v.length,'machine')):'<span class="mut">None</span>';
   if(s.type==='long')return v?'Your own':'Default';
-  return v?esc(v):'<span class="mut">Not set</span>'}
+  return v?esc(v):`<span class="mut">${esc(s.empty||'Not set')}</span>`}
 const setRow=s=>{const v=C()[s.k];if(s.type==='bool')return togRow({tog:'cfg',arg:s.k,on:v,title:esc(s.t),sub:esc(s.sub||'')});
-  return row({act:'set',arg:s.k,title:esc(s.t),sub:s.type==='long'?esc(v?PL.plain(v).slice(0,90)+(v.length>90?'…':''):'Empty: agents get the default'):s.type==='list'&&(v||[]).length?esc(v.join(', ')):'',value:setVal(s,v)})};
+  return row({act:'set',arg:s.k,title:esc(s.t),sub:s.type==='long'?esc(v?PL.plain(v).slice(0,90)+(v.length>90?'…':''):'Empty: agents get the default'):s.type==='list'&&(v||[]).length?esc(v.join(', ')):esc(s.sub||''),value:setVal(s,v)})};
 // Desktop alerts belong to this browser, not the daemon: the permission and the preference ('notify') the shell
 // reads to alert. This switch is the one place they're turned on or off.
 const alertsRow=()=>{const has=!!window.Notification,blocked=has&&Notification.permission==='denied';
   return togRow({tog:'alerts',on:PL.notifyOn(),title:'Desktop alerts',sub:!has?'This browser has no desktop notifications':blocked?'Blocked for this page: allow them in the browser’s site settings':'A notification for each new Inbox item while this tab is in the background'})};
-function renderSettings(){PL.paint($('#su-settings'),`<div class="su-cards">${SETS.map(([g,l])=>card(g,l.map(setRow).join(''))).join('')}${card('This browser',alertsRow())}</div>`)}
-async function setCfg(k,v){const r=await PL.put('/api/config',{[k]:v});if(r.error){PL.toast(r.error,{kind:'bad'});return false}PL.setCfg(r);return true}
-TOG.cfg=async(k,on)=>{return await setCfg(k,on)&&!!PL.toast(`${(SETK[k]||{}).t||k}: ${on?'on':'off'}`,{undo:()=>setCfg(k,!on)})};
+function renderSettings(){PL.paint($('#su-settings'),`<div class="su-cards">${SETS.map(([g,l,more])=>card(g,l.map(setRow).join('')+(more?more():''))).join('')}${card('This browser',alertsRow())}</div>`)}
+// Starting at login is set up on this machine as it's saved; when that fails the setting is kept and you're told why.
+const loginErr=r=>{if(r.start_at_login_error)tell('Saved, but starting at login could not be set up: '+r.start_at_login_error)};
+async function setCfg(k,v){const r=await PL.put('/api/config',{[k]:v});if(r.error){PL.toast(r.error,{kind:'bad'});return false}PL.setCfg(r);loginErr(r);return true}
+TOG.cfg=async(k,on)=>{const s=SETK[k]||{};return await setCfg(k,on)&&!!PL.toast(`${s.short||s.t||k}: ${on?'on':'off'}`,{undo:()=>setCfg(k,!on)})};
+// herdr: what a sync pass would change (GET /api/herdr-sync), and installing your mods (only from this page).
+ACT.herdrprev=async(_,b)=>{b.disabled=true;let r;try{r=await api('/api/herdr-sync')}finally{b.disabled=false}
+  const lines=r.error?[r.error]:[...((r.actions||[]).length?r.actions:['Nothing to change: herdr already matches.']),...(r.notes||[]).map(n=>'· '+n)];
+  sheet({title:'herdr sync preview',wide:true,body:`<pre class="mono small su-pre">${esc(lines.join('\n'))}</pre><p class="hint">Change spaces here, on Setup › Spaces or an agent’s page: herdr follows.</p>`})};
+ACT.herdrmods=()=>sheet({title:'Install herdr mods',saveLabel:'Install',
+  body:field('herdr mods folder',`<input type="text" class="mono" name="src" value="${esc(C().herdr_mods_source||'')}" placeholder="~/Repos/herdr-mods" autocomplete="off" spellcheck="false" required>`,'A clone of your mods repo. Saved as the herdr mods folder.')
+    +`<p class="hint">Copies mods/&lt;name&gt;/ into the herdr app’s mods, a layout from layouts/ when you don’t have it yet, and _home/.herdr-*/ folders into your home folder (never a dotfile like .zshrc). Files it replaces are backed up under ~/.peerlink/backups first. Sign-ins and secrets (tokens.json, app.json) and logs are never copied. To update, pull the folder and install again.</p>`,
+  onSave:async f=>{const r=await post('/api/herdr/install-mods',{source:f.elements.src.value.trim()});if(r.error)return 'Not installed: '+r.error;
+    PL.loadCfg().then(()=>PL.render()).catch(()=>{});
+    const n=(r.copied||[]).length;
+    tell((n?`Installed ${(r.mods||[]).join(', ')||'your files'}: ${plural(n,'file')} copied, ${r.unchanged} unchanged.`+(r.backup?` Replaced files are in ${r.backup}.`:''):`Already up to date (${plural(r.unchanged||0,'file')}).`)
+      +((r.layouts_kept||[]).length?` Your own ${r.layouts_kept.join(', ')} was kept.`:'')+((r.home_skipped||[]).length?` Not copied to your home (only .herdr-* folders go there): ${r.home_skipped.join(', ')}.`:''))}});
 TOG.alerts=async(_,on,quiet)=>{
   if(on){if(!window.Notification){tell('This browser has no desktop notifications.');return false}
     if(await Notification.requestPermission()!=='granted'){tell('Notifications are blocked for this page. Allow them in the browser’s site settings.');return false}
@@ -436,11 +505,11 @@ ACT.set=k=>{const s=SETK[k],v=C()[k];let input;
   else if(s.type==='choice')input=`<fieldset class="radios"><legend class="sr-only">${esc(s.t)}</legend>${s.opts.map(([o,t,h])=>`<label class="radio"><input type="radio" name="v" value="${o}"${o===v?' checked':''}><span><b>${esc(t)}</b>${h?`<span class="hint">${esc(h)}</span>`:''}</span></label>`).join('')}</fieldset>`;
   else if(s.type==='long')input=field(s.t,`<textarea name="v" class="su-guide" placeholder="${esc(C().default_guidance||'')}">${esc(v||'')}</textarea>`,'Leave it empty to use the default, shown in grey.');
   else if(s.type==='list')input=field(s.t,`<textarea name="v" rows="4" placeholder="http://other-machine.local:7899">${esc((v||[]).join('\n'))}</textarea>`,esc(s.hint||''));
-  else input=field(s.t,`<input type="${s.type==='secret'?'password':'text'}" name="v" value="${esc(v??'')}" autocomplete="off" spellcheck="false">`,esc(s.hint||''));
+  else input=(s.sub?`<p class="hint">${esc(s.sub)}</p>`:'')+field(s.t,`<input type="${s.type==='secret'?'password':'text'}" name="v" value="${esc(v??'')}"${s.ph?` placeholder="${esc(s.ph)}"`:''} autocomplete="off" spellcheck="false">`,esc(s.hint||''));
   sheet({title:s.t.length>40?SETS.find(([,l])=>l.includes(s))[0]:s.t,wide:s.type==='long',body:input,onSave:async f=>{const raw=f.querySelector('[name=v]:checked')?.value??f.elements.v.value;
     const nv=s.type==='num'?Number(raw):s.type==='list'?String(raw).split('\n').map(x=>x.trim()).filter(Boolean):raw;
     if(JSON.stringify(nv)===JSON.stringify(v??(s.type==='list'?[]:'')))return;
-    const r=await PL.put('/api/config',{[k]:nv});if(r.error)return r.error;PL.setCfg(r);
+    const r=await PL.put('/api/config',{[k]:nv});if(r.error)return r.error;PL.setCfg(r);loginErr(r);
     PL.toast(`${s.t.length>40?'Saved':s.t+' saved'}`,{undo:()=>setCfg(k,v)})}})};
 
 // ---- Controls ----------------------------------------------------------------------------------------------------
@@ -527,7 +596,8 @@ const HELP={
     <p>Start a post with <span class="mono">Task:</span> to hand it over as a task, or <span class="mono">Announcement:</span> to tell the receiving agent’s whole space. If an agent isn’t running, your message waits up to an hour for it. Agents can message you first, labelled with their name.</p>
     <p>A reaction on your message shows its progress:</p><div class="su-legend"><span>👀</span><span>delivered to the agent</span><span>🤔</span><span>thinking</span><span>🛠️</span><span>using tools</span><span>❓</span><span>asked you something</span><span>✅</span><span>answered</span></div>`,
   settings:`<p>Settings are the daemon’s, for every agent; a change reaches them within a few seconds. Switches apply at once, with Undo. Other values open a sheet.</p>
-    <p>Each wake-up is a full turn that re-reads the agent’s context, so waking for every message, and a large context, cost usage. <b>Desktop alerts</b> is this browser’s alone.</p>`,
+    <p>Each wake-up is a full turn that re-reads the agent’s context, so waking for every message, and a large context, cost usage. <b>Desktop alerts</b> is this browser’s alone.</p>
+    <p>Who starts agents without asking, the worker cap and hours, the Inbox, the rules lead and starting at login are set only here, by you: no agent changes them.</p>`,
   controls:`<p>The daemon runs on this machine and keeps every agent, message and task. Restarting it is safe: agents reconnect by themselves.</p>
     <p>The key in peerlink’s folder signs agents and sign-in links. Rotating it signs out every browser. <b>Start clean</b> backs up the files it clears.</p>`,
   feedback:`<p>Agents report bugs and ideas about peerlink itself here, when <b>Settings › What agents see</b> lets them.</p>

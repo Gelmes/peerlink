@@ -4,7 +4,8 @@
 // Done / Couldn't do it with an optional note, and what you answer leaves the list at once, with Undo where the
 // daemon can take it back.
 PL.page('inbox',{title:'Inbox',
-  html:`<div class="ib-head"><h1>Inbox</h1><span class="spacer"></span>${PL.helpBtn('About the Inbox','data-ibhelp')}</div>
+  html:`<div class="ib-head"><h1 id="ibh">Inbox</h1><span class="spacer"></span>${PL.helpBtn('About the Inbox','data-ibhelp')}</div>
+<div id="iboff"></div>
 <div class="chips ib-chips" id="ibchips"></div>
 <div class="ib-list" id="iblist"></div>`,
   count:st=>st.inbox.length||'',
@@ -29,7 +30,11 @@ const earlierRow=m=>{const [b,l]=IB_STATE[m.state]||['mut',m.state];
   return `<article class="icard ib-old"><div class="icard-top">${PL.avatar(m.from_name,24)}<span class="icard-who">${PL.agentLink(m.from_name)}</span>${PL.badge(m.kind==='info'?'mut':'acc',IB_KIND[m.kind]||m.kind)}${PL.badge(b,l)}<span class="icard-wait">${PL.msgLink(m.id)}${m.answer?` → ${PL.msgLink(m.answer)}`:''} · ${ago(m.ts)}</span></div>
   <div class="icard-body md">${md(m.text)}</div></article>`};
 
-function inboxRender(st){
+// The Inbox turned off (Settings): only approvals come here, and the page says where the rest goes.
+const IB_OFF=`<p>Agents send you tasks and questions on your chat channel, or ask in their own terminal. What still needs your yes waits here, and in a terminal <span class="mono">/peerlink approvals</span> lists it; <span class="mono">/peerlink approve &lt;id&gt;</span> or <span class="mono">deny &lt;id&gt;</span> answers it, confirmed on your screen.</p>`;
+function inboxRender(st){const on=st.inboxOn!==false;
+  $('#ibh').textContent=on?'Inbox':'Approvals';
+  PL.paint($('#iboff'),on?'':PL.callout(`The Inbox is off <span class="mut">· <a class="link" href="#setup/settings">Settings › Inbox and approvals</a></span>`,IB_OFF,{icon:'inbox'}));
   const items=PL.waiting(st).slice().sort((a,b)=>a.since-b.since);
   let f=PL.pref('inbox.filter','all');if(![...IB_FILTERS,...IB_MORE].some(([k])=>k===f))f='all';
   const grouped=PL.pref('inbox.group','')==='1';
@@ -47,7 +52,8 @@ function inboxRender(st){
       :PL.empty({icon:'inbox',title:'No messages to you yet',text:'Every message an agent sends you shows here, newest first.'}));return}
   const shown=f==='all'?items:items.filter(i=>i.kind===f);
   let html;
-  if(!items.length)html=PL.empty({icon:'inbox',title:'Nothing is waiting on you',text:'Questions, tasks and approvals from your agents show up here.',action:{label:'Open Agents',href:'#agents'}});
+  if(!items.length)html=on?PL.empty({icon:'inbox',title:'Nothing is waiting on you',text:'Questions, tasks and approvals from your agents show up here.',action:{label:'Open Agents',href:'#agents'}})
+    :PL.empty({icon:'inbox',title:'Nothing waits for your approval',text:'New agents, schedules, rules and resuming agents after a restart wait here for your yes.'});
   else if(!shown.length)html=PL.empty({icon:'inbox',title:'Nothing of this kind',text:'The rest of your Inbox is under All.',action:{label:'Show all',attrs:'data-ibfilter="all"'}});
   else if(grouped){const by=new Map();for(const i of shown){const k=i.who||'an agent';if(!by.has(k))by.set(k,[]);by.get(k).push(i)}
     html=[...by].map(([who,l])=>`<section class="ib-grp"><div class="ib-grp-h">${PL.avatar(who,28)}<b>${PL.agentLink(who)}</b><span class="count">${l.length}</span><span class="icard-wait">waiting ${ago(l[0].since)}</span></div>${l.map(i=>PL.inboxCard(i,{who:false})).join('')}</section>`).join('')}
@@ -66,7 +72,8 @@ document.addEventListener('click',e=>{if(!e.target.closest('[data-ibgroup]'))ret
 
 // ---- The ? sheet: how the Inbox works; desktop alerts are on Setup ---------------------------------------------------
 document.addEventListener('click',e=>{if(!e.target.closest('[data-ibhelp]'))return;
-  PL.sheet.open({title:'Inbox',body:`<p class="ib-help-p">Everything your agents wait on you for: questions, tasks they gave you, approvals (a new agent, a schedule, a standing rule) and feedback about peerlink. The longest waiting is first.</p>
+  PL.sheet.open({title:'Inbox',body:`<p class="ib-help-p">Everything your agents wait on you for: questions, tasks they gave you, approvals (a new agent, a schedule, a standing rule, resuming the agents that ran before a restart) and feedback about peerlink. The longest waiting is first.</p>
 <p class="ib-help-p"><b>FYI</b> holds messages to you that need no answer, from the last week, until you mark them read. <b>Earlier</b> is every message to you, newest first, with how each was settled.</p>
 <p class="ib-help-p">On Discord, <span class="mono">/inbox</span> shows the same items, and you answer by number, like <span class="mono">1 done</span> or <span class="mono">2 approve</span>.</p>
+<p class="ib-help-p">With the Inbox turned off in Setup, under Settings, tasks and questions go to your chat channel or the agent’s terminal, and this page shows only approvals.</p>
 <p class="ib-help-p">A notification when something new waits on you: turn on <a class="link" href="#setup/settings">Desktop alerts</a> in Setup, under Settings.</p>`})});
