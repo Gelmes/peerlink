@@ -117,6 +117,68 @@ class HiringTest(unittest.TestCase):
         self.assertEqual(len([t for t in self.told("other") if "hasn't joined" in t]), 1)
         self.assertEqual(len([t for t in self.told("lead") if f"other asked for an agent in {self.dirs[0]}" in t]), 1)
 
+    def test_a_lead_hiring_into_a_space_under_its_own_is_auto_approved(self):
+        own = d.space_of(d.sessions["s-lead"])[0]
+        parents = {"kid": own, "grandkid": "kid", "loop-a": "loop-b", "loop-b": "loop-a"}
+        leads = {own: {"cwd": "/x/lead", "how": "set"}}
+        with unittest.mock.patch.dict(d.config, {"space_parents": parents, "space_leads": leads}):
+            for i, (space, status) in enumerate((("kid", "started"), ("grandkid", "started"), ("loop-a", "pending"))):
+                with self.subTest(space):
+                    self.assertEqual(d.spawns[self.hire(i, space=space)]["status"], status)
+            # An agent that doesn't lead its space gets no such reach: its hire into a nested space waits for you.
+            d.config["auto_approve_folders"] = ["/x/lead", "/x/other"]
+            with unittest.mock.patch.dict(d.config, {"space_leads": {}}):
+                status, out = d.request_spawn({"by": "s-other", "dir": tempfile.mkdtemp(prefix="hire-"), "purpose": "one ticket",
+                                               "first_prompt": "Do the ticket", "space": "kid", "worker": True})
+                self.assertEqual((status, d.spawns[out["id"]]["status"]), (200, "pending"))
+
+    def test_a_lead_only_space_stops_a_lead_above_from_auto_approving_hires_in_it(self):
+        self.assertEqual(d.DEFAULT_CONFIG["lead_only_spaces"], "ops")  # on for ops out of the box
+        own = d.space_of(d.sessions["s-lead"])[0]
+        parents = {"ops": own, "ops-db": "ops", "kid": own}
+        with unittest.mock.patch.dict(d.config, {"space_parents": parents, "space_leads": {own: {"cwd": "/x/lead", "how": "set"}},
+                                                 "lead_only_spaces": "ops"}):
+            self.assertEqual(d.spawns[self.hire(0, space="ops")]["status"], "pending")
+            self.assertEqual(d.spawns[self.hire(1, space="ops-db")]["status"], "pending")  # nor any space inside it
+            self.assertEqual(d.spawns[self.hire(2, space="kid")]["status"], "started")
+            self.assertTrue(d.nested_in("ops-db", "ops"))  # ops's own lead still reaches the spaces inside it
+            d.spawns.clear()
+            d.config["lead_only_spaces"] = ""  # switched off: ops is an ordinary space under the lead's again
+            self.assertEqual(d.spawns[self.hire(0, space="ops")]["status"], "started")
+            d.config["lead_only_spaces"] = " Ops , ledger"
+            self.assertEqual(d.spawns[self.hire(1, space="ops-db")]["status"], "pending")
+
+    def test_a_parent_an_agent_claims_in_its_peerlink_file_never_auto_approves_a_leads_hire(self):
+        own = d.space_of(d.sessions["s-lead"])[0]
+        with unittest.mock.patch.dict(d.config, {"space_parents": {}, "space_leads": {own: {"cwd": "/x/lead", "how": "set"}}}):
+            # A live agent whose .peerlink says "space: claimed, parent: <the lead's space>".
+            d.sessions["s-claim"] = {"id": "s-claim", "name": "claim", "cwd": "/x/claim", "agent": "a-claim", "last_seen": time.time(),
+                                     "_space": (time.time(), ("claimed", "file", "/x/claim/.peerlink"), own)}
+            self.assertEqual(d.space_parent("claimed"), own)  # messaging still goes by the claim
+            self.assertEqual(d.spawns[self.hire(0, space="claimed")]["status"], "pending")
+
+    def test_a_leads_hires_under_its_space_keep_the_cap_night_guard_and_your_switch(self):
+        own = d.space_of(d.sessions["s-lead"])[0]
+        tree = {"space_parents": {"kid": own}, "space_leads": {own: {"cwd": "/x/lead", "how": "set"}}}
+        with unittest.mock.patch.dict(d.config, tree):
+            # Auto-approve switched off for this lead: its hire into a space under its own waits for you.
+            with unittest.mock.patch.dict(d.config, {"auto_approve_all": False, "auto_approve_folders": []}):
+                self.assertEqual(d.spawns[self.hire(0, space="kid")]["status"], "pending")
+            d.spawns.clear()
+            # The night guard refuses it in its hours.
+            with unittest.mock.patch.object(d, "night_guard_on", lambda now=None: True):
+                status, out = d.request_spawn({"by": "s-lead", "dir": self.dirs[0], "purpose": "one ticket",
+                                               "first_prompt": "Do the ticket", "worker": True, "space": "kid"})
+                self.assertEqual(status, 409)
+                self.assertIn("night guard", out["error"])
+            # Past the worker cap it queues instead of starting.
+            d.config["max_live_spawns"] = 1
+            first = self.hire(0, space="kid")
+            self.register(first, "w0")
+            second = self.hire(1, space="kid")
+            self.assertEqual((d.spawns[first]["status"], d.spawns[second]["status"]), ("started", "queued"))
+            self.assertEqual(self.launched, [first])
+
     def test_every_hire_folder_is_trusted_before_its_agent_starts(self):
         # A folder Claude Code hasn't been told to trust stops the new agent at a question nobody is there to answer.
         sp = self.hire()
@@ -194,6 +256,18 @@ class HiringTest(unittest.TestCase):
         self.assertEqual(d.spawns[second]["status"], "started")
         self.assertIn(f"{second} left the queue", self.told("lead")[-1])
 
+    def test_workers_that_waited_long_in_the_queue_still_start_one_slot_at_a_time(self):
+        d.config["max_live_spawns"] = 1
+        first = self.hire(0)
+        sid = self.register(first, "w0")
+        waiting = [self.hire(i) for i in (1, 2, 1)]
+        for sp in waiting:
+            d.spawns[sp]["updated"] -= 3600  # queued an hour ago, far past the grace for an unregistered worker
+        d.sessions.pop(sid)  # one slot frees
+        d.start_queued()
+        self.assertEqual([d.spawns[sp]["status"] for sp in waiting], ["started", "queued", "queued"])
+        self.assertEqual(len(d.live_workers()), 1)
+
     def test_a_worker_retires_once_its_tasks_are_closed_and_its_lead_hears_how_they_ended(self):
         sp = self.hire()
         sid = self.register(sp, "w0")
@@ -209,6 +283,59 @@ class HiringTest(unittest.TestCase):
             ended.assert_called_once()
         self.assertEqual(d.spawns[sp]["status"], "retired")
         self.assertIn(f"w0 retired, {tid} done.", self.told("lead"))
+
+    def gone_agents_mail(self, i=0):
+        """An agent that worked in folder i retired, and a message to it came in after."""
+        d.agent_of["s-gone"] = "a-gone"
+        d.inboxes["s-gone"] = [{"id": "m-old", "to": "s-gone", "to_name": "gone", "to_cwd": self.dirs[i], "text": "for gone"}]
+        self.addCleanup(d.agent_of.pop, "s-gone", None)
+
+    def ids(self, sid):
+        return [m["id"] for m in d.inboxes.get(sid, [])]
+
+    def test_a_hire_takes_its_first_prompt_but_not_mail_left_for_a_gone_agent_in_its_folder(self):
+        sp = self.hire()
+        self.gone_agents_mail()
+        d.inboxes[f"spawn:{sp}"] = [{"id": "m-first", "to": f"spawn:{sp}", "to_cwd": self.dirs[0], "text": "Do the ticket"}]
+        sid = self.register(sp, "w0")
+        d.adopt(d.sessions[sid], spawn=d.spawns[sp])
+        self.assertEqual(self.ids(sid), ["m-first"])
+        self.assertEqual(self.ids("s-gone"), ["m-old"])
+
+    def test_after_a_clear_a_hire_keeps_its_own_mail_and_still_takes_no_gone_agents(self):
+        sid = self.register(self.hire(), "w0")
+        d.sessions.pop(sid)
+        d.inboxes[sid] = [{"id": "m-mine", "to": sid, "to_cwd": self.dirs[0], "text": "for w0"}]
+        self.gone_agents_mail()
+        # The same agent in a new session, succeeding the old one, as a /clear registers it: no spawn this time.
+        new = {"id": "s-w0b", "name": "w0", "cwd": self.dirs[0], "agent": "a-w0", "last_seen": time.time()}
+        d.sessions["s-w0b"], d.agent_of["s-w0b"] = new, "a-w0"
+        self.addCleanup(d.agent_of.pop, "s-w0b", None)
+        d.adopt(new, old=sid)
+        self.assertEqual(self.ids("s-w0b"), ["m-mine"])
+        self.assertEqual(self.ids("s-gone"), ["m-old"])
+
+    def test_after_a_daemon_restart_a_hire_registering_again_takes_no_gone_agents_mail(self):
+        sid = self.register(self.hire(), "w0")
+        self.gone_agents_mail()
+        # Back under its own session id, with no spawn and nothing it succeeds.
+        d.adopt(d.sessions[sid])
+        self.assertEqual(self.ids(sid), [])
+        self.assertEqual(self.ids("s-gone"), ["m-old"])
+
+    def test_a_standing_agent_a_spawn_restarts_keeps_the_mail_queued_for_it(self):
+        status, out = d.request_spawn({"by": "s-lead", "dir": self.dirs[1], "purpose": "restart", "first_prompt": "Carry on", "name": "notes"})
+        self.assertEqual(status, 200, out)
+        sp = out["id"]
+        # Its last session ended with a message still queued for it.
+        d.agent_of["s-notes-old"] = "a-notes"
+        self.addCleanup(d.agent_of.pop, "s-notes-old", None)
+        d.inboxes["s-notes-old"] = [{"id": "m-own", "to": "s-notes-old", "to_cwd": self.dirs[1], "text": "for notes"}]
+        sid = self.register(sp, "notes")
+        d.adopt(d.sessions[sid], spawn=d.spawns[sp])
+        # Its own mail, beside the first prompt the spawn queued for it.
+        self.assertIn("m-own", self.ids(sid))
+        self.assertNotIn("s-notes-old", d.inboxes)
 
     def test_only_the_lead_that_hired_a_worker_retires_it_and_a_standing_agent_never_is(self):
         sp = self.hire()

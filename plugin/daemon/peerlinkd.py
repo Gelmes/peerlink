@@ -48,7 +48,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.116"
+VERSION = "0.9.121"
 # A fingerprint of this file: an agent whose plugin ships different code at the same version replaces the daemon.
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
@@ -244,6 +244,7 @@ DEFAULT_CONFIG = {
     "herdr_mods_source": "",  # a folder (a clone of your mods repo) that Install herdr mods copies from; set only from the web UI
     "start_at_login": False,  # the daemon starts when you log in (a LaunchAgent, or a Run value on Windows); set only from the web UI
     "resume_after_reboot": True,  # after a reboot, ask you whether to resume the agents that were running; set only from the web UI
+    "lead_only_spaces": "ops",  # spaces whose hires only their own lead's auto-approve covers, never a lead above, comma separated; set only from the web UI
     "worktree_root": "~/Repos/worktrees",  # request_spawn's worktrees go in <this>/<repo>/<branch> unless dir names a folder; set only from the web UI
     "use_herdr": True,  # start agents in herdr's terminals when herdr (hc) is installed; off, or without herdr, tmux or Terminal as before
     "task_nudge_h": 24,  # an open task with no update for this many hours is raised with its owner, then with whoever asked; 0 is off
@@ -720,7 +721,7 @@ CONFIG_MIN_1 = {"poll_interval_ms", "peer_ttl_s", "max_hops", "rate_limit_per_mi
 
 # What no agent changes for itself: who starts agents without asking, and how many workers run when.
 BROWSER_ONLY_SETTINGS = ("inbox_enabled", "auto_approve_all", "auto_approve_folders", "max_live_spawns", "night_guard", "herdr_mods_source", "rules_lead",
-                         "start_at_login", "resume_after_reboot", "worktree_root")
+                         "start_at_login", "resume_after_reboot", "worktree_root", "lead_only_spaces")
 
 
 def config_value(name, value):
@@ -955,25 +956,32 @@ def space_lead(space):
 
 
 def lead_rec(space):
-    """The live session leading a space: the agent you picked, while it runs in the lead's folder, else the folder's
-    successor (the one going by the folder's name). None when the space has no lead or nobody runs there."""
+    """The live session leading a space: the agent you picked, while it runs in the lead's folder in that space, else
+    the space's agent there going by the folder's name, else its most recently seen one there. None when the space has
+    no lead or none of its agents runs there: an agent of another space sharing the folder never stands in for it."""
     folder = space_lead(space)[0]
     if not folder:
         return None
     picked = agent_session((config.get("space_leads") or {}).get(space, {}).get("agent") or "")
-    if picked and picked.get("cwd") == folder:
+    # A worker pinned by an older version never leads: the standing agent there does (i79).
+    if picked and picked.get("cwd") == folder and space_of(picked)[0] == space and not worker_spawn(picked):
         return picked
-    # Agents sharing the folder may sit in other spaces: the lead is one of those in this one.
-    here = [r for r in sessions.values() if r.get("cwd") == folder and is_live(r) and space_of(r)[0] == space]
+    here = standing_here(space, folder)
     named = [r for r in here if display_name(r).lower() == folder_name(folder).lower()]
-    return max(named or here, key=lambda r: r["last_seen"]) if here else successor(folder)
+    return max(named or here, key=lambda r: r["last_seen"]) if here else None
+
+
+def standing_here(space, folder):
+    """The space's live agents in a folder that could lead it: never a worker, hired for one piece of work (i79)."""
+    return [r for r in sessions.values() if r.get("cwd") == folder and is_live(r) and space_of(r)[0] == space and not worker_spawn(r)]
 
 
 def leads(rec):
     """How rec leads its space ('set' or 'only'), or '' when it doesn't."""
     space = space_of(rec)[0]
     folder, how = space_lead(space)
-    if not (folder and rec.get("cwd") == folder):
+    # A worker never leads, even with no standing agent left in the lead's folder to lead instead (i79).
+    if not (folder and rec.get("cwd") == folder) or worker_spawn(rec):
         return ""
     # Agents sharing the lead's folder (ones it started) aren't leads too: the one you picked is, else the one
     # going by the folder's name.
@@ -993,6 +1001,24 @@ def space_parent(space):
     return ""
 
 
+def nested_in(space, top):
+    """Whether `space` sits inside `top`, at any depth (a space isn't inside itself), going only by the parents you set
+    on the Spaces page. A parent: line an agent's .peerlink claims doesn't count: it would let any agent put its space
+    under a lead's and have that lead's hires there skip your approval. A space you list in lead_only_spaces ends the
+    walk: it and the spaces inside it aren't inside any space above it here."""
+    parents, seen = config.get("space_parents") or {}, {space}
+    walled = {clean_space(x) for x in str(config.get("lead_only_spaces") or "").split(",")} - {""}
+    while True:
+        if space in walled:  # its hires are its own lead's to auto-approve, not a lead's above
+            return False
+        space = parents.get(space, "")
+        if not space or space in seen:
+            return False
+        if space == top:
+            return True
+        seen.add(space)
+
+
 def parent_of(rec):
     """The parent space this agent speaks for, if it leads a space nested in another; else ''."""
     return space_parent(space_of(rec)[0]) if leads(rec) else ""
@@ -1004,16 +1030,17 @@ def lead_to_pin(space, cwd):
     lead = lead_rec(space)
     if not lead or lead.get("cwd") != cwd or not lead.get("agent") or worker_spawn(lead):
         return ""
-    here = [r for r in sessions.values() if is_live(r) and r.get("cwd") == cwd and space_of(r)[0] == space]
-    return lead["agent"] if display_name(lead).lower() == folder_name(cwd).lower() or len(here) == 1 else ""
+    # Workers beside it don't make it ambiguous: only a standing agent could lead instead (i79).
+    return lead["agent"] if display_name(lead).lower() == folder_name(cwd).lower() or len(standing_here(space, cwd)) == 1 else ""
 
 
 def note_lone_leads():
     """An agent alone in its space leads it, and keeps leading when others join, until you pick another.
     The default space is where unsorted agents land, not a team, so it has no lead. Called with the lock held."""
+    # Workers never lead, so they neither make a space look shared nor keep its lead's folder looking occupied (i79).
     folders, now = {}, time.time()
     for r in sessions.values():
-        if is_live(r):
+        if is_live(r) and not worker_spawn(r):
             folders.setdefault(space_of(r)[0], set()).add(r.get("cwd", ""))
             folder_seen[r.get("cwd", "")] = now
     for space, cwds in folders.items():
@@ -1025,7 +1052,10 @@ def note_lone_leads():
         # A lead you cleared stays cleared until you pick one: the space's last agent doesn't take it back.
         folder, how = space_lead(space)
         entry = (config.get("space_leads") or {}).get(space) or {}
-        if folder == cwd and how == "only" and not entry.get("agent"):
+        pinned = entry.get("agent") or ""
+        # A worker pinned as lead (older versions did, i79) counts as no pin: it doesn't lead, and the lead moves on.
+        pinned_worker = bool(pinned) and bool(worker_spawn(agent_session(pinned) or {"agent": pinned}))
+        if folder == cwd and how == "only" and (not pinned or pinned_worker):
             # A default lead set before its agent was known (it's noted as the session registers) gets pinned to it.
             pick = lead_to_pin(space, cwd)
             if pick:
@@ -1033,8 +1063,25 @@ def note_lone_leads():
                 save_config()
         if folder == cwd or how == "set" or entry.get("how") == "none":
             continue
-        moved = any(is_live(r) and r.get("cwd") == folder for r in sessions.values())
-        if folder and not moved and now - folder_seen.get(folder, DAEMON_START) < LEAD_GRACE_S:
+        if pinned and not pinned_worker:
+            # Go by the lead's own agent: another agent sharing its folder running (or not) says nothing about it.
+            # Right after a restart agents check back in one by one, so a lead not back yet keeps the grace too.
+            running = agent_session(pinned)
+            moved = bool(running) and space_of(running)[0] != space
+            if running and not moved:
+                # Back in the space under another spelling of its folder (a symlink, a trailing slash): the entry
+                # follows it, so the space keeps a lead it can reach.
+                entry["cwd"] = cwd
+                save_config()
+                continue
+            if not moved and now - max((agents.get(pinned) or {}).get("seen") or 0, DAEMON_START) < LEAD_GRACE_S:
+                continue
+        else:  # no pin, or a worker's: the folder's own standing agents get the grace
+            moved = any(is_live(r) and r.get("cwd") == folder and not worker_spawn(r) for r in sessions.values())
+            if folder and not moved and now - folder_seen.get(folder, DAEMON_START) < LEAD_GRACE_S:
+                continue
+        # Only workers there: none of them leads, so the lead stays where it is until a standing agent turns up (i79).
+        if not standing_here(space, cwd):
             continue
         # Pinned to its agent too, as a lead you pick is, so another agent opened in the same folder can't pass for it.
         config.setdefault("space_leads", {})[space] = {"cwd": cwd, "how": "only", "ts": time.time()}
@@ -1042,8 +1089,10 @@ def note_lone_leads():
         if pick:
             config["space_leads"][space]["agent"] = pick
         save_config()
-        # Told, as a lead you pick is: else it learns it leads only when it's told it no longer does.
-        task_message(None, cwd, f"You now lead the {space} space, as the only agent in it. Work sent to the space comes to you: decide which agent owns it, delegate with send_message, and report the outcome to whoever asked.")
+        # Told, as a lead you pick is: else it learns it leads only when it's told it no longer does. To the agent that
+        # now leads, in this space, not whichever agent its folder's name picks: a folder can hold agents of other spaces.
+        task_message(None, cwd, f"You now lead the {space} space, as the only agent in it. Work sent to the space comes to you: decide which agent owns it, delegate with send_message, and report the outcome to whoever asked.",
+                     prefer=lead_rec(space))
         log("lead", space, "->", cwd, "(only agent)")
 
 
@@ -4739,7 +4788,10 @@ def agent_for(rec, old=None):
             # never one renamed since, whose name-2 was only the stand-in it registered under.
             if not known and not term:
                 known = [a for a in free if a["name"].lower() in stand_ins]
-        if known:
+        # A worker a spawn just started is new each time: a hire under the name of one that just retired here is
+        # another agent, and never takes that one's id, its identity or its unread mail.
+        hire = any(sp.get("worker") and sp.get("agent_id") == rec["id"] and not sp.get("agent") for sp in spawns.values())
+        if known and not hire:
             aid = max(known, key=lambda a: a.get("seen", 0))["id"]
         else:
             aid = new_agent_id()
@@ -4956,6 +5008,7 @@ def adopt(rec, old=None, spawn=None):
     """Give rec the messages still queued for sessions that are gone: `old` (one it replaces), or any in its folder.
     `spawn`: the spawn rec is the agent for, whose first prompt waits for it alone."""
     moved = 0
+    worker = (spawn or {}).get("worker") or worker_spawn(rec)
     for sid in list(inboxes):
         if sid == rec["id"]:
             continue
@@ -4969,6 +5022,11 @@ def adopt(rec, old=None, spawn=None):
             # A first prompt for the agent a spawn started: that one takes it, found by its tmux pane, else the first
             # new one in that folder.
             box = list(inboxes[sid]) if spawn and sid == f"spawn:{spawn['id']}" else []
+        elif worker and sid != old and not (rec.get("agent") and agent_of.get(sid) == rec["agent"]):
+            # A worker is an agent of its own, hired for one piece of work: what's left queued for another agent in its
+            # folder (one that just retired, say) isn't its to read, on its first registration or after a /clear or a
+            # daemon restart (i78). Its own agent's queue is still its own.
+            box = []
         elif sid != old and agent_of.get(sid) in agents and agent_of[sid] != rec.get("agent") and other_agent_stays(agent_of[sid], rec):
             # Queued for another agent that shares this folder: it waits for that agent, not for whoever starts first.
             box = []
@@ -6108,7 +6166,8 @@ def worker_live(sp, now):
 
 def live_workers(now=None):
     now = now or time.time()
-    return [sp for sp in spawns.values() if sp.get("worker") and sp["status"] == "started" and worker_live(sp, now)]
+    # An approved one is launching right now and takes its slot already.
+    return [sp for sp in spawns.values() if sp.get("worker") and sp["status"] in ("started", "approved") and worker_live(sp, now)]
 
 
 def night_guard_on(now=None):
@@ -6368,9 +6427,10 @@ def request_spawn(body):
         spawns[sp["id"]] = sp
         save_spawns()
         channel = approval_channel(by)
-        # Auto-approve covers the spaces the asker can already message. A space it can't reach is yours to open to it:
-        # that request waits for you like any other.
-        auto = auto_approved(by) and (sp["space"] == space_of(by)[0] or sp["space"] in reach(by))
+        # Auto-approve covers the spaces the asker can already message, and a lead's hires into the spaces nested under
+        # the one it leads. Any other space is yours to open to it: that request waits for you like any other.
+        own = space_of(by)[0]
+        auto = auto_approved(by) and (sp["space"] == own or sp["space"] in reach(by) or (bool(leads(by)) and nested_in(sp["space"], own)))
     log("spawn asked", sp["id"], sp["requester"]["name"], folder)
     if auto:
         decide_spawn(sp["id"], True, "auto-approve")
@@ -7250,7 +7310,7 @@ def start_spawn(sp, via):
     """Start an approved spawn, or queue a worker while the cap is reached; a queued one starts when a slot frees."""
     cap = int(config.get("max_live_spawns") or 0)
     with lock:
-        busy = len(live_workers()) if sp.get("worker") and cap else 0
+        busy = len([x for x in live_workers() if x is not sp]) if sp.get("worker") and cap else 0  # never itself
         if cap and busy >= cap:
             sid = sp["id"]
             if sp["status"] != "queued":
@@ -7278,7 +7338,9 @@ def start_spawn(sp, via):
             sp["status"], sp["note"] = "failed", err
             spawn_told(sp, f"Your user approved {sid}, but the agent in {sp['dir']} didn't start: {err}")
         else:
-            sp["status"], sp["note"] = "started", how
+            # Stamped now: a worker that sat in the queue longer than the grace window would otherwise take no slot
+            # until it registers, and every queued one would start at once.
+            sp["status"], sp["note"], sp["updated"] = "started", how, time.time()
             # The first prompt waits for the new agent's folder, as a message from whoever asked, so replies go back.
             req = sessions.get(sp["requester"]["id"]) or successor(sp["requester"]["cwd"])
             msg = {"id": f"m{next_msg[0]}", "ts": time.time(), "from": req["id"] if req else "peerlink",
@@ -7305,7 +7367,7 @@ def start_queued():
             if not queued or (cap and len(live_workers()) >= cap):
                 return
             sp = queued[0]
-            sp["status"] = "approved"
+            sp["status"], sp["updated"] = "approved", time.time()
         start_spawn(sp, "queue")
         log("spawn", sp["id"], sp["status"], "from the queue", sp["note"])
 
@@ -9322,7 +9384,6 @@ class Handler(BaseHTTPRequestHandler):
                 set_busy(rec, b.get("busy", False))
                 rec["last_seen"] = time.time()
                 sessions[sid] = rec
-                note_lone_leads()
                 old = b.get("succeeds")
                 # A session resumed while the one it continues still runs in another terminal doesn't take its place.
                 if old and sessions.get(old) and running_elsewhere(sessions[old], rec):
@@ -9348,6 +9409,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not rec.get("summary") and agent.get("summary"):
                     rec.update(summary=agent["summary"], headline=agent.get("headline", ""), summary_ts=agent.get("summary_ts") or time.time())
                 save_agents()
+                # Only now that it has its agent: a worker back from /clear is known by its agent, and must not pass
+                # for a standing agent that could take the lead (i79).
+                note_lone_leads()
                 # A nickname you gave this agent is its name: another live one that took it first (registering
                 # sooner after a daemon restart) moves aside.
                 nick = session_cfg(sid)["nickname"]

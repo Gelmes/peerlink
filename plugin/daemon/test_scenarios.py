@@ -2,8 +2,10 @@
 restart. Run: python3 -m unittest discover -s plugin/daemon"""
 import os
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -78,6 +80,62 @@ class ScenarioTest(unittest.TestCase):
         chief.send(to="core", text="Your first prompt.", expects_reply=True)
         core.summary("Getting started.")
         self.assertEqual([m["text"] for m in core.poll()], ["Your first prompt."])
+
+    def test_a_same_name_rehire_right_after_a_retire_is_a_new_agent_with_none_of_the_old_ones_mail(self):
+        """i78: a worker hired under the name of one that just retired in the same folder took its agent and its mail."""
+        folder = tempfile.mkdtemp(prefix="peerlink-launch-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        sink = os.path.join(folder, "launched.jsonl")
+        rig = self.rig(env={"PEERLINK_TEST_LAUNCH": sink})
+        lead = rig.agent("lead", space="qa")
+        rig.call("POST", "/api/config", {"auto_approve_folders": [lead.cwd], "night_guard": "", "max_live_spawns": 0}, user=True)
+        shared = rig.folder("shared", space="qa")
+        other = rig.agent("services", space="qa")
+
+        def hire(text):
+            code, out = lead.call("POST", "/api/spawns", {"dir": shared, "purpose": "smoke", "first_prompt": text, "name": "qa", "worker": True})
+            self.assertEqual((code, out.get("status")), (200, "started"), out)
+            worker = Agent(rig, "qa", shared)
+            worker.register()
+            rig.agents.append(worker)
+            return out["id"], worker
+
+        first_spawn, first = hire("First smoke.")
+        first.expect("First smoke.")
+        self.assertEqual(first.call("POST", f"/api/sessions/{first.sid}/retire", {})[0], 200)
+        # A reply to the worker that just retired, by its session, comes in before its process has exited, then it does.
+        other.send(to=first.sid, text="For the old qa only.")
+        first.quit()
+        second_spawn, second = hire("Second smoke.")
+        second.expect("Second smoke.")
+        _, out = rig.call("GET", "/api/spawns", user=True)
+        agent = {sp["id"]: sp.get("agent") for sp in out["spawns"]}
+        self.assertTrue(agent[first_spawn] and agent[second_spawn])
+        self.assertNotEqual(agent[first_spawn], agent[second_spawn])
+        second.poll()
+        self.assertNotIn("For the old qa only.", [m["text"] for m in second.seen])
+
+    def test_a_worker_back_from_a_clear_never_takes_the_lead_of_a_space_whose_lead_left(self):
+        """i79: a worker's /clear registered before it was known as a worker, so it passed for a standing agent and
+        took the lead of a space whose lead had just moved away."""
+        folder = tempfile.mkdtemp(prefix="peerlink-launch-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        rig = self.rig(env={"PEERLINK_TEST_LAUNCH": os.path.join(folder, "launched.jsonl")})
+        boss = rig.agent("boss", space="qa")
+        rig.call("POST", "/api/config", {"auto_approve_folders": [boss.cwd], "night_guard": "", "max_live_spawns": 0}, user=True)
+        wt = rig.folder("wt", space="qa")
+        code, out = boss.call("POST", "/api/spawns", {"dir": wt, "purpose": "smoke", "first_prompt": "Run the smoke.", "name": "smoke", "worker": True})
+        self.assertEqual((code, out.get("status")), (200, "started"), out)
+        worker = Agent(rig, "smoke", wt)
+        worker.register()
+        rig.agents.append(worker)
+        worker.expect("Run the smoke.")
+        rig.user("POST", "/api/folders/space", {"cwd": boss.cwd, "space": "elsewhere"})
+        worker.clear()
+        worker.poll()
+        self.assertFalse([m["text"] for m in worker.seen if "lead the qa space" in m["text"]])
+        leads = rig.call("GET", "/api/config", user=True)[1].get("space_leads", {})
+        self.assertEqual(leads.get("qa", {}).get("cwd"), boss.cwd)
 
     def test_an_answer_from_another_machine_threads_onto_the_question(self):
         """Alice on host a asks bob on host b; bob answers with reply_to alone, and the answer comes back
@@ -211,6 +269,15 @@ class ScenarioTest(unittest.TestCase):
         code, out = rig.call("PUT", "/api/config", {"herdr_join_never": "ledger"})
         self.assertEqual((code, out["error"]), (403, "only the web UI takes a space off herdr_join_never"))
         self.assertEqual(rig.user("PUT", "/api/config", {"herdr_join_never": ""})["herdr_join_never"], "")
+
+    def test_only_you_set_which_spaces_a_lead_above_cant_auto_approve_hires_in(self):
+        rig = self.rig()
+        self.assertEqual(rig.user("GET", "/api/config")["lead_only_spaces"], "ops")  # on for ops out of the box
+        for value in ("", "ops, ledger"):
+            code, out = rig.call("PUT", "/api/config", {"lead_only_spaces": value})
+            self.assertEqual(code, 403)
+            self.assertIn("lead_only_spaces is set only from the web UI", out["error"])
+        self.assertEqual(rig.user("PUT", "/api/config", {"lead_only_spaces": ""})["lead_only_spaces"], "")
 
     def test_work_goes_down_a_tree_of_tasks_and_word_comes_back_without_a_relay(self):
         rig = self.rig()
