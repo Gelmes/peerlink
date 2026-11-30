@@ -16,6 +16,7 @@ import fnmatch
 import hashlib
 import re
 import hmac
+import ipaddress
 import json
 import secrets
 import shlex
@@ -260,6 +261,9 @@ DEFAULT_CONFIG = {
     "listen_host": "127.0.0.1",
     "local_name": "peerlink.local",  # the web UI's name on this machine, published over Bonjour; empty is off; a restart applies it
     "token": "",
+    # Networks (CIDR, comma separated) a paired app may reach /api/client/* from, besides this machine; empty is off.
+    # Plain HTTP, so only an encrypted network such as Tailscale's 100.64.0.0/10. Set only from the web UI.
+    "client_remote_nets": "",
 }
 
 lock = threading.RLock()
@@ -479,11 +483,46 @@ def local_name():
     return name if re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)*\.(local|localhost)", name) else ""
 
 
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+
+
 def web_hosts():
-    hosts = {"127.0.0.1", "localhost", "[::1]"}
+    hosts = set(LOOPBACK_HOSTS)
     if local_name():
         hosts |= {local_name(), local_name().rsplit(".", 1)[0] + ".localhost"}
     return {f"{h}:{PORT}" for h in hosts}
+
+
+def host_allowed(host):
+    """A Host header this daemon answers to. A loopback name passes on any port, so an SSH forward from another local
+    port (7900 -> 7899) works; a page that rebinds its DNS to 127.0.0.1 still sends its own name, so that opens nothing."""
+    host = (host or "").lower()
+    name, _, port = host.rpartition(":")
+    return host in web_hosts() or (name in LOOPBACK_HOSTS and port.isdigit())
+
+
+def remote_nets(text):
+    """The networks in a client_remote_nets value, or None when one of them isn't a network."""
+    out = []
+    for part in str(text or "").split(","):
+        if part.strip():
+            try:
+                out.append(ipaddress.ip_network(part.strip(), strict=False))
+            except ValueError:
+                return None
+    return out
+
+
+def client_remote_ok(ip):
+    """True when a caller from another machine at ip may use /api/client/* (with its own token): ip is in one of the
+    networks client_remote_nets lists."""
+    try:
+        addr = ipaddress.ip_address(str(ip).split("%")[0])
+    except ValueError:
+        return False
+    if getattr(addr, "ipv4_mapped", None):
+        addr = addr.ipv4_mapped
+    return any(addr.version == n.version and addr in n for n in remote_nets(config.get("client_remote_nets")) or [])
 
 
 NAME_LOOKUP_S = 1.0
@@ -721,7 +760,7 @@ CONFIG_MIN_1 = {"poll_interval_ms", "peer_ttl_s", "max_hops", "rate_limit_per_mi
 
 # What no agent changes for itself: who starts agents without asking, and how many workers run when.
 BROWSER_ONLY_SETTINGS = ("inbox_enabled", "auto_approve_all", "auto_approve_folders", "max_live_spawns", "night_guard", "herdr_mods_source", "rules_lead",
-                         "start_at_login", "resume_after_reboot", "worktree_root", "lead_only_spaces")
+                         "start_at_login", "resume_after_reboot", "worktree_root", "lead_only_spaces", "client_remote_nets")
 
 
 def config_value(name, value):
@@ -745,6 +784,10 @@ def config_value(name, value):
     if name == "night_guard":
         ok = isinstance(value, str) and (not value.strip() or re.fullmatch(r"\s*([01]?\d|2[0-3])\s*-\s*([01]?\d|2[0-3])\s*", value))
         return (value.strip(), None) if ok else (None, "night_guard is two hours, like 22-8, or empty")
+    if name == "client_remote_nets":
+        nets = remote_nets(value) if isinstance(value, str) else None
+        return (", ".join(str(n) for n in nets), None) if nets is not None else \
+            (None, "client_remote_nets is networks like 100.64.0.0/10, comma separated, or empty")
     if isinstance(want, str):
         return (value, None) if isinstance(value, str) else (None, f"{name} is text")
     return (value, None) if isinstance(value, type(want)) else (None, f"{name} is a {type(want).__name__}")
@@ -8991,7 +9034,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, {"error": "unknown token: pair first with POST /api/client/register"})
         status = "pending" if rec.get("pending") else "active" if rec.get("enabled", True) else "off"
         if rest == ["me"] and method == "GET":
-            return self.reply(200, {"name": name, "status": status, **({"code": rec["code"]} if status == "pending" else {})})
+            return self.reply(200, {"name": name, "status": status, "host": HOSTNAME, "version": VERSION,
+                                    **({"code": rec["code"]} if status == "pending" else {})})
         if status == "pending":
             return self.reply(403, {"error": f"not approved yet: approve the pairing (code {rec['code']}) in the peerlink web UI's Inbox", "status": status})
         if status == "off":
@@ -9129,7 +9173,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def host_ok(self):
         # A page on another site that rebinds its DNS to 127.0.0.1 still sends its own Host.
-        return self.headers.get("Host", "").lower() in web_hosts()
+        return host_allowed(self.headers.get("Host", ""))
 
     def web_session(self):
         for part in self.headers.get("Cookie", "").split(";"):
@@ -9161,6 +9205,10 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(url.query)
         rest = parts[1:] if parts[:1] == ["api"] else None
 
+        # A paired app on another machine, from a network you listed (client_remote_nets): its own token, nothing else.
+        if rest and rest[0] == "client" and not self.is_local() and client_remote_ok(self.client_address[0]):
+            self.via_remote = True
+            return self.client_route(method, rest[1:], q)
         # Another machine's daemon (or one reached through a tunnel, so from here): only peer discovery and message delivery.
         remote_route = rest == ["peers"] and method == "GET" or rest == ["messages"] and method == "POST"
         self.via_remote = not self.is_local() or (remote_route and not self.key_ok() and not self.web_session() and self.remote_ok())

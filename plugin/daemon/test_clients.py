@@ -2,6 +2,7 @@
 you through /api/client/* with its own token. Each test runs the real daemon (rig.py).
 Run: python3 -m unittest discover -s plugin/daemon"""
 import json
+import http.client
 import os
 import sys
 import unittest
@@ -52,7 +53,11 @@ class ClientTest(unittest.TestCase):
         code, out = self.app("POST", "/register", body={"name": "phone"})
         self.assertEqual(code, 200, out)
         token = out["token"]
-        self.assertEqual(self.app("GET", "/me", token)[1], {"name": "phone", "status": "pending", "code": out["code"]})
+        me = self.app("GET", "/me", token)[1]
+        self.assertEqual({k: me.get(k) for k in ("name", "status", "code")}, {"name": "phone", "status": "pending", "code": out["code"]})
+        # The machine it paired with, so an app on several machines can label each.
+        health = self.rig.call("GET", "/api/health")[1]
+        self.assertEqual((me["host"], me["version"]), (health["host"], health["version"]))
         self.assertEqual(self.app("GET", "/inbox", token)[0], 403)
         # An agent with the key can't approve it: the Inbox is answered from the browser.
         self.assertEqual(self.rig.call("POST", "/api/inbox", {"kind": "approval", "id": out["id"], "action": "approve"})[0], 403)
@@ -176,6 +181,48 @@ class ClientTest(unittest.TestCase):
         self.rig.user("DELETE", "/api/clients/phone")
         self.assertEqual(self.app("GET", "/inbox", token)[0], 401)
         self.assertEqual([e["admin"] for e in self.audit() if e.get("admin")], ["register", "approve", "off", "on", "remove"])
+
+    def test_an_app_reaches_the_daemon_through_a_tunnel_on_another_local_port(self):
+        # An SSH forward 7900 -> the daemon arrives from 127.0.0.1 with Host 127.0.0.1:7900.
+        tunnel = {"Host": "127.0.0.1:7900"}
+        code, out = self.app("POST", "/register", body={"name": "laptop"}, headers=tunnel)
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.app("GET", "/me", out["token"], headers={"Host": "localhost:7900"})[1]["status"], "pending")
+        # A page that rebinds its DNS to 127.0.0.1 sends its own name, and is still refused.
+        self.assertEqual(self.app("POST", "/register", body={"name": "evil"}, headers={"Host": "evil.example:7900"})[0], 403)
+        self.assertEqual(self.app("POST", "/register", body={"name": "evil"}, headers={"Host": "127.0.0.1.evil.example"})[0], 403)
+
+    def test_another_machine_reaches_client_routes_only_from_a_network_you_listed(self):
+        # The setting is yours: an agent's key can't open it, and what isn't a network is refused.
+        self.assertEqual(self.rig.call("POST", "/api/config", {"client_remote_nets": "0.0.0.0/0"})[0], 403)
+        self.assertEqual(self.rig.call("POST", "/api/config", {"client_remote_nets": "100.64.0.0/10, nope"}, user=True)[0], 400)
+        token = self.pair("phone")
+        # Another machine, as the daemon sees it: a caller whose address isn't 127.0.0.1. Coming from 127.0.0.2 keeps
+        # the rig on 127.0.0.1 (no firewall prompt); a system that can't use that address (macOS) skips.
+        ip = "127.0.0.2"
+
+        def remote(path, tok=token):
+            conn = http.client.HTTPConnection("127.0.0.1", self.rig.port, timeout=10, source_address=(ip, 0))
+            try:
+                conn.request("GET", path, headers={"Host": f"tower.example:{self.rig.port}",
+                                                   **({"Authorization": f"Bearer {tok}"} if tok else {})})
+            except OSError:
+                self.skipTest(f"can't connect from {ip} here")
+            r = conn.getresponse()
+            try:
+                return r.status, json.loads(r.read() or b"{}")
+            finally:
+                conn.close()
+
+        self.assertEqual(remote("/api/client/me")[0], 403)  # not listed yet
+        self.rig.user("POST", "/api/config", {"client_remote_nets": f"{ip}/32"})
+        code, me = remote("/api/client/me")
+        self.assertEqual((code, me.get("status")), (200, "active"), me)
+        self.assertEqual(remote("/api/client/inbox")[0], 200)
+        self.assertEqual(remote("/api/client/inbox", "plc_nope")[0], 401)
+        # Only the client routes: the rest of the API, and the health check, stay this machine's.
+        self.assertEqual(remote("/api/health", None)[0], 403)
+        self.assertEqual(remote("/api/config", None)[0], 403)
 
     def test_pairings_survive_a_restart(self):
         token = self.pair()

@@ -267,10 +267,14 @@ An AI agent that isn't on this machine, any MCP client (Grok, another company's 
 
 ## Paired apps (apps that act for you)
 
-An app on this machine, such as a companion app for your phone, can do what you do in the web UI: read your Inbox, agents, tasks and every message to you, answer questions, mark tasks done, approve or deny requests, send messages, add task notes, and rename, re-role, mute, move, clear or make leads of agents, all in your name. Auto-approve, terminating and deleting agents stay in your browser. It reaches the daemon on 127.0.0.1 only, with its own token, never the key or a browser's cookie.
+An app on this machine, such as a companion app for your phone, can do what you do in the web UI: read your Inbox, agents, tasks and every message to you, answer questions, mark tasks done, approve or deny requests, send messages, add task notes, and rename, re-role, mute, move, clear or make leads of agents, all in your name. Auto-approve, terminating and deleting agents stay in your browser. It uses its own token, never the key or a browser's cookie. It reaches the daemon on 127.0.0.1, through a tunnel, or from a network you list.
 
 - **Pairing.** The app calls `POST /api/client/register {"name": "phone"}` with no credentials. It gets back a `token` and a six-character `code`, and shows you the code. The request waits in your Inbox as *Pair the app "phone" (code …)*. Approve it there, in your browser, only if the codes match. Neither an agent holding the key, nor a chat channel, nor another paired app can approve a pairing. Pending requests expire after a day, and at most 3 wait at once.
-- **Calls.** Send `Authorization: Bearer <token>` and the usual `Host: 127.0.0.1:<port>`. `GET /api/client/me` says `pending`, `active` or `off`. Everything else answers 403 until you approve the pairing.
+- **Calls.** Send `Authorization: Bearer <token>` and the usual `Host: 127.0.0.1:<port>`. `GET /api/client/me` says `pending`, `active` or `off`, plus the daemon's `host` and `version`, so an app paired with several machines can label each. Everything else answers 403 until you approve the pairing.
+- **From another machine.** Two ways in, both with the same token:
+  - *A tunnel.* An SSH forward from any local port (for example `ssh -L 7900:127.0.0.1:7899 tower`) works as it is: a loopback Host (`127.0.0.1`, `localhost`, `[::1]`) is accepted on any port. A page that rebinds its DNS to 127.0.0.1 still sends its own name, so it is still refused.
+  - *Directly.* In Setup › Other machines, list the networks in **Paired apps may connect from** (`client_remote_nets`, for example `100.64.0.0/10` for Tailscale) and set a listen host other than 127.0.0.1. A caller from a listed network reaches `/api/client/*` and nothing else; `/api/health` and the rest of the API stay this machine's. The daemon speaks plain HTTP, so list only an encrypted network. Only your browser changes this setting.
+  - Either way, the app pairs with that machine's daemon, and you approve the pairing in that machine's Inbox.
 
 | Call | What |
 |---|---|

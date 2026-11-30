@@ -442,6 +442,7 @@ const SETS=[
     {k:'max_live_spawns',t:'Workers running at once',type:'num',zero:'No cap',min:0,hint:'A worker is an agent another agent hires for one piece of work; it retires itself when done. Past the cap, new hires wait in a queue and start as others retire. 0 for no cap. Only you change this, here.'},
     {k:'night_guard',t:'No workers start in these hours',type:'text',ph:'22-8',empty:'Never',hint:'Two hours on this computer’s clock, like 22-8. Empty for never. Only you change this, here.'},
     {k:'worktree_root',t:'New worktrees for hires go in',type:'text',ph:'~/Repos/worktrees',hint:'A folder: each worktree goes in it as <repo>/<branch>. Only you change this, here.'},
+    {k:'lead_only_spaces',t:'Spaces only their own lead hires into',type:'text',ph:'ops',empty:'None',hint:'Comma separated. A lead above one of these spaces can’t start agents in it without asking you; the space’s own lead still can. Only you change this, here.'},
     {k:'ask_defaults',t:'A question may name a default',sub:'What the agent goes with when you don’t answer in time; a later answer still wins',type:'bool'},
     {k:'ask_default_min_m',t:'Shortest wait an agent may give you',type:'num',unit:'min',min:0,step:5},
     {k:'rules_lead',t:'Rules lead',type:'text',ph:'an agent’s name',empty:'None',sub:'The one agent that may add, change and remove any standing rule',
@@ -464,7 +465,8 @@ const SETS=[
   ['Limits and timing',[{k:'poll_interval_ms',t:'Poll interval',unit:'ms',type:'num',min:500},{k:'peer_ttl_s',t:'Agent timeout',unit:'s',type:'num',min:5},
     {k:'max_hops',t:'Max reply hops',type:'num',min:1},{k:'rate_limit_per_min',t:'Messages per minute per agent',type:'num',min:1}]],
   ['Other machines',[{k:'remotes',t:'Their daemons',type:'list',hint:'One URL per line.'},{k:'listen_host',t:'Listen host',type:'text',hint:'0.0.0.0 accepts other machines. Needs a restart.'},
-    {k:'token',t:'Shared token',type:'secret'},{k:'local_name',t:'This machine’s web UI name',type:'text',hint:'Like peerlink.local; empty is off. Needs a restart.'}]]];
+    {k:'token',t:'Shared token',type:'secret'},{k:'local_name',t:'This machine’s web UI name',type:'text',hint:'Like peerlink.local; empty is off. Needs a restart.'},
+    {k:'client_remote_nets',t:'Paired apps may connect from',type:'text',ph:'100.64.0.0/10',empty:'This machine only',hint:'Networks, comma separated, like 100.64.0.0/10 for Tailscale. A paired app there reaches this daemon with its own token; it pairs here first, and you approve it in the Inbox. Traffic is plain HTTP, so list only an encrypted network. Needs a listen host other than 127.0.0.1. Only you change this, here.'}]]];
 const SETK=Object.fromEntries(SETS.flatMap(([,l])=>l.map(s=>[s.k,s])));
 function setVal(s,v){if(s.type==='choice'){const o=s.opts.find(o=>o[0]===v);return esc(o?o[3]||o[1]:v)}
   if(s.type==='num')return v===0&&s.zero?s.zero:esc(fmtNum(v??0)+(s.unit?' '+s.unit:''));
