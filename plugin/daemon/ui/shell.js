@@ -558,7 +558,10 @@ async function refresh(force,snap){if(signedOut)return;
   if(!snap){snap=await api('/api/snapshot');if(snap.error&&!snap.status)throw new Error('!'+snap.error)}
   applySnap(snap);PL.render()}
 PL.refresh=()=>refresh(true);
-async function loadCfg(){const c=await api('/api/config');if(c.error&&c.max_hops===undefined)throw new Error('!'+c.error);cfg=c;if(PL.state)PL.state.cfg=cfg;return cfg}
+// Settings change behind the page too (a session that moves folders takes its name along), so they're re-read now
+// and then, and before a sheet opens: a sheet never starts from a stale value.
+let cfgAt=0;
+async function loadCfg(){const c=await api('/api/config');if(c.error&&c.max_hops===undefined)throw new Error('!'+c.error);cfg=c;cfgAt=Date.now();if(PL.state)PL.state.cfg=cfg;return cfg}
 PL.loadCfg=loadCfg;PL.setCfg=c=>{cfg=c;if(PL.state)PL.state.cfg=c;PL.render()};
 
 // ---- Banners: the usage limit, agents on an old plugin, offline, signed out --------------------------------------
@@ -652,6 +655,7 @@ function connect(){if(!window.EventSource||signedOut)return;live?.close();live=n
   live.onerror=()=>{streamOk=false}}
 // With the stream up, tick only redraws now and then, so "idle 12m" stays true; without it, it polls.
 async function tick(){
+  if(cfgAt&&Date.now()-cfgAt>15000&&!misses)await loadCfg().catch(()=>{});
   try{if(streamOk&&lastSnap)await refresh(true,lastSnap);else{await refresh();if(misses){misses=0;$('#offline').hidden=true;await loadCfg();await refresh(true)}}}
   catch(e){if(!signedOut){misses++;offline(e)}}
   if(signedOut){live?.close();return}

@@ -190,6 +190,22 @@ class AfterARestart(unittest.TestCase):
         rig.crash()  # the same boot: a daemon restart doesn't ask again
         self.assertIsNone(self.question(rig))
 
+    def test_an_agent_you_started_before_answering_is_not_resumed_again(self):
+        """You open some terminals yourself, then say yes: those agents are running already, so a resume would make an
+        agent-2, or run one conversation in two terminals."""
+        rig = self.rig()
+        team = self.team(rig)
+        self.reboot(rig)
+        q = self.question(rig)
+        team["web"].register()  # its own conversation, resumed by hand
+        fresh = Agent(rig, "api", team["api"].cwd)  # a new conversation in api's folder: the same agent
+        fresh.register()
+        rig.agents.append(fresh)
+        rig.user("POST", "/api/inbox", {"kind": "approval", "id": q["id"], "action": "approve"})
+        rig.wait(lambda: len(self.launched()) >= 1, "one agent to start", timeout=15)
+        time.sleep(3)
+        self.assertEqual([x["args"] for x in self.launched()], [["--resume", team["shut"].sid]])
+
     def test_only_you_answer_and_no_means_nothing_starts(self):
         rig = self.rig()
         self.team(rig)

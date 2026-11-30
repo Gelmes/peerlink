@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.121"
+VERSION = "0.9.122"
 # A fingerprint of this file: an agent whose plugin ships different code at the same version replaces the daemon.
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
@@ -7290,10 +7290,25 @@ def resume_in_terminal(a):
     return f"in its herdr terminal {addr}", ""
 
 
+def already_running(a):
+    """The live session of an agent on the resume list that came back before the answer (you started it yourself, or
+    resumed its conversation by hand), or None. Resuming it again would run a second copy: an agent-2, or one
+    conversation in two terminals."""
+    with lock:
+        live = sessions.get(a.get("sid") or "")
+        if live and is_live(live):
+            return live
+        return agent_session(a.get("agent") or "")
+
+
 def resume_one(a):
-    """Bring one agent back: in its own herdr terminal if that's waiting, else a new one (herdr, tmux, Terminal)."""
+    """Bring one agent back: in its own herdr terminal if that's waiting, else a new one (herdr, tmux, Terminal).
+    ("skipped", why) when it is already running."""
     if not resumable(a) or not os.path.isdir(a.get("cwd") or ""):
         return "", "its session id or folder isn't usable"
+    running = already_running(a)
+    if running:
+        return "skipped", f"already running as {display_name(running)}"
     how, why = resume_in_terminal(a)
     if how:
         return how, ""
@@ -7303,24 +7318,31 @@ def resume_one(a):
 
 
 def resume_all(ask, gap_s=2):
-    done, failed = [], []
+    done, failed, skipped = [], [], []
     for a in ask["agents"]:
         try:
             how, err = resume_one(a)
         except (OSError, subprocess.SubprocessError) as e:
             how, err = "", str(e)
         name = a.get("name") or a["sid"]
+        if how == "skipped":
+            skipped.append(f"{name}: {err}")
+            log("reboot", "resume", name, a["sid"], "skipped:", err)
+            continue
         (failed if err else done).append(f"{name}: {err}" if err else name)
         log("reboot", "resume", name, a["sid"], how or f"failed: {err}")
         time.sleep(gap_s)
     with lock:
         if resume_ask.get("id") == ask["id"]:
-            resume_ask["note"] = f"resumed {len(done)}" + (f"; failed {len(failed)}: " + "; ".join(failed) if failed else "")
+            resume_ask["note"] = f"resumed {len(done)}" + (f"; already running {len(skipped)}: " + "; ".join(skipped) if skipped else "") \
+                + (f"; failed {len(failed)}: " + "; ".join(failed) if failed else "")
     save_running()
     out = (ask.get("discord_out") or {}).get("channel_id")
     if out and chat_ready(out):
         try:
-            chat_post(out, f"Resumed {len(done)} of {len(ask['agents'])} agents." + (" Didn't start: " + "; ".join(failed) if failed else ""), None)
+            chat_post(out, f"Resumed {len(done)} of {len(ask['agents'])} agents."
+                      + (" Already running: " + "; ".join(skipped) + "." if skipped else "")
+                      + (" Didn't start: " + "; ".join(failed) if failed else ""), None)
         except ChatError as err:
             log("discord", "resume result post failed:", err)
 

@@ -222,13 +222,13 @@ const cur=()=>PL.route.page==='agents'&&PL.route.id?PL.findAgent(PL.route.id):nu
 function agSheet(opts){const h=PL.sheet.open({...opts,onClose:()=>{if(AG.sheet===h){AG.sheet=null;AG.tsheet=null}opts.onClose?.()}});AG.sheet=h;AG.tsheet=null;return h}
 const field=PL.field;
 async function saveCfg(x,patch){const r=await post(`/api/sessions/${encodeURIComponent(x.id)}/config`,patch);if(r.error)return r.error;if(r.sessions)cfg.sessions=r.sessions;return ''}
-function nameSheet(x){const sc=cfg.sessions?.[x.id]||{};
+async function nameSheet(x){await PL.loadCfg().catch(()=>{});const sc=cfg.sessions?.[x.id]||{};
   agSheet({title:`Rename ${x.name}`,body:field('Name',`<input name="nickname" type="text" value="${esc(sc.nickname||'')}" placeholder="${esc(x.name)}" autocomplete="off" autofocus>`,'What other agents call it. Kept for this folder. Leave it empty for the name it picked.'),
     onSave:async f=>{const v=f.elements.nickname.value.trim();if(v===(sc.nickname||''))return;const err=await saveCfg(x,{nickname:v});if(err)return err;
       await refresh(true);const y=PL.findAgent(x.id);PL.toast(`Renamed to ${y?y.name:v||x.name}`);
       // The route names it: follow the new name, in place of the old entry.
       if(y&&PL.route.page==='agents'&&PL.route.id!==y.id&&PL.route.id!==y.name)location.replace(PL.agentHref(y))}})}
-function roleSheet(x){const sc=cfg.sessions?.[x.id]||{};
+async function roleSheet(x){await PL.loadCfg().catch(()=>{});const sc=cfg.sessions?.[x.id]||{};
   agSheet({title:`Role of ${x.name}`,body:field('Role',`<textarea name="role" rows="8" maxlength="4000" placeholder="${x.folder_role?'From the folder: '+esc(x.folder_role):'What this agent is here for, e.g. Owns the billing API: invoices, payments, the Stripe webhook.'}" autofocus>${esc(sc.role||'')}</textarea>`,
       `For this agent only, kept across /clear and resume. The agent gets it as its brief, and other agents see it. Up to 4,000 characters.${x.folder_role?" Leave it empty to use the role: in its folder's .peerlink.":" A role: line in a folder's .peerlink is the role of every agent there without one of its own."}`),
     onSave:async f=>{const v=f.elements.role.value.trim();if(v===(sc.role||''))return;const err=await saveCfg(x,{role:v});if(err)return err;PL.toast(`Role of ${x.name} saved`);refresh(true)}})}
@@ -258,7 +258,7 @@ function spaceSheet(x){const st=PL.state,names=spaceNames(st),here=x.space&&x.sp
       await refresh(true);if(errs.length)return errs.join(' ')}});
   return h}
 const wakeVal=w=>w===true?'on':w===false?'off':'default';
-function controlsSheet(x){const sc=cfg.sessions?.[x.id]||{},w=wakeVal(sc.auto_wake),all=!!cfg.auto_approve_all;
+async function controlsSheet(x){await PL.loadCfg().catch(()=>{});const sc=cfg.sessions?.[x.id]||{},w=wakeVal(sc.auto_wake),all=!!cfg.auto_approve_all;
   const seg=(v,t)=>`<button type="button" data-agwake="${v}" class="${w===v?'on':''}" aria-pressed="${w===v}">${t}</button>`;
   agSheet({title:`Controls for ${x.name}`,body:`${PL.label('When a message arrives')}<span class="seg ag-seg3" role="group" aria-label="When a message arrives">${seg('default','Default')}${seg('on','Start a turn')}${seg('off','Wait')}</span>
     <p class="small mut ag-wake-hint">${{default:'Uses the default from Settings.',on:'A message starts a turn at once, even when it is idle.',off:'Messages wait for its next prompt.'}[w]}</p>
