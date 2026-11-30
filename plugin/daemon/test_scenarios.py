@@ -599,6 +599,7 @@ class ScenarioTest(unittest.TestCase):
         loop = rig.agent("loop", space="acme")
         rig.user("POST", f"/api/sessions/{loop.sid}/config", {"nickname": "Connor", "role": "Owns the loop service."})
         agent = lead.peers()["Connor"]["agent"]
+        task = lead.send(to="Connor", kind="task", text="Fix the retry")["task"]
         wt = os.path.join(loop.cwd, ".claude", "worktrees", "fix-retry")
         os.makedirs(wt)
         loop.quit()
@@ -609,6 +610,9 @@ class ScenarioTest(unittest.TestCase):
         self.assertEqual(back.name, "Connor")
         self.assertEqual(back.config.get("role"), "Owns the loop service.")
         self.assertEqual(lead.peers()["Connor"]["agent"], agent)
+        # Its task, given in the folder, is still its own from the worktree.
+        code, out = back.call("POST", f"/api/tasks/{task}", {"status": "done", "note": "Fixed in the worktree."})
+        self.assertEqual(code, 200, out)
         # The agents that aren't running offer no Resume of a conversation another agent carries on.
         for a in rig.user("GET", "/api/snapshot")["peers"]["offline"]:
             self.assertNotIn("@", a.get("resume", ""))

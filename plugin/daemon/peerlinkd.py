@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.122"
+VERSION = "0.9.123"
 # A fingerprint of this file: an agent whose plugin ships different code at the same version replaces the daemon.
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
@@ -1683,13 +1683,13 @@ def task_owner(t):
     mine = agent_session(t.get("owner_agent") or agent_of.get(t["owner_id"]))
     if mine:
         return mine
-    named = [r for r in sessions.values() if is_live(r) and r.get("cwd") == t["owner_cwd"] and display_name(r) == t.get("owner")]
+    named = [r for r in sessions.values() if is_live(r) and same_place(r.get("cwd"), t["owner_cwd"]) and display_name(r) == t.get("owner")]
     return max(named, key=lambda r: r["last_seen"]) if named else successor(t["owner_cwd"])
 
 
 def owns_task(rec, t):
     """Whether this agent owns the task (see task_owner). Agents sharing a folder don't share each other's tasks."""
-    if not (t["owner_cwd"] and rec.get("cwd") == t["owner_cwd"]):
+    if not (t["owner_cwd"] and same_place(rec.get("cwd"), t["owner_cwd"])):
         return False
     owner = task_owner(t)
     if owner:
@@ -4881,6 +4881,12 @@ def claude_worktree_of(path, base):
     spell = lambda p: os.path.normcase(unicodedata.normalize("NFC", os.path.realpath(os.path.expanduser(p))))
     root = os.path.join(spell(base), ".claude", "worktrees") + os.sep
     return spell(path).startswith(root)
+
+
+def same_place(cwd, folder):
+    """Whether an agent in cwd works in folder: the folder itself, or one of Claude Code's own worktrees of it (or the
+    other way round), where its conversation goes and stays the same agent."""
+    return bool(cwd and folder) and (cwd == folder or claude_worktree_of(cwd, folder) or claude_worktree_of(folder, cwd))
 
 
 def moved_folder(rec, cwd):
