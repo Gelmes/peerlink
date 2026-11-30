@@ -591,6 +591,28 @@ class ScenarioTest(unittest.TestCase):
         loop.expect("Ship the retry fix")
         self.assertEqual(lead.peers()["loop"]["agent"], agent)
 
+    def test_a_conversation_resumed_inside_its_own_claude_worktree_is_still_the_same_agent(self):
+        """Claude Code's worktree tool moves a conversation into <folder>/.claude/worktrees/<name>; resumed, it comes
+        back there. It was split off as a new agent named after the worktree, and its nickname stayed behind."""
+        rig = self.rig()
+        lead = rig.agent("lead", space="acme")
+        loop = rig.agent("loop", space="acme")
+        rig.user("POST", f"/api/sessions/{loop.sid}/config", {"nickname": "Connor", "role": "Owns the loop service."})
+        agent = lead.peers()["Connor"]["agent"]
+        wt = os.path.join(loop.cwd, ".claude", "worktrees", "fix-retry")
+        os.makedirs(wt)
+        loop.quit()
+        back = Agent(rig, "fix-retry", wt)
+        back.sid = loop.sid
+        back.register()
+        rig.agents.append(back)
+        self.assertEqual(back.name, "Connor")
+        self.assertEqual(back.config.get("role"), "Owns the loop service.")
+        self.assertEqual(lead.peers()["Connor"]["agent"], agent)
+        # The agents that aren't running offer no Resume of a conversation another agent carries on.
+        for a in rig.user("GET", "/api/snapshot")["peers"]["offline"]:
+            self.assertNotIn("@", a.get("resume", ""))
+
     def test_a_session_resumed_in_another_folder_leaves_its_old_name_behind_across_a_daemon_restart(self):
         rig = self.rig()
         lead = rig.agent("lead", space="acme")

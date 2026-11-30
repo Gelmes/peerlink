@@ -1222,9 +1222,19 @@ def resume_command(sid, cwd, name):
 
 def offline_agents(limit=300):
     """Agents that aren't running now, newest first, for the web UI to list, resume and delete."""
-    out = [{"id": a["id"], "name": a.get("name") or folder_name(a.get("cwd", "")), "cwd": a.get("cwd", ""), "seen": a.get("seen", 0),
-            "resume": resume_command(a.get("sid", ""), a.get("cwd", ""), a.get("name") or folder_name(a.get("cwd", "")))}
-           for a in agents.values() if not agent_session(a["id"])]
+    out = []
+    for a in agents.values():
+        if agent_session(a["id"]):
+            continue
+        name = a.get("name") or folder_name(a.get("cwd", ""))
+        # An agent whose session moved away keeps it as <id>@<agent>, which isn't a conversation id. When another agent
+        # carries the conversation on, resuming it here would only start that one again: no Resume, but say which.
+        sid = str(a.get("sid") or "").split("@")[0]
+        now = agent_of.get(sid)
+        continued = agents.get(now) if now and now != a["id"] else None
+        out.append({"id": a["id"], "name": name, "cwd": a.get("cwd", ""), "seen": a.get("seen", 0),
+                    "resume": "" if continued else resume_command(sid, a.get("cwd", ""), name),
+                    **({"continued_as": continued.get("name") or folder_name(continued.get("cwd", ""))} if continued else {})})
     return sorted(out, key=lambda a: -a["seen"])[:limit]
 
 
@@ -4865,6 +4875,14 @@ def same_folder(a, b):
     return a == b or spell(a) == spell(b)
 
 
+def claude_worktree_of(path, base):
+    """Whether path is one of Claude Code's own worktrees of base (<base>/.claude/worktrees/<name>, made by its
+    worktree tool). A conversation that went into one, or came back out, is still the same agent."""
+    spell = lambda p: os.path.normcase(unicodedata.normalize("NFC", os.path.realpath(os.path.expanduser(p))))
+    root = os.path.join(spell(base), ".claude", "worktrees") + os.sep
+    return spell(path).startswith(root)
+
+
 def moved_folder(rec, cwd):
     """A session that comes back in another folder (a new process resuming its conversation there, not a shell cd,
     which the plugin never reports) is a new agent there: the agent it was keeps its settings, its queued messages and
@@ -4874,7 +4892,7 @@ def moved_folder(rec, cwd):
     if aid not in agents:
         aid = None
     was = rec.get("cwd") or (agents.get(aid) or {}).get("cwd")
-    if not cwd or not was or same_folder(was, cwd):
+    if not cwd or not was or same_folder(was, cwd) or claude_worktree_of(cwd, was) or claude_worktree_of(was, cwd):
         return False
     # With no agent to keep them for, its settings go; its queued messages wait under a key no session has, where
     # adopt() hands them to the next agent in the folder they were sent to.
