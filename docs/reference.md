@@ -250,7 +250,7 @@ An AI agent that isn't on this machine, any MCP client (Grok, another company's 
   peerlink agents list
   ```
 
-  A caller with the key may add and revoke clients and switch the channel. Where new clients land (`default_to`) and its port are set only from the web UI.
+  A caller with the key may add and revoke clients and switch the channel. The agent that receives new clients (`default_to`) and the channel's port are set only from the web UI.
 - **Registering.** With **Accept registrations** on (Setup › Channels › Outside agents in the web UI, off by default), a client can ask to connect by itself. It makes its own token and sends only the token's hash:
 
   ```

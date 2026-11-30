@@ -10,7 +10,7 @@ a change, since the page is read once at start.
 
 | File | Owner | What's in it |
 |---|---|---|
-| `index.html` | shell | The frame: top bar, banners, `<main>`, bottom tab bar, sheet and toast hosts |
+| `index.html` | shell | The frame: the bar (down the side from 1100px, along the top below that), banners, `<main>`, a phone's bottom tab bar, sheet and toast hosts |
 | `base.css` | shell | Tokens, the frame, shared components, the classes the moved page code still uses |
 | `shell.js` | shell | `window.PL`: data, router, rendering, edit protection, sheets, toasts, helpers |
 | `inbox.js` `inbox.css` | Inbox | `#inbox` |
@@ -174,11 +174,17 @@ Shared task pieces (`taskLog`, `byLive`, `isLive`, `TSTATE`, and the Cancel/Reop
 
 Colours are CSS variables with a light and a dark set (`prefers-color-scheme`, overridable with
 `<html data-theme="light|dark">`): `--bg` (page) `--surface` (cards, sheets, inputs) `--fg` `--fg2` `--mut` `--faint`
-`--line` `--hair` `--well`; the accent `--acc` (emerald-600, the one main action) `--acc-ink` (accent text, links)
+`--line` `--hair` `--well` `--hover` (a row or tab under the pointer) `--side` (the side bar); the accent `--acc` (emerald, the one main action; text on it is `--acc-fg`) `--acc-ink` (accent text, links)
 `--acc-tint` (soft fills, the active tab) `--focus`; status trios `--ok|warn|bad|info` (text) with `-bg`, `-ring` and
 `-solid`; `--solid`/`--solid-fg` (the default dark button). Radii `--r10 --r12 --r14 --r16 --r20` (small button, button
 and input, segmented control and toast, card, sheet), `--tap` (44px), `--ease` (the one easing curve), shadows
 `--shadow-sm|md|lg|xl`. Never hard-code a colour: dark mode comes from the tokens.
+The theme button in the bar keeps this browser's choice in `localStorage` (`peerlink.theme`) and sets `data-theme`.
+
+Sizes are tokens too, because a mouse gets denser controls than a finger: `--tap` (44px, 36px with a mouse), `--fs`
+(body text, 15px or 14px), `--fs-ctl` and `--fs-in` (buttons and fields), `--chip-h`, `--row-h`, and the switch's
+`--sw-w`/`--sw-h`. Use them instead of a fixed 44px or 15px. From 1100px `--bar-h` is 0 and `--side-w` is the side
+bar's width, so anything stuck under the bar keeps using `top:calc(var(--bar-h) + ...)`.
 
 | Class | Is |
 |---|---|

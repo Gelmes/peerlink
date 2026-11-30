@@ -2439,7 +2439,7 @@ def agents_api(rest, method, b, via="web"):
     if rest == [] and method == "PUT" and (b.get("approve") or b.get("dismiss")):
         code = str(b.get("approve") or b.get("dismiss")).strip().upper()
         if b.get("approve") and not ag.get("default_to"):
-            return 400, {"error": "say where new clients land first: pick an agent above"}
+            return 400, {"error": "pick the agent that receives new clients first, above"}
         with lock:
             req = next((p for p in live_pending() if p["code"] == code), None)
             if req:
@@ -2496,7 +2496,7 @@ def agents_api(rest, method, b, via="web"):
                 return 409, {"error": "that token belongs to another client"}
             route = next((r for r in discord["routes"] if r["channel_id"] == cid), None)
             if not route and not ag.get("default_to"):
-                return 400, {"error": "say where new clients land first: pick an agent's folder for the Agents channel in the web UI, under Channels"}
+                return 400, {"error": "pick the agent that receives new clients first: Setup, Channels, Outside agents in the web UI"}
             try:
                 rate = max(1, min(int(b.get("rate_per_min") or (clients.get(name) or {}).get("rate_per_min") or agentslink.POSTS_PER_MIN), 120))
             except (TypeError, ValueError):
