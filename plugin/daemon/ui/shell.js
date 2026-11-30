@@ -5,6 +5,8 @@
 // (one snapshot, pushed by /api/stream or polled), the router with detail URLs, the top bar and bottom tab bar, the
 // global banners, the jump box, edit protection (PL.paint), sheets, toasts and the yes/no dialog.
 const PL=window.PL={pages:{},state:null,route:{page:'',id:'',hash:''}};
+// This browser's theme, when one was picked with the top bar's button: set before anything is drawn. Without one, the system's.
+try{const t=localStorage.getItem('peerlink.theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}
 
 // ---- Small helpers ---------------------------------------------------------------------------------------------
 const $=s=>document.querySelector(s);
@@ -120,6 +122,9 @@ const ICONS={
   search:'<circle cx="11" cy="11" r="7.5"/><path d="m20.5 20.5-4.2-4.2"/>',
   more:'<circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/><circle cx="5" cy="12" r="1.2"/>',
   x:'<path d="M18 6 6 18M6 6l12 12"/>',
+  copy:'<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
+  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon:'<path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z"/>',
   chev:'<path d="m9 18 6-6-6-6"/>',
   back:'<path d="m15 18-6-6 6-6"/>',
   check:'<path d="M20 6 9 17l-5-5"/>',
@@ -615,10 +620,18 @@ document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLower
 
 // ---- The frame: tabs along the top, a tab bar at the bottom of a phone, the More sheet ----------------------------
 function buildFrame(){
-  $('#tabs').innerHTML=TABS.map(n=>`<a class="tab" href="#${n}" data-tab="${n}"><span data-tlabel="${n}">${TITLES[n]}</span><span class="count${n==='inbox'?' hot':''}" data-count="${n}"></span></a>`).join('');
+  // --ban-h: how tall the banners are now, for anything pinned to the window below them (the Agents chart's panel).
+  const bans=document.querySelector('.banners');if(bans&&window.ResizeObserver)new ResizeObserver(()=>document.documentElement.style.setProperty('--ban-h',bans.offsetHeight+'px')).observe(bans);
+  $('#tabs').innerHTML=TABS.map(n=>`<a class="tab" href="#${n}" data-tab="${n}">${PL.icon(n,18)}<span data-tlabel="${n}">${TITLES[n]}</span><span class="count${n==='inbox'?' hot':''}" data-count="${n}"></span></a>`).join('');
   $('#tabbar').innerHTML=TABS.slice(0,4).map(n=>`<a href="#${n}" data-tab="${n}"><i>${PL.icon(n,22)}<span class="count${n==='inbox'?' hot':''}" data-count="${n}"></span></i><span data-tlabel="${n}">${TITLES[n]}</span></a>`).join('')
     +`<button type="button" data-tab="more" data-more><i>${PL.icon('more',22)}</i>More</button>`;
-  $('#setupbtn').innerHTML=PL.icon('setup',20)+'<span class="count dot" data-count="setup"></span>';
+  $('#setupbtn').innerHTML=PL.icon('setup',18)+'<span class="bar-l">Setup</span><span class="count dot" data-count="setup"></span>';
+  // The theme button: the system's theme until it's pressed, then this browser's own choice.
+  const tb=$('#themebtn'),dark=()=>(document.documentElement.dataset.theme||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'))==='dark';
+  const drawTheme=()=>{tb.innerHTML=PL.icon(dark()?'sun':'moon',18);tb.title=dark()?'Light theme':'Dark theme';
+    document.querySelectorAll('meta[name=theme-color]').forEach(m=>m.setAttribute('content',dark()?'#0a0b0d':'#f6f7f9'))};
+  tb.addEventListener('click',()=>{const t=dark()?'light':'dark';document.documentElement.dataset.theme=t;try{localStorage.setItem('peerlink.theme',t)}catch(e){}drawTheme()});
+  matchMedia('(prefers-color-scheme:dark)').addEventListener?.('change',drawTheme);drawTheme();
   $('#jumpbtn').innerHTML=PL.icon('search',20);
   $('#nopage').innerHTML=PL.empty({icon:'alert',title:'No such page',text:'That link names a page this version doesn’t have.',action:{label:'Go to the Inbox',href:'#inbox'}});
   const q=$('#jumpq'),box=$('#jumplist');

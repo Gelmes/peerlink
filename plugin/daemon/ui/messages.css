@@ -5,7 +5,7 @@
 #page-messages .mx-head{display:flex;align-items:center;gap:8px;margin-bottom:16px}
 #page-messages .mx-head h1{flex:1;margin:0}
 #page-messages .mx{display:grid;grid-template-columns:minmax(300px,380px) minmax(0,1fr);height:calc(100dvh - var(--bar-h) - 124px);min-height:480px;
-  background:var(--surface);border:1px solid color-mix(in srgb,var(--line) 80%,transparent);border-radius:var(--r16);box-shadow:var(--shadow-sm);overflow:hidden}
+  background:var(--surface);border:1px solid var(--line);border-radius:var(--r16);box-shadow:var(--shadow-sm);overflow:hidden}
 #page-messages .mx-list{display:flex;flex-direction:column;min-height:0;min-width:0;border-right:1px solid var(--line)}
 #page-messages .mx-tools{display:flex;flex-direction:column;gap:10px;padding:12px;border-bottom:1px solid var(--hair)}
 #page-messages .mx-tools .chips{gap:6px}
@@ -19,11 +19,11 @@
   border-top:1px solid var(--hair);color:var(--fg);text-decoration:none;transition:background-color .15s var(--ease)}
 #page-messages .mxrows>.mxrow:first-child{border-top:0}
 #page-messages .mxrow.on{background:var(--acc-tint)}
-#page-messages .mxrow:active{background:var(--well)}
-@media (hover:hover){#page-messages .mxrow:not(.on):hover{background:var(--well)}}
+#page-messages .mxrow:active{background:var(--hover)}
+@media (hover:hover){#page-messages .mxrow:not(.on):hover{background:var(--hover)}}
 #page-messages .mxrow-av{padding-top:2px}
 #page-messages .mxrow-main{display:flex;flex-direction:column;gap:2px;min-width:0}
-#page-messages .mxrow-t{display:flex;align-items:center;gap:6px;min-width:0;font-size:15px;line-height:1.3;white-space:nowrap;overflow:hidden}
+#page-messages .mxrow-t{display:flex;align-items:center;gap:6px;min-width:0;font-size:var(--fs);line-height:1.3;white-space:nowrap;overflow:hidden}
 #page-messages .mxrow-t b{font-weight:600;overflow:hidden;text-overflow:ellipsis}
 #page-messages .mxrow-s{font-size:13px;line-height:1.4;color:var(--mut);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 #page-messages .mxrow-b{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
@@ -43,14 +43,14 @@
 #page-messages .mxth{display:flex;align-items:center;gap:12px;min-height:64px;padding:10px 16px;background:var(--surface);border-bottom:1px solid var(--line)}
 #page-messages .mxth-main{min-width:0;flex:1}
 #page-messages .mxth-t{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:16px;line-height:1.3}
-#page-messages .mxth-t b{font-weight:700}
+#page-messages .mxth-t b{font-weight:650}
 #page-messages .mxth-s{font-size:13px;color:var(--mut)}
 #page-messages .mx-back{margin-left:-10px;flex:none}
 #page-messages .mx-body{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:16px 20px}
 #page-messages #mxbody{display:flex;flex-direction:column;gap:12px}
 #page-messages #mxbody>.empty-state{margin:auto 0}
 #page-messages .mxb{align-self:flex-start;max-width:min(82%,680px);min-width:0;padding:10px 14px;border-radius:var(--r16);border-top-left-radius:6px;
-  background:var(--surface);border:1px solid color-mix(in srgb,var(--line) 80%,transparent);box-shadow:var(--shadow-sm);font-size:15px}
+  background:var(--surface);border:1px solid var(--line);box-shadow:var(--shadow-sm);font-size:var(--fs)}
 #page-messages .mxb.me{align-self:flex-end;background:var(--acc-tint);border-color:transparent;box-shadow:none;border-radius:var(--r16);border-top-right-radius:6px}
 #page-messages .mxb.right{align-self:flex-end;border-radius:var(--r16);border-top-right-radius:6px}
 #page-messages .mxb.hl{box-shadow:0 0 0 2px var(--focus-line)}
@@ -88,7 +88,7 @@
   #page-messages .mx-list{border:0}
   #page-messages .mx-tools{padding:0 0 12px;border:0}
   #page-messages .mx-scroll{overflow:visible}
-  #page-messages #mxrows>.mxrows,#page-messages #mxrows>.mx-foot{background:var(--surface);border:1px solid color-mix(in srgb,var(--line) 80%,transparent);box-shadow:var(--shadow-sm)}
+  #page-messages #mxrows>.mxrows,#page-messages #mxrows>.mx-foot{background:var(--surface);border:1px solid var(--line);box-shadow:var(--shadow-sm)}
   #page-messages #mxrows>.mxrows{border-radius:var(--r16);overflow:hidden}
   #page-messages #mxrows>.mx-foot{margin-top:12px;border-radius:var(--r16)}
   #page-messages .mx-thread{background:none}

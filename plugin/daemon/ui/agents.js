@@ -1,8 +1,8 @@
 // agents.js: the Agents page. Every live agent by space (a list, or the org chart) beside the selected agent's detail,
 // #agents/<name> (or <id> when two live agents share a name). From 900px the two sit side by side; below, they are two
 // screens and Back (a route change) goes from the detail to the list. The detail is one scroll, no tabs: header,
-// numbers, what it's doing, what it waits on you for, a message box, its tasks, its messages and its setup. Every edit
-// happens in a sheet. Everything here is inside one function, so no name leaks into the other pages' scripts.
+// what it's doing, numbers, what it waits on you for, a message box, its tasks, its messages and its details. Every edit
+// happens in a sheet, opened from the header's menu. Everything here is inside one function, so no name leaks into the other pages' scripts.
 (()=>{
 const AG={layout:pref('alayout','list')==='chart'?'chart':'list',off:pref('agoff','')==='1',mode:'message',shown:undefined,
   drafts:new Map(),answers:new Map(),moreClosed:new Set(),sheet:null,tsheet:null,listSel:''};
@@ -108,25 +108,34 @@ function headHtml(st,x){const items=itemsFor(st,x),blocked=blockedOf(st,x).lengt
     ${stat('Waiting on you',items.length,{cls:items.length?'warn':''})}</div>`;
   const owes=x.threads?.owes||[],waits=x.threads?.waiting||[],me=PL.me(st).toLowerCase();
   const withWho=n=>[me,'user','you'].includes(String(n).toLowerCase())?'you':PL.agentLink(n);
+  const stale=x.stale&&!x.remote;
   return `<div class="ag-dhead">${PL.avatar(x.name,48)}<div class="ag-dtitle"><h2 class="ag-name">${esc(x.name)}${x.remote?` <span class="ag-host">@${esc(x.host)}</span>`:''}</h2>
-      <div class="ag-meta"><span class="dot${x.busy?' busy':''}"></span>${stateText(x)} ${badges}</div></div>
-      ${x.remote?'':`<div class="ag-dacts"><button type="button" class="btn btn-out sm" data-agnewtask>${PL.icon('plus',18)}New task</button><button type="button" class="icon-btn" data-agmenu aria-label="More actions for ${esc(x.name)}">${PL.icon('more',22)}</button></div>`}</div>
-    <div class="ag-where"><span class="mono">${esc(tilde(x.cwd))}${x.branch?` · ⎇ ${esc(x.branch)}`:''}</span><button type="button" class="btn btn-ghost sm" data-agcopy="${esc(x.cwd)}">Copy</button></div>
-    ${x.remote?'':termHtml(x)}
-    <div class="ag-plugin small">Plugin ${esc(x.plugin||'older than 0.6.6')}${x.stale&&!x.remote?` · <span class="ag-warn">${x.reload_queued?`reload queued ${ago(x.reload_queued)} ago and not run yet: `:''}run /reload-plugins in this agent</span>`:''}</div>
+      <div class="ag-meta"><span class="dot${x.busy?' busy':''}"></span>${stateText(x)} ${badges}${stale?PL.badge('warn','reload needed'):''}</div></div>
+      <div class="ag-dacts">${x.remote?'':`<button type="button" class="btn btn-out sm" data-agnewtask>${PL.icon('plus',18)}New task</button><button type="button" class="icon-btn" data-agmenu aria-label="Settings and actions for ${esc(x.name)}" title="Settings and actions">${PL.icon('more',22)}</button>`}<a class="icon-btn ag-close" href="#agents" aria-label="Close ${esc(x.name)}" title="Close">${PL.icon('x',20)}</a></div></div>
+    <div class="ag-now${oldSummary(x)?' old':''}"><p>${x.summary?esc(x.summary):'<span class="mut">No summary yet.</span>'}</p>${x.summary_ts&&x.summary?`<div class="ag-now-ts small">Summary set ${ago(x.summary_ts)} ago${oldSummary(x)?', may be out of date':''}</div>`:''}</div>
     ${tiles}
-    <div class="ag-now${oldSummary(x)?' old':''}"><div class="label">Now${x.summary_ts&&x.summary?` · set ${ago(x.summary_ts)} ago${oldSummary(x)?', may be out of date':''}`:''}</div><p>${x.summary?esc(x.summary):'<span class="mut">No summary yet.</span>'}</p></div>
-    ${x.remote?`<div class="ag-facts"><span class="k">Role</span><span>${x.role?esc(x.role):'<span class="mut">none</span>'}</span>
-      <span class="k">Space</span><span>${esc(spaceName(x.space))} <span class="mut">· ${esc(spaceWhy(x))}</span>${(x.also||[]).length?` <span class="mut">· also in ${x.also.map(esc).join(', ')}</span>`:''}</span>
-      <span class="k">Lead</span><span>${roleLine(st,x)}</span></div>`:''}
-    ${others.length?`<div class="ag-also small"><span class="k">Also in this folder</span> ${others.map(o=>`${PL.agentLink(o.id,o.name)} <span class="mut">(${o.busy?'working':'idle'})</span>`).join(', ')}</div>`:''}
     ${owes.length||waits.length?`<div class="ag-threads">${PL.label('Open requests')}<div class="group">${owes.map(t=>`<div class="row"><span class="row-main"><span class="row-t small">Owes ${withWho(t.with)} a reply</span><span class="row-s">${PL.msgLink(t.id)}: ${esc(plain(t.text).slice(0,110))}</span></span></div>`).join('')}
       ${waits.map(t=>`<div class="row"><span class="row-main"><span class="row-t small">Waiting on ${withWho(t.with)}</span><span class="row-s">${PL.msgLink(t.id)}: ${esc(plain(t.text).slice(0,110))}</span></span></div>`).join('')}</div></div>`:''}
     ${x.remote?`<p class="ag-remote small mut">${PL.icon('alert',18)}This agent runs on another machine; change it there.</p>`:''}`}
 
-// Getting back to its terminal after the window closed: attach to the hc terminal it runs in, or resume its conversation.
-const termHtml=x=>{const row=(k,cmd,what,hint)=>cmd?`<div class="ag-cmd"><span class="k">${k}</span><code class="mono" title="${esc(hint)}">${esc(cmd)}</code><button type="button" class="btn btn-ghost sm" data-agcopy="${esc(cmd)}" data-agcopied="${esc(what)}">Copy</button></div>`:'';
-  return x.attach||x.resume?`<div class="ag-cmds small">${row('Attach',x.attach,'Attach command copied','Opens the hc terminal it runs in')}${row('Resume',x.resume,'Resume command copied','Once it has ended: starts its conversation again in a new terminal')}</div>`:''};
+// Where it runs and how it's set up, read-only: one row per fact, a copy button where there's something to paste.
+// Changing any of it is in the header's menu.
+function detailsHtml(st,x){
+  const copy=(text,what,label)=>`<button type="button" class="icon-btn ag-copy" data-agcopy="${esc(text)}" data-agcopied="${esc(what)}" aria-label="${esc(label)}" title="${esc(label)}">${PL.icon('copy',18)}</button>`;
+  const row=(k,v,btn='',hint='')=>`<div class="ag-drow"><span class="k">${k}</span><span class="v"${hint?` title="${esc(hint)}"`:''}>${v}</span>${btn}</div>`;
+  const cmd=(k,c,what,hint)=>c?row(k,`<code class="mono ag-1c">${esc(c)}</code>`,copy(c,what,`Copy the ${k.toLowerCase()} command`),hint+': '+c):'';
+  const others=st.peers.filter(y=>y.id!==x.id&&y.cwd===x.cwd&&y.space===x.space);
+  const also=(x.also||[]).length?` <span class="mut">· also in ${x.also.map(esc).join(', ')}</span>`:'';
+  return `<section class="ag-details">${PL.label('Details')}<div class="group">
+    ${row('Folder',`<span class="mono ag-path">${esc(tilde(x.cwd))}</span>${x.branch?`<span class="ag-branch small">⎇ ${esc(x.branch)}</span>`:''}`,copy(x.cwd,'Folder path copied','Copy the folder path'),x.cwd)}
+    ${x.remote?'':cmd('Attach',x.attach,'Attach command copied','Opens the hc terminal it runs in')}
+    ${x.remote?'':cmd('Resume',x.resume,'Resume command copied: paste it in a terminal','Once it has ended, starts its conversation again in a new terminal')}
+    ${row('Role',x.role?`<span class="ag-2l">${esc(x.role)}</span>`:`<span class="mut">${x.folder_role?'From its folder':'None set'}</span>`)}
+    ${row('Space',`${esc(spaceName(x.space))} <span class="mut">· ${esc(spaceWhy(x))}</span>${also}`)}
+    ${row('Lead',roleLine(st,x))}
+    ${others.length?row('Same folder',others.map(o=>`${PL.agentLink(o.id,o.name)} <span class="mut">(${o.busy?'working':'idle'})</span>`).join(', ')):''}
+    ${row('Plugin',`${esc(x.plugin||'older than 0.6.6')}${x.stale&&!x.remote?`<span class="ag-warn ag-reload">${x.reload_queued?`Reload queued ${ago(x.reload_queued)} ago and not run yet: `:''}run /reload-plugins in this agent</span>`:''}`)}
+  </div></section>`}
 
 // What waits on you, answered here: the Inbox's own card (PL.inboxCard) and answers.
 const waitHtml=(st,x)=>{const items=itemsFor(st,x);return items.length?`<div class="label ag-wait-l">Waiting on you · ${items.length}</div><div class="ag-waits">${items.map(i=>PL.inboxCard(i,{who:false})).join('')}</div>`:''};
@@ -157,19 +166,7 @@ function messagesHtml(st,x){const me=x.name.toLowerCase(),mine=st.messages.filte
       return `<a class="row ag-msg" href="#messages/${encodeURIComponent(m.id)}"><span class="ag-dir${out?' out':''}" aria-label="${out?'sent to':'from'}">${out?'→':'←'}</span><span class="row-main"><span class="row-t small">${esc(who(m,out))}${m.task?` · task ${esc(m.task)}`:''}</span><span class="row-s ag-1l">${esc(plain(m.text).slice(0,160))}</span></span><span class="row-v small">${ago(m.ts)}</span></a>`}).join('')}
     <a class="row ag-more" href="#messages/${encodeURIComponent(mine[0].id)}">Open in Messages<span class="chev">${PL.icon('chev',18)}</span></a></div>`:'<p class="small mut">No messages to or from it lately.</p>'}</section>`}
 const wakeText=w=>w===true?'starts a turn':w===false?'waits for the next prompt':'default';
-function setupHtml(st,x){const sc=cfg.sessions?.[x.id]||{};
-  const r=(key,icon,title,sub,value)=>PL.row({button:true,cls:'ag-setrow',attrs:`data-agset="${key}"`,icon,title,sub,value:value||'',chevron:true});
-  const also=(x.also||[]).length?x.also.map(esc).join(', '):'none',links=(x.links||[]).length?x.links.map(esc).join(', '):'none';
-  const led=st.leads[x.space],how={set:'you picked it',only:'the only agent in it'}[x.leads]||'';
-  const lead=x.leads?`leads it, ${how}`:led?`led by ${esc(led.name)}${led.live?'':' (offline)'}`:'';
-  const ctl=[`Message arrives: ${wakeText(sc.auto_wake)}`,x.muted?'muted':'not muted',x.auto_approve||cfg.auto_approve_all?'starts agents without asking':'asks before starting agents'].join(' · ');
-  return `<section class="ag-setup">${PL.label('Setup')}<div class="group">
-    ${r('name','agents','Name',sc.nickname?'You named it':'The name it picked',esc(x.name))}
-    ${r('role','rules','Role',x.role?`<span class="ag-2l">${esc(x.role)}</span>`:x.folder_role?'From its folder':'None set',x.role?'':'<span class="mut">none</span>')}
-    ${r('space','spaces','Space',`${[esc(spaceWhy(x)),lead].filter(Boolean).join(' · ')}<br>Also in: ${also} · Linked with: ${links}`,`${esc(spaceName(x.space))}${x.leads?' · lead':''}`)}
-    ${r('controls','controls','Controls',esc(ctl)+' · clear context, terminate','')}
-  </div></section>`}
-const restHtml=(st,x)=>x.remote?'':`<div class="ag-cols">${tasksHtml(st,x)}${messagesHtml(st,x)}</div>${setupHtml(st,x)}`;
+const restHtml=(st,x)=>`${x.remote?'':`<div class="ag-cols">${tasksHtml(st,x)}${messagesHtml(st,x)}</div>`}${detailsHtml(st,x)}`;
 
 // With nothing picked (from 900px): a short overview, and the agents that wait on you.
 function overviewHtml(st){const working=st.peers.filter(p=>p.busy).length;
@@ -270,9 +267,17 @@ function controlsSheet(x){const sc=cfg.sessions?.[x.id]||{},w=wakeVal(sc.auto_wa
       <div class="row ag-ctl"><span class="row-main"><span class="row-t">Clear its context</span><span class="row-s">Runs /clear once its current turn ends: a fresh conversation in the same folder, keeping its name, space and role. What it still owes peers is given back to it.</span></span><button type="button" class="btn btn-out sm" data-agclear>Clear</button></div>
       <div class="row ag-ctl"><span class="row-main"><span class="row-t">End this agent</span><span class="row-s">It finishes its current turn, then closes. If it's still running a minute later, it's stopped.</span></span><button type="button" class="btn btn-danger sm" data-agterm ${x.terminating?'disabled':''}>${x.terminating?'Ending…':'Terminate'}</button></div>
     </div>`})}
-function menuSheet(x){const r=(act,icon,title,cls='')=>PL.row({button:true,cls,attrs:`data-agmenuact="${act}"`,icon,title});
-  agSheet({title:x.name,body:`<div class="group">${r('name','agents','Rename')}${r('role','rules','Edit role')}${r('space','spaces','Move to another space')}${r('controls','controls','Controls')}${r('copy','check','Copy folder path')}</div>
-    <div class="group">${r('clear','alert','Clear context')}${r('term','x','Terminate','danger')}</div>`})}
+function menuSheet(x){const st=PL.state,sc=cfg.sessions?.[x.id]||{};
+  const r=(act,icon,title,sub='',cls='')=>PL.row({button:true,cls,attrs:`data-agmenuact="${act}"`,icon,title,sub,chevron:!cls&&act!=='clear'});
+  const led=st.leads[x.space],how={set:'you picked it',only:'the only agent in it'}[x.leads]||'';
+  const lead=x.leads?`leads it, ${how}`:led?`led by ${esc(led.name)}${led.live?'':' (offline)'}`:'';
+  const ctl=[`Message arrives: ${wakeText(sc.auto_wake)}`,x.muted?'muted':'not muted',x.auto_approve||cfg.auto_approve_all?'starts agents without asking':'asks before starting agents'].join(' · ');
+  agSheet({title:x.name,body:`${PL.label('Settings')}<div class="group">
+    ${r('name','agents','Name',`${esc(x.name)} · ${sc.nickname?'you named it':'the name it picked'}`)}
+    ${r('role','rules','Role',x.role?`<span class="ag-2l">${esc(x.role)}</span>`:x.folder_role?'From its folder':'None set')}
+    ${r('space','spaces','Space',[esc(spaceName(x.space))+(x.leads?' · lead':''),esc(spaceWhy(x)),lead].filter(Boolean).join(' · '))}
+    ${r('controls','controls','Controls',esc(ctl))}</div>
+    ${PL.label('Session')}<div class="group">${r('clear','alert','Clear context','A fresh conversation in the same folder')}${r('term','x','Terminate','It finishes its turn, then closes','danger')}</div>`})}
 // A task's sheet: what it is, its record, and the shell's task actions (Cancel or Reopen, hand it to another agent).
 // It repaints as the task changes.
 function taskSheetBody(t){if(!t)return PL.empty({icon:'tasks',title:'No such task',text:'It may have been cleared.'});
@@ -301,9 +306,7 @@ document.addEventListener('input',e=>{if(e.target.id==='agsearch')PL.render()});
 on('[data-agcopy]',async b=>{try{await navigator.clipboard.writeText(b.dataset.agcopy);PL.toast(b.dataset.agcopied||'Folder path copied')}catch{PL.toast("Couldn't copy: the browser said no",{kind:'bad'})}});
 on('[data-agnewtask]',()=>{setMode('task');$('#agd-compose textarea')?.focus()});
 on('[data-agmenu]',()=>{const x=cur();if(x)menuSheet(x)});
-on('[data-agset]',b=>{const x=cur();if(!x)return;({name:nameSheet,role:roleSheet,space:spaceSheet,controls:controlsSheet})[b.dataset.agset](x)});
 on('[data-agmenuact]',async b=>{const x=cur();if(!x)return;const a=b.dataset.agmenuact;
-  if(a==='copy'){AG.sheet?.close();try{await navigator.clipboard.writeText(x.cwd);PL.toast('Folder path copied')}catch{PL.toast("Couldn't copy: the browser said no",{kind:'bad'})}return}
   if(a==='clear'||a==='term'){AG.sheet?.close();return a==='clear'?clearCtx(x):terminate(x)}
   ({name:nameSheet,role:roleSheet,space:spaceSheet,controls:controlsSheet})[a](x)});
 function setMode(m){AG.mode=m;const f=$('#agd-compose form');if(!f)return;

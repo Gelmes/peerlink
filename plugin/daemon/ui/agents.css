@@ -10,7 +10,7 @@ body[data-page="agents"] main{max-width:1440px}
 #page-agents .ag-side,#page-agents .ag-main{min-width:0}
 #page-agents .ag-main{container-type:inline-size}
 #page-agents .ag-back{display:inline-flex;align-items:center;gap:2px;min-height:var(--tap);margin:-8px 0 4px -8px;padding:0 8px;color:var(--acc-ink);font-weight:600;text-decoration:none;border-radius:var(--r10)}
-#page-agents .ag-back:active{background:var(--well)}
+#page-agents .ag-back:active{background:var(--hover)}
 @media (max-width:899px){
   #page-agents .ag-wrap.has-sel .ag-side,#page-agents .ag-wrap:not(.has-sel) .ag-main{display:none}
   #page-agents:has(.ag-wrap.has-sel) .ag-top{display:none}}
@@ -20,10 +20,13 @@ body[data-page="agents"] main{max-width:1440px}
   /* The chart takes the whole width until an agent is picked */
   #page-agents .ag-wrap.chart:not(.has-sel){grid-template-columns:minmax(0,1fr)}#page-agents .ag-wrap.chart:not(.has-sel) .ag-main{display:none}
   #page-agents .ag-back{display:none}
-  #page-agents .ag-side,#page-agents .ag-wrap.chart .ag-main{position:sticky;top:calc(var(--bar-h) + 16px);max-height:calc(100dvh - var(--bar-h) - 32px);overflow:auto;overscroll-behavior:contain}
+  #page-agents .ag-side{position:sticky;top:calc(var(--bar-h) + 16px);max-height:calc(100dvh - var(--bar-h) - 32px);overflow:auto;overscroll-behavior:contain}
   #page-agents .ag-side{padding:0 6px 16px 2px;margin-left:-2px}
   #page-agents .ag-wrap.chart .ag-side{position:static;max-height:none;overflow:visible}
-  #page-agents .ag-wrap.chart .ag-main{padding:2px 4px 16px 2px}}
+  /* In the chart the detail is a panel of its own, pinned to the window: it scrolls by itself, whatever the page does */
+  #page-agents .ag-wrap.chart.has-sel .ag-main{position:fixed;z-index:5;top:calc(var(--bar-h) + var(--ban-h,0px) + 12px);right:12px;bottom:12px;width:440px;overflow:auto;overscroll-behavior:contain;
+    background:var(--surface);border:1px solid var(--line);border-radius:var(--r20);box-shadow:var(--shadow-md);padding:20px 20px 24px;scrollbar-gutter:stable}
+  #page-agents .ag-wrap.chart.has-sel .ag-close{display:grid}}
 
 /* ---- The list ------------------------------------------------------------------------------------------------------ */
 #page-agents .ag-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:2px 0 8px}
@@ -31,17 +34,17 @@ body[data-page="agents"] main{max-width:1440px}
 #page-agents .ag-tools input{flex:1 1 100%;min-width:0}
 @media (min-width:900px){#page-agents .ag-wrap.chart .ag-tools input{flex:0 1 320px}}
 #page-agents .ag-sec{margin-top:16px}
-#page-agents .ag-sec-h{font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);margin:0 0 4px calc(var(--lvl,0)*16px + 12px)}
+#page-agents .ag-sec-h{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:0 0 4px calc(var(--lvl,0)*16px + 12px)}
 #page-agents .ag-sec-h span{text-transform:none;letter-spacing:0;font-weight:400}
-#page-agents .ag-row{display:flex;align-items:center;gap:10px;min-height:60px;padding:8px 12px;margin-left:calc(var(--lvl,0)*16px);border-radius:var(--r14);color:var(--fg);text-decoration:none;
+#page-agents .ag-row{display:flex;align-items:center;gap:10px;min-height:54px;padding:7px 12px;margin-left:calc(var(--lvl,0)*16px);border-radius:var(--r14);color:var(--fg);text-decoration:none;
   transition:background-color .15s var(--ease)}
-#page-agents a.ag-row:active{background:var(--well)}
-@media (hover:hover){#page-agents a.ag-row:hover{background:var(--well)}}
-#page-agents .ag-row.sel{background:var(--acc-tint);box-shadow:inset 0 0 0 1px var(--focus)}
+#page-agents a.ag-row:active{background:var(--hover)}
+@media (hover:hover){#page-agents a.ag-row:hover{background:var(--hover)}}
+#page-agents .ag-row.sel{background:var(--surface);box-shadow:inset 0 0 0 1px var(--line),var(--shadow-sm)}
 #page-agents .ag-row .dot{margin:0}
 #page-agents .ag-dot-off{background:var(--faint)}
 #page-agents .ag-row-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
-#page-agents .ag-row-t{display:flex;align-items:center;gap:6px;min-width:0;font-weight:600;font-size:15px;line-height:1.3}
+#page-agents .ag-row-t{display:flex;align-items:center;gap:6px;min-width:0;font-weight:600;font-size:var(--fs);line-height:1.3}
 #page-agents .ag-nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 #page-agents .ag-host{font-weight:400;color:var(--mut);font-size:13px}
 #page-agents .ag-row-s{font-size:13px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -54,7 +57,7 @@ body[data-page="agents"] main{max-width:1440px}
 /* Left to right: a space's lead on the left, its agents stacked to the right; a space inside it branches right again,
    so the chart grows down; only a space nested three or four deep can still need a sideways scroll. */
 #page-agents .unit{display:flex;flex-direction:column;align-items:flex-start;border:1px dashed var(--line);border-radius:var(--r16);padding:10px 12px 12px;min-width:0;max-width:100%}
-#page-agents .unit-h{font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);margin-bottom:10px;white-space:nowrap}
+#page-agents .unit-h{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin-bottom:10px;white-space:nowrap}
 #page-agents .unit-b{display:flex;align-items:flex-start}
 #page-agents .orow{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start;min-width:0}
 #page-agents .orow.stack,#page-agents .under .orow{flex-direction:column;flex-wrap:nowrap;gap:8px}
@@ -62,7 +65,7 @@ body[data-page="agents"] main{max-width:1440px}
 #page-agents .ocol.sub{flex-direction:row;align-items:flex-start}
 #page-agents .down{width:14px;height:2px;margin-top:36px;background:var(--acc);flex:none}
 #page-agents .under{border-left:2px solid var(--acc);margin-left:14px;padding-left:14px;min-width:0}
-#page-agents .node{width:220px;min-height:144px;display:flex;flex-direction:column;background:var(--surface);color:var(--fg);border:1px solid color-mix(in srgb,var(--line) 80%,transparent);
+#page-agents .node{width:220px;min-height:144px;display:flex;flex-direction:column;background:var(--surface);color:var(--fg);border:1px solid var(--line);
   border-radius:var(--r14);box-shadow:var(--shadow-sm);padding:10px 12px;text-decoration:none;overflow:hidden;transition:border-color .15s var(--ease),box-shadow .15s var(--ease)}
 #page-agents a.node:active{transform:scale(.99)}
 @media (hover:hover){#page-agents a.node:hover{border-color:var(--faint);box-shadow:var(--shadow-md)}}
@@ -81,24 +84,22 @@ body[data-page="agents"] main{max-width:1440px}
   #page-agents .ocol>.down{display:none}#page-agents .ocol>.unit{margin:8px 0 0 14px;width:auto;border-left:2px solid var(--acc);border-style:none none none solid;border-radius:0;padding:4px 0 4px 12px}}
 
 /* ---- The detail ---------------------------------------------------------------------------------------------------- */
-#page-agents .ag-dhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-#page-agents .ag-dtitle{flex:1;min-width:180px}
-#page-agents .ag-name{margin:0;font-size:22px;font-weight:700;letter-spacing:-.02em;text-transform:none;color:var(--fg);line-height:1.25}
+#page-agents .ag-dhead{display:flex;align-items:flex-start;gap:12px}
+#page-agents .ag-dtitle{flex:1;min-width:0}#page-agents .ag-name{overflow-wrap:anywhere}
+#page-agents .ag-name{margin:0;font-size:22px;font-weight:650;letter-spacing:-.02em;text-transform:none;color:var(--fg);line-height:1.25}
 #page-agents .ag-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:14px;color:var(--fg2);margin-top:2px}#page-agents .ag-meta .dot{margin:0}
-#page-agents .ag-dacts{display:flex;gap:4px;align-items:center;margin-left:auto}
-#page-agents .ag-where{display:flex;align-items:center;gap:4px;margin-top:8px;color:var(--mut);min-width:0}#page-agents .ag-where .mono{min-width:0}
-#page-agents .ag-plugin{color:var(--mut)}
+#page-agents .ag-dacts{display:flex;gap:2px;align-items:center;margin-left:auto;flex:none}
+#page-agents .ag-close{display:none}
 #page-agents .ag-warn,#page-agents .ag-blocked{color:var(--warn)}#page-agents .ag-bad{color:var(--bad)}
 #page-agents .ag-stats{margin-top:16px}
 @container (min-width:520px){#page-agents .ag-stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
-#page-agents .ag-now{margin-top:20px}#page-agents .ag-now .label{margin:0 0 4px}#page-agents .ag-now p{margin:0;font-size:16px;line-height:1.55}
+#page-agents .ag-now{margin-top:16px}#page-agents .ag-now p{margin:0;font-size:15px;line-height:1.55}
+#page-agents .ag-now-ts{margin-top:4px;color:var(--mut)}
 #page-agents .ag-now.old p{color:var(--mut)}
-#page-agents .ag-facts{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;margin-top:16px;font-size:14px}#page-agents .ag-facts .k{color:var(--mut)}
-#page-agents .ag-also{margin-top:12px;color:var(--fg2)}#page-agents .ag-also .k{color:var(--mut);font-weight:600;margin-right:4px}
 #page-agents .ag-threads .label{margin-top:20px}
 #page-agents .ag-remote{display:flex;gap:8px;align-items:center;margin-top:16px}
 #page-agents #agd-wait:not(:empty){margin-top:24px}#page-agents #agd-wait .label{margin-top:0}
-#page-agents .ag-card,#page-agents .ag-setup{margin-top:24px}#page-agents .ag-card>.label:first-child,#page-agents .ag-setup>.label:first-child{margin-top:0}
+#page-agents .ag-card,#page-agents .ag-details{margin-top:24px}#page-agents .ag-card>.label:first-child,#page-agents .ag-details>.label:first-child{margin-top:0}
 #page-agents .ag-ov .ag-stats{margin-bottom:8px}#page-agents .ag-ov>p{margin-top:2px}
 
 /* What waits on you: the Inbox's card (.icard), tinted here since it's the agent's call on you */
@@ -107,7 +108,7 @@ body[data-page="agents"] main{max-width:1440px}
 #page-agents .ag-waits .icard{background:var(--warn-bg);border-color:var(--warn-ring);box-shadow:none}
 
 /* The message box */
-#page-agents .ag-compose{margin-top:20px;background:var(--surface);border:1px solid color-mix(in srgb,var(--line) 80%,transparent);border-radius:var(--r16);box-shadow:var(--shadow-sm);padding:8px 12px 12px;
+#page-agents .ag-compose{margin-top:20px;background:var(--surface);border:1px solid var(--line);border-radius:var(--r16);box-shadow:var(--shadow-sm);padding:8px 12px 12px;
   transition:border-color .15s var(--ease),box-shadow .15s var(--ease)}
 #page-agents .ag-compose:focus-within{border-color:var(--focus-line);box-shadow:0 0 0 3px var(--focus)}
 #page-agents .ag-compose textarea{border:0;box-shadow:none;background:transparent;padding:6px 2px;min-height:72px}
@@ -123,11 +124,20 @@ body[data-page="agents"] main{max-width:1440px}
 #page-agents .ag-blocked{display:block;margin-top:2px}
 #page-agents .ag-1l{white-space:nowrap}
 #page-agents .ag-2l{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-#page-agents .ag-dir{width:28px;height:28px;border-radius:999px;display:grid;place-items:center;background:var(--well);color:var(--mut);flex:none;font-weight:700}
+#page-agents .ag-dir{width:28px;height:28px;border-radius:999px;display:grid;place-items:center;background:var(--well);color:var(--mut);flex:none;font-weight:650}
 #page-agents .ag-dir.out{background:var(--acc-tint);color:var(--acc-ink)}
 #page-agents .ag-msg .row-v{color:var(--mut)}
-#page-agents .ag-setup{margin-bottom:24px}
-#page-agents .ag-setrow .row-v{max-width:45%}
+/* Details: a fact a row, the key in a fixed column, a copy button where there's something to paste */
+#page-agents .ag-details{margin-bottom:8px}
+#page-agents .ag-drow{display:flex;align-items:center;gap:12px;min-height:44px;padding:8px 10px 8px 14px;font-size:14px}
+#page-agents .ag-drow+.ag-drow{border-top:1px solid var(--hair)}
+#page-agents .ag-drow .k{flex:none;width:84px;color:var(--mut);font-size:13px}
+#page-agents .ag-drow .v{flex:1;min-width:0;overflow-wrap:anywhere;line-height:1.45}
+#page-agents .ag-path{display:block;font-size:13px}#page-agents .ag-branch{display:block;color:var(--mut);margin-top:1px}
+#page-agents .ag-1c{display:block;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--fg2)}
+#page-agents .ag-reload{display:block;font-size:13px;margin-top:1px}
+#page-agents .ag-copy{flex:none;width:32px;height:32px;min-height:0;border:1px solid var(--line);border-radius:var(--r10);background:var(--surface);color:var(--fg2)}
+#page-agents .ag-copy:hover{background:var(--hover);color:var(--fg);border-color:var(--chev)}
 
 /* ---- Shared by the detail and its sheets (which live outside the page, so scoped by the page in view) -------------- */
 body[data-page="agents"] .ag-more{color:var(--acc-ink);font-weight:600;font-size:14px;min-height:44px}
@@ -138,7 +148,3 @@ body[data-page="agents"] .ag-ctl .btn{flex:none}
 body[data-page="agents"] .ag-tsheet{display:flex;flex-direction:column;gap:10px}body[data-page="agents"] .ag-tsheet p{margin:0}
 body[data-page="agents"] .ag-tt{font-size:17px;line-height:1.35}
 body[data-page="agents"] .ag-help-list{margin:0;padding-left:20px;line-height:1.55;color:var(--fg2)}body[data-page="agents"] .ag-help-list li{margin:0 0 10px}
-#page-agents .ag-cmds{display:grid;gap:2px;margin-top:4px;color:var(--mut);min-width:0}
-#page-agents .ag-cmd{display:flex;align-items:center;gap:8px;min-width:0}
-#page-agents .ag-cmd .k{flex:none;width:52px}
-#page-agents .ag-cmd code{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

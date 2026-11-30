@@ -15,7 +15,7 @@
 #page-inbox .ib-list{display:flex;flex-direction:column;gap:12px}
 #page-inbox .ib-grp{display:flex;flex-direction:column;gap:12px}
 #page-inbox .ib-grp+.ib-grp{margin-top:12px}
-#page-inbox .ib-grp-h{display:flex;align-items:center;gap:10px;font-size:15px}
+#page-inbox .ib-grp-h{display:flex;align-items:center;gap:10px;font-size:var(--fs)}
 #page-inbox .ib-grp-h .icard-wait{margin-left:auto}
 body[data-page="inbox"] .ib-help-p{margin:0;color:var(--fg2);line-height:1.55}
 /* FYI and Earlier */
