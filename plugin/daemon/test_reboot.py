@@ -100,6 +100,15 @@ class TheQuestion(unittest.TestCase):
     def test_a_resume_starts_claude_with_resume_and_its_id_only(self):
         self.assertEqual(d.launch_args({"resume": "5ad5fb3d-280a", "model": "opus", "effort": "max"}), ["--resume", "5ad5fb3d-280a"])
 
+    def test_a_conversation_already_open_in_another_terminal_is_not_resumed_again(self):
+        # Opened by hand with claude --resume and still starting up: no session has checked in yet.
+        a = {"sid": SID, "cwd": HERE, "name": "web", "agent": "a9"}
+        how, why = d.resume_one(a, [f"node C:\\npm\\claude\\cli.js --resume {SID}"])
+        self.assertEqual(how, "skipped")
+        self.assertIn("already open", why)
+        # Another conversation's process doesn't count.
+        self.assertEqual(d.already_running(a, ["claude --resume 77adf96c-0000-4000-8000-000000000000", "claude"]), "")
+
     def test_the_question_names_each_agent_folder_and_session(self):
         ask = {"agents": [{"sid": "5ad5fb3d-1111", "cwd": "/x/web", "name": "web"}, {"sid": "77adf96c-2222", "cwd": "/x/api", "name": ""}]}
         text = d.ask_view(ask)

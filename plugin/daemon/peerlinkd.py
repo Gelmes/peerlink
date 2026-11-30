@@ -7290,25 +7290,47 @@ def resume_in_terminal(a):
     return f"in its herdr terminal {addr}", ""
 
 
-def already_running(a):
-    """The live session of an agent on the resume list that came back before the answer (you started it yourself, or
-    resumed its conversation by hand), or None. Resuming it again would run a second copy: an agent-2, or one
-    conversation in two terminals."""
+def claude_cmdlines():
+    """The command lines of the Claude Code processes running now, [] when they can't be listed."""
+    try:
+        if os.name == "nt":
+            ps = shutil.which("pwsh") or shutil.which("powershell")
+            if not ps:
+                return []
+            r = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command",
+                                "Get-CimInstance Win32_Process -Filter \"Name like 'claude%' or Name like 'node%'\" "
+                                "| ForEach-Object { $_.CommandLine }"], timeout=30, capture_output=True, text=True)
+        else:
+            r = subprocess.run(["ps", "-axww", "-o", "command="], timeout=10, capture_output=True, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [line for line in r.stdout.splitlines() if "claude" in line.lower()]
+
+
+def already_running(a, cmdlines=None):
+    """Where an agent on the resume list already runs, when it came back before the answer (you started it yourself,
+    or resumed its conversation by hand in another terminal), or "". Resuming it again would run a second copy: an
+    agent-2, or one conversation in two terminals. It runs when its conversation or its agent has a live session, or
+    when a Claude Code process was started on its conversation (claude --resume <id>) and hasn't registered yet."""
+    sid = a.get("sid") or ""
     with lock:
-        live = sessions.get(a.get("sid") or "")
-        if live and is_live(live):
-            return live
-        return agent_session(a.get("agent") or "")
+        live = sessions.get(sid)
+        live = live if live and is_live(live) else agent_session(a.get("agent") or "")
+        if live:
+            return f"already running as {display_name(live)}" + (f" in {live['terminal']}" if live.get("terminal") else "")
+    if sid and any(sid in line for line in (claude_cmdlines() if cmdlines is None else cmdlines)):
+        return "its conversation is already open in a Claude Code process that hasn't checked in yet"
+    return ""
 
 
-def resume_one(a):
+def resume_one(a, cmdlines=None):
     """Bring one agent back: in its own herdr terminal if that's waiting, else a new one (herdr, tmux, Terminal).
     ("skipped", why) when it is already running."""
     if not resumable(a) or not os.path.isdir(a.get("cwd") or ""):
         return "", "its session id or folder isn't usable"
-    running = already_running(a)
+    running = already_running(a, cmdlines)
     if running:
-        return "skipped", f"already running as {display_name(running)}"
+        return "skipped", running
     how, why = resume_in_terminal(a)
     if how:
         return how, ""
@@ -7319,9 +7341,10 @@ def resume_one(a):
 
 def resume_all(ask, gap_s=2):
     done, failed, skipped = [], [], []
+    cmdlines = claude_cmdlines()  # one listing for the whole list; agents this resumes are in their own terminals
     for a in ask["agents"]:
         try:
-            how, err = resume_one(a)
+            how, err = resume_one(a, cmdlines)
         except (OSError, subprocess.SubprocessError) as e:
             how, err = "", str(e)
         name = a.get("name") or a["sid"]
