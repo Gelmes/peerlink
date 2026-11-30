@@ -579,7 +579,16 @@ function banners(st){
   const stuck=st.peers.filter(x=>x.stale&&!x.remote&&(!x.reload_queued||Date.now()/1000-x.reload_queued>300));
   const key=stuck.map(x=>x.name).sort().join(','),bar=$('#stalebar');let gone='';try{gone=localStorage.getItem('pl.stale.dismissed')||''}catch(e){}
   bar.hidden=!stuck.length||gone===key;bar.dataset.key=key;
-  PL.paint(bar,!stuck.length?'':`${PL.icon('alert',18)}<span><b>${stuck.length} agent${stuck.length>1?'s':''} need${stuck.length>1?'':'s'} <span class="mono">/reload-plugins</span></b> for the newer peerlink plugin: ${stuck.map(x=>PL.agentLink(x.id)+(x.reload_queued?` <span class="mut">(reload waiting ${ago(x.reload_queued)})</span>`:'')).join(', ')}. Run it in ${stuck.length>1?'each':'it'}, or terminate it.</span><button class="btn btn-ghost sm" data-stalehide>Dismiss</button>`)}
+  PL.paint(bar,!stuck.length?'':`${PL.icon('alert',18)}<span><b>${stuck.length} agent${stuck.length>1?'s':''} need${stuck.length>1?'':'s'} <span class="mono">/reload-plugins</span></b> for the newer peerlink plugin: ${stuck.map(x=>PL.agentLink(x.id)+(x.reload_queued?` <span class="mut">(reload waiting ${ago(x.reload_queued)})</span>`:'')).join(', ')}. Reload now types it into ${stuck.length>1?'each idle one':'it when idle'}.</span><button class="btn btn-out sm" data-stalerun="${esc(stuck.map(x=>x.id).join(','))}">Reload now</button><button class="btn btn-ghost sm" data-stalehide>Dismiss</button>`)}
+// Reload now: the daemon types /reload-plugins into each of these agents' terminals while it's idle (herdr or tmux).
+document.addEventListener('click',async e=>{const b=e.target.closest('[data-stalerun]');if(!b)return;b.disabled=true;
+  try{const r=await post('/api/agents/reload',{ids:b.dataset.stalerun.split(',').filter(Boolean)});
+    if(r.error)throw new Error(r.error);
+    const sk=(r.skipped||[]).map(x=>`${x.name}: ${x.why}`);
+    PL.toast((r.sent?.length?`Reloading ${r.sent.join(', ')}.`:'No agent reloaded.')+(sk.length?` Not now: ${sk.join('; ')}`:''),{kind:sk.length&&!r.sent?.length?'bad':'ok',ms:sk.length?12000:5000});
+    refresh(true).catch(()=>{})}
+  catch(err){PL.toast(`Reload failed: ${err.message||err}`,{kind:'bad'})}
+  finally{b.disabled=false}});
 document.addEventListener('click',e=>{if(!e.target.closest('[data-stalehide]'))return;const bar=$('#stalebar');
   try{localStorage.setItem('pl.stale.dismissed',bar.dataset.key)}catch(e){}bar.hidden=true});
 document.addEventListener('click',e=>{if(e.target.closest('[data-limresume]'))post('/api/limit/resume',{}).then(()=>refresh(true))});

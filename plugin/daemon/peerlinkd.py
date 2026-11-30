@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.123"
+VERSION = "0.9.124"
 # A fingerprint of this file: an agent whose plugin ships different code at the same version replaces the daemon.
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
@@ -7347,6 +7347,51 @@ def already_running(a, cmdlines=None):
     return ""
 
 
+def type_into_terminal(term, text):
+    """Type text and Enter into an agent's terminal when it's idle: ("", "") when typed, else ("", why not).
+    hc refuses on its own to type over your unfinished draft or into an open dialog; tmux has no such guard, so
+    the caller only sends to an agent that isn't in a turn."""
+    addr = herdr_sync.hc_address(term)
+    if addr:
+        hc = find_hc()
+        if not hc:
+            return "", "herdr's hc isn't installed here"
+        env = {k: v for k, v in os.environ.items() if k not in ("HC_TERMINAL_ID", "HC_SCOPE")}
+        r = subprocess.run([hc, "send", "--if", "idle", addr, text], timeout=20, capture_output=True, text=True, env=env)
+        return ("", "") if r.returncode == 0 else ("", (r.stderr or r.stdout).strip()[:200] or f"hc exited with {r.returncode}")
+    m = re.match(r"tmux:(%\d+)", term or "")
+    if m:
+        tmux = shutil.which("tmux") or next((p for p in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux") if os.access(p, os.X_OK)), "")
+        if not tmux:
+            return "", "tmux isn't installed here"
+        r = subprocess.run([tmux, "send-keys", "-t", m.group(1), "-l", text], timeout=10, capture_output=True, text=True)
+        if r.returncode == 0:
+            r = subprocess.run([tmux, "send-keys", "-t", m.group(1), "Enter"], timeout=10, capture_output=True, text=True)
+        return ("", "") if r.returncode == 0 else ("", (r.stderr or "").strip()[:200] or "tmux refused")
+    return "", "its terminal isn't one peerlink can type into (herdr or tmux); run /reload-plugins in it"
+
+
+def reload_agents(ids=None):
+    """Run /reload-plugins in each agent on this machine whose plugin is older than this daemon (or in those of ids):
+    typed into its terminal, and only while it's idle. {"sent": [names], "skipped": [{"name", "why"}]}."""
+    with lock:
+        recs = [dict(r) for r in sessions.values() if is_live(r) and not r.get("remote") and r.get("plugin", "") != VERSION
+                and (ids is None or r["id"] in ids or r.get("agent") in ids)]
+    sent, skipped = [], []
+    for r in sorted(recs, key=lambda r: display_name(r).lower()):
+        name = display_name(r)
+        if r.get("busy"):
+            skipped.append({"name": name, "why": "in a turn; it reloads by itself when the turn ends"})
+            continue
+        try:
+            _, why = type_into_terminal(r.get("terminal") or "", "/reload-plugins")
+        except (OSError, subprocess.SubprocessError) as e:
+            why = str(e)[:200]
+        (skipped.append({"name": name, "why": why}) if why else sent.append(name))
+        log("reload", name, r["id"], "typed /reload-plugins" if not why else f"skipped: {why}")
+    return {"sent": sent, "skipped": skipped}
+
+
 def resume_one(a, cmdlines=None):
     """Bring one agent back: in its own herdr terminal if that's waiting, else a new one (herdr, tmux, Terminal).
     ("skipped", why) when it is already running."""
@@ -9747,6 +9792,12 @@ class Handler(BaseHTTPRequestHandler):
             b = self.body()
             code, out = set_lead(rest[1], str(b.get("cwd") or ""), str(b.get("id") or ""))
             return self.reply(code, out)
+        if rest == ["agents", "reload"] and method == "POST":
+            # It types into agents' terminals, so only you start it, from the web UI.
+            if not browser or self.key_ok():
+                return self.reply(403, {"error": "reloading agents is started from the web UI"})
+            ids = self.body().get("ids")
+            return self.reply(200, reload_agents(ids if isinstance(ids, list) else None))
         if rest == ["folders", "space"] and method == "POST":
             if not browser or self.key_ok():
                 return self.reply(403, {"error": "a folder's space is set in the web UI"})

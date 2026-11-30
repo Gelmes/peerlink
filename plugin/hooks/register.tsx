@@ -6,7 +6,7 @@ const REPLY_HINT = '(Reply with send_message, reply_to the id, only if a reply i
 
 const DAEMON = 'http://127.0.0.1:7899'
 // The daemon this plugin ships; an older one running is replaced.
-const DAEMON_VERSION = '0.9.123'
+const DAEMON_VERSION = '0.9.124'
 // Recent work in this folder (Claude Code's own titles, commits) counts this far back.
 const HISTORY_DAYS = 14
 
@@ -258,13 +258,20 @@ async function peerlinkHome($: EngineInterface) {
 // The peerlink version Claude Code has installed for this plugin, from its install record; '' when unknown
 // (a --plugin-dir checkout has none).
 async function installedVersion($: EngineInterface) {
+  let recorded = ''
   try {
     const record = JSON.parse(String(await $.fs.read(`${await userHome($)}/.claude/plugins/installed_plugins.json`)))
     const entry = Object.entries(record.plugins ?? record).find(([k]) => k.startsWith('peerlink@'))?.[1] as any
-    return String((Array.isArray(entry) ? entry[0] : entry)?.version ?? '')
-  } catch {
-    return ''
-  }
+    recorded = String((Array.isArray(entry) ? entry[0] : entry)?.version ?? '')
+  } catch {}
+  // A plugin loaded from a folder you work in (a directory marketplace, a clone) is updated there, while Claude Code's
+  // record keeps the version it first installed: the folder's own plugin.json says what /reload-plugins would load.
+  // An install from a marketplace sits in a folder per version, where this is the running version and changes nothing.
+  let onDisk = ''
+  try {
+    onDisk = String(JSON.parse(String(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`))).version ?? '')
+  } catch {}
+  return recorded && onDisk ? (isOlder(recorded, onDisk) ? onDisk : recorded) : recorded || onDisk
 }
 
 // When a newer peerlink is installed, the agent reloads itself: no one has to run /reload-plugins in every
