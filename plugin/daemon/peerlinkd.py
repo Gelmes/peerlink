@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.124"
+VERSION = "0.9.125"
 # A fingerprint of this file: an agent whose plugin ships different code at the same version replaces the daemon.
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
@@ -7348,16 +7348,22 @@ def already_running(a, cmdlines=None):
 
 
 def type_into_terminal(term, text):
-    """Type text and Enter into an agent's terminal when it's idle: ("", "") when typed, else ("", why not).
-    hc refuses on its own to type over your unfinished draft or into an open dialog; tmux has no such guard, so
-    the caller only sends to an agent that isn't in a turn."""
+    """Type text and Enter into an agent's terminal when it's waiting for a prompt: ("", "") when typed, else ("", why
+    not). hc send refuses on its own to type over your unfinished draft or into an open dialog; tmux has no such guard,
+    so the caller only sends to an agent that isn't in a turn."""
     addr = herdr_sync.hc_address(term)
     if addr:
         hc = find_hc()
         if not hc:
             return "", "herdr's hc isn't installed here"
+        info = hc_terminal(addr)
+        status = info.get("status") or {}
+        state = status.get("state") if isinstance(status, dict) else status
+        # herdr says "done" for a turn that ended and "idle" for one never started: both wait for a prompt.
+        if info.get("state") != "live" or state not in ("idle", "done"):
+            return "", f"its herdr terminal {addr} is {state or info.get('state') or 'gone'}, not waiting for a prompt"
         env = {k: v for k, v in os.environ.items() if k not in ("HC_TERMINAL_ID", "HC_SCOPE")}
-        r = subprocess.run([hc, "send", "--if", "idle", addr, text], timeout=20, capture_output=True, text=True, env=env)
+        r = subprocess.run([hc, "send", addr, text], timeout=20, capture_output=True, text=True, env=env)
         return ("", "") if r.returncode == 0 else ("", (r.stderr or r.stdout).strip()[:200] or f"hc exited with {r.returncode}")
     m = re.match(r"tmux:(%\d+)", term or "")
     if m:
