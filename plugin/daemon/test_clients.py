@@ -412,13 +412,74 @@ class StepUpTest(OwnerRig):
         # Your browser is never asked: you signed it in on screen.
         self.assertEqual(rig.call("PUT", "/api/config", {"auto_approve_all": True}, user=True)[0], 200)
 
-    def test_an_app_without_owner_stays_on_its_own_routes(self):
+    def paired_at(self, rig, name, scopes):
+        out = self.register(name, scopes)
+        rig.call("POST", "/api/inbox", {"kind": "approval", "id": out["id"], "action": "approve"}, user=True)
+        self.assertEqual(self.status(out["token"], "active")["scopes"], scopes)
+        return out["token"]
+
+    def test_each_scope_reaches_the_main_routes_at_its_level_and_no_higher(self):
         rig = self.rig_answering("yes")
-        token = ClientTest.pair(self, "phone")
-        code, out = self.main("GET", "/api/config", token)
+        alex = rig.agent("alex")
+        read = self.paired_at(rig, "viewer", ["read"])
+        talk = self.paired_at(rig, "chat", ["read", "converse"])
+        run = self.paired_at(rig, "phone", ["read", "converse", "manage"])
+        self.assertEqual((self.app("GET", "/me", read)[1]["api"], rig.call("GET", "/api/health")[1]["api"]), (1, 1))
+        for token in (read, talk, run):
+            for path in ("/api/snapshot", "/api/inbox", "/api/feed", "/api/tasks", "/api/schedules"):
+                code, out = self.main("GET", path, token)
+                self.assertEqual(code, 200, (path, out))
+        # One level up is refused, and the refusal names the scope it needs.
+        code, out = self.main("POST", "/api/web/send", read, {"to": alex.sid, "text": "hi"})
         self.assertEqual(code, 403, out)
-        self.assertEqual(self.main("POST", "/api/key/rotate", token)[0], 403)
-        self.assertEqual(self.main("GET", "/api/config", "plc_nope")[0], 403)
+        self.assertIn("converse", out["error"])
+        self.assertEqual(self.main("POST", "/api/web/send", talk, {"to": alex.sid, "text": "hi"})[0], 200)
+        self.assertEqual(self.main("POST", "/api/feed/read", talk, {"ids": []})[0], 200)
+        code, out = self.main("POST", "/api/sessions/%s/clear" % alex.sid, talk)
+        self.assertEqual(code, 403, out)
+        self.assertIn("manage", out["error"])
+        self.assertEqual(self.main("POST", "/api/sessions/%s/clear" % alex.sid, run)[0], 200)
+        self.assertEqual(self.main("POST", "/api/sessions/%s/config" % alex.sid, run, {"nickname": "al"})[0], 200)
+        # Auto-approve stays an owner's, on the same route.
+        self.assertEqual(self.main("POST", "/api/sessions/%s/config" % alex.sid, run, {"auto_approve": True})[0], 403)
+        # A schedule, but not its gate: that's a command run as you.
+        sched = {"folder": alex.cwd, "prompt": "check in", "at": "in 1d"}
+        self.assertEqual(self.main("POST", "/api/schedules", talk, sched)[0], 403)
+        code, out = self.main("POST", "/api/schedules", run, sched)
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.main("POST", "/api/schedules", run, {**sched, "gate": "true"})[0], 403)
+        # Owner routes, and every route that would take the app for an agent holding the key, stay shut below owner.
+        for method, path, body in (("GET", "/api/config", None), ("PUT", "/api/config", {"inbox_enabled": True}),
+                                   ("POST", "/api/key/rotate", None), ("GET", "/api/clients", None),
+                                   ("POST", "/api/agents/x/delete", None), ("POST", "/api/rules", {"text": "x"}),
+                                   ("POST", "/api/sessions", {"id": "s-fake", "cwd": "/tmp"}),
+                                   ("POST", "/api/messages", {"from": alex.sid, "to": alex.sid, "text": "x"}),
+                                   ("POST", "/api/spawns", {"cwd": "/tmp"}), ("POST", "/api/restart", None),
+                                   ("POST", "/api/shutdown", {"version": "99.0.0"}), ("POST", "/api/discord/setup", {"token": "x"})):
+            code, out = self.main(method, path, run, body)
+            self.assertEqual(code, 403, (method, path, out))
+        self.assertEqual(rig.call("GET", "/api/health")[0], 200)
+        refused = [e for e in self.audit() if e.get("client") == "phone" and e.get("code") == 403]
+        self.assertIn("POST shutdown", [e["call"] for e in refused])
+
+    def test_below_owner_an_app_neither_sees_nor_answers_a_pairing(self):
+        rig = self.rig_answering("yes")
+        run = self.paired_at(rig, "phone", ["read", "converse", "manage"])
+        other = self.register("other", ["read"])
+        items = self.main("GET", "/api/inbox", run)[1]["items"]
+        self.assertNotIn(other["id"], [i["id"] for i in items])
+        for path in ("/api/inbox", "/api/decide"):
+            body = {"kind": "approval", "id": other["id"], "action": "approve", "approve": True}
+            self.assertEqual(self.main("POST", path, run, body)[0], 403)
+        self.assertEqual(self.app("GET", "/me", other["token"])[1]["status"], "pending")
+
+    def test_an_app_switched_off_is_shut_out_of_the_main_routes_too(self):
+        rig = self.rig_answering("yes")
+        run = self.paired_at(rig, "phone", ["read"])
+        self.assertEqual(self.main("GET", "/api/inbox", run)[0], 200)
+        rig.call("PUT", "/api/clients/phone", {"enabled": False})
+        self.assertEqual(self.main("GET", "/api/inbox", run)[0], 403)
+        self.assertEqual(self.main("GET", "/api/inbox", "plc_nope")[0], 403)
 
 
 if __name__ == "__main__":

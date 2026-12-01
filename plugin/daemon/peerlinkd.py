@@ -49,7 +49,10 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.131"
+VERSION = "0.9.132"
+# The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
+# that breaks it. Adding routes or fields doesn't raise it.
+API_VERSION = 1
 # A fingerprint of this file: an agent whose plugin ships different code at the same version replaces the daemon.
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
@@ -4821,6 +4824,41 @@ def client_scope(method, rest, b):
     return None
 
 
+def app_scope(method, rest, b):
+    """The scope a paired app needs for one call to the main /api/* routes (docs/design-client-scopes.md, step 4);
+    None for a call only an owner app makes. A route that isn't listed is never reached below owner: there the handler
+    would take the app for an agent holding the key."""
+    one = len(rest) == 2
+    if method == "GET":
+        if rest in (["snapshot"], ["stream"], ["status"], ["roster"], ["peers"], ["inbox"], ["feed"], ["decide"],
+                    ["tasks"], ["jira"], ["schedules"], ["spawns"], ["rules"], ["conversation"], ["messages"], ["issues"]) \
+                or (one and rest[0] in ("tasks", "approvals")) \
+                or (len(rest) == 3 and rest[0] == "sessions" and rest[2] == "threads"):
+            return "read"
+        return None
+    if method not in ("POST", "PUT"):
+        return None
+    if rest in (["inbox"], ["decide"]):
+        if rest == ["decide"] or b.get("kind") == "approval":
+            # An answer to what waits on you runs your agents; a pairing says who acts for you.
+            return "owner" if re.match(r"^pc\d+$", str(b.get("id") or "")) else "manage"
+        return "converse"
+    if rest in (["web", "send"], ["feed", "read"]) or (one and rest[0] == "tasks") \
+            or (len(rest) == 3 and rest[0] == "tasks" and rest[2] == "note") \
+            or (len(rest) == 3 and rest[0] == "approvals" and rest[2] == "revoke"):
+        return "converse"
+    # A schedule's gate is a command run as you, so setting one is an owner's.
+    if (rest[:1] == ["schedules"] and b.get("gate")) or (len(rest) == 3 and rest[0] == "schedules" and rest[2] == "gate"):
+        return None
+    if rest in (["schedules"], ["limit", "resume"], ["agents", "reload"], ["folders", "space"]) \
+            or (one and rest[0] == "schedules") \
+            or (len(rest) == 3 and rest[0] == "schedules" and rest[2] in ("enable", "run", "cancel")) \
+            or (len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("clear", "terminate", "config")) \
+            or (len(rest) == 3 and rest[0] == "spaces" and rest[2] == "lead"):
+        return "manage"
+    return None
+
+
 def rig_folder(cwd):
     """Whether `cwd` is in a test rig's work folder (rig.py), seen from a daemon that isn't a test's own."""
     if SCRATCH_HOME or not cwd:
@@ -9405,9 +9443,10 @@ class Handler(BaseHTTPRequestHandler):
                 cls.stream_cache.update(at=time.time(), body=json.dumps(snap))
             return cls.stream_cache["body"]
 
-    def stream(self, browser):
+    def stream(self, browser, app_token=None):
         """Server-sent events: a fresh snapshot whenever what the page shows changes (checked each second), and a
-        comment every 15 s so proxies keep the connection. Ends when the browser leaves or is signed out."""
+        comment every 15 s so proxies keep the connection. Ends when the browser leaves or is signed out, or the paired
+        app (app_token) is unpaired or switched off."""
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -9419,6 +9458,10 @@ class Handler(BaseHTTPRequestHandler):
                     with lock:
                         if not (web_sessions.get(browser, 0) > time.time()):
                             return
+                if app_token:
+                    _, rec = paired[0].who(app_token)
+                    if rec is None or rec.get("pending") or not rec.get("enabled", True):
+                        return
                 body = self.stream_body()
                 if body != last:
                     self.wfile.write(f"data: {body}\n\n".encode())
@@ -9450,7 +9493,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, {"error": "unknown token: pair first with POST /api/client/register"})
         status = "pending" if rec.get("pending") else "active" if rec.get("enabled", True) else "off"
         if rest == ["me"] and method == "GET":
-            return self.reply(200, {"name": name, "status": status, "host": HOSTNAME, "version": VERSION,
+            return self.reply(200, {"name": name, "status": status, "host": HOSTNAME, "version": VERSION, "api": API_VERSION,
                                     "scopes": rec["scopes"] if status == "pending" else reg.scopes_of(rec),
                                     **({"code": rec["code"]} if status == "pending" else {})})
         if status == "pending":
@@ -9609,22 +9652,21 @@ class Handler(BaseHTTPRequestHandler):
         # A page on another site that rebinds its DNS to 127.0.0.1 still sends its own Host.
         return host_allowed(self.headers.get("Host", ""))
 
-    def owner_app(self):
-        """(name, None) for a request with a paired owner app's bearer token; (name, why) when its token is known but
-        it isn't an owner, switched on and approved; None without a bearer token."""
+    def paired_app(self):
+        """(name, scopes, None) for a request with an approved, switched-on paired app's bearer token; (name, (), why)
+        when its token is known but it isn't; None without a bearer token."""
         auth = self.headers.get("Authorization", "")
         token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
         if not token or not paired[0]:
             return None
         name, rec = paired[0].who(token)
         if rec is None:
-            return ("", "unknown token: pair first with POST /api/client/register")
+            return ("", (), "unknown token: pair first with POST /api/client/register")
         if rec.get("pending") or not rec.get("enabled", True):
-            return (name, "this app isn't approved or is switched off")
-        if "owner" not in paired[0].scopes_of(rec):
-            return (name, "only an owner app calls these routes; use /api/client/* (docs/reference.md, Paired apps)")
+            return (name, (), "this app isn't approved or is switched off")
         paired[0].used(name)
-        return (name, None)
+        self._app_token = token
+        return (name, clientlink.grant(paired[0].scopes_of(rec)), None)
 
     def web_session(self):
         for part in self.headers.get("Cookie", "").split(";"):
@@ -9671,7 +9713,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {"error": "bad host"})
 
         if rest == ["health"]:
-            return self.reply(200, {"ok": True, "version": VERSION, "code": CODE, "pid": os.getpid(), "host": HOSTNAME})
+            return self.reply(200, {"ok": True, "version": VERSION, "api": API_VERSION, "code": CODE, "pid": os.getpid(), "host": HOSTNAME})
         # The icons an installed web UI (Dock, home screen, Chrome's Install) shows: fetched without the sign-in cookie.
         if method == "GET" and url.path == "/manifest.webmanifest":
             return self.reply(200, MANIFEST, "application/manifest+json")
@@ -9690,11 +9732,20 @@ class Handler(BaseHTTPRequestHandler):
         if rest and rest[0] == "client" and self.is_local() and not self.via_remote:
             return self.client_route(method, rest[1:], q)
 
-        # A paired app you made owner calls the web UI's own routes with its token, as your browser does
-        # (docs/design-client-scopes.md); apps without owner use /api/client/*. The riskiest writes ask on screen.
-        app = self.owner_app() if self.is_local() and not self.via_remote and not self.key_ok() else None
-        if app and app[1]:
-            return self.reply(403, {"error": app[1]})
+        # A paired app calls the web UI's own routes with its token, as your browser does, each call at its scope
+        # (docs/design-client-scopes.md, step 4); /api/client/* stays as an alias. An owner app reaches every route,
+        # and its riskiest writes ask on screen; below owner, only the routes app_scope lists.
+        app = self.paired_app() if self.is_local() and not self.via_remote and not self.key_ok() else None
+        if app and app[2]:
+            return self.reply(403, {"error": app[2]})
+        app_grant = app[1] if app else frozenset()
+        if app and "owner" not in app_grant and rest is not None:
+            need = app_scope(method, rest, self.body() if method in ("POST", "PUT") else {})
+            if need not in app_grant:
+                call = f"{method} {'/'.join(rest)}"
+                paired[0].audit(client=app[0], call=call, code=403)
+                why = f"this app needs the {need} scope for that" if need else "only an owner app makes that call"
+                return self.reply(403, {"error": f"{why}; it has {', '.join(s for s in clientlink.SCOPES if s in app_grant) or 'none'}"})
         app = app and app[0]
         browser = self.is_local() and self.web_session() and not app
         if self.is_local() and not self.via_remote and not (self.key_ok() or browser or app):
@@ -9715,7 +9766,7 @@ class Handler(BaseHTTPRequestHandler):
                 paired[0].audit(client=app, call=f"{method} {'/'.join(rest)}")
         # What this caller may do as you (docs/design-client-scopes.md): your browser is the owner; the key is an
         # agent's, which acts as itself and holds none of your scopes, even beside a browser's cookie.
-        grant = clientlink.OWNER if (browser or app) and not self.key_ok() else frozenset()
+        grant = frozenset() if self.key_ok() else clientlink.OWNER if browser else app_grant
         has = grant.__contains__
 
         if method == "GET" and url.path in ("/", "/index.html"):
@@ -9761,7 +9812,7 @@ class Handler(BaseHTTPRequestHandler):
         if rest == ["snapshot"] and method == "GET":
             return self.reply(200, snapshot())
         if rest == ["stream"] and method == "GET":
-            return self.stream(browser)
+            return self.stream(browser, getattr(self, "_app_token", None) if app else None)
 
         if rest == ["status"] and method == "GET":
             with lock:
@@ -10219,15 +10270,17 @@ class Handler(BaseHTTPRequestHandler):
             # Only you, in the browser: it goes out in your name.
             if not has("converse"):
                 return self.reply(403, {"error": "messages from you are sent from the web UI"})
-            code, out = web_send(self.body())
+            code, out = web_send(self.body(), **({"via": app} if app else {}))
             return self.reply(code, out)
         if rest == ["inbox"] and method == "GET":
-            return self.reply(200, {"items": inbox_items(), "user": USER_NAME, "enabled": inbox_on()})
+            # A paired app below owner doesn't see pairing requests: who acts for you is an owner's to say.
+            items = inbox_items() if has("owner") or not app else client_inbox()
+            return self.reply(200, {"items": items, "user": USER_NAME, "enabled": inbox_on()})
         if rest == ["inbox"] and method == "POST":
             # Only you, in the browser: an agent holding the key must not close your tasks or answer for you.
             if not has("converse"):
                 return self.reply(403, {"error": "the Inbox is answered from the web UI or Discord"})
-            code, out = inbox_act(self.body())
+            code, out = inbox_act(self.body(), client=app or None)
             return self.reply(code, out)
         if rest == ["feed"] and method == "GET":
             # Every message to you, with whether it needs an answer: the Inbox's FYI and Earlier lists.
