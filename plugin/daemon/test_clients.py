@@ -295,8 +295,8 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.app("GET", "/me", token)[1]["scopes"], ["read", "converse", "manage"])
 
 
-class OwnerPairingTest(unittest.TestCase):
-    """Owner is granted only with a yes on this machine's screen (the rig's canned answer stands in for you)."""
+class OwnerRig(unittest.TestCase):
+    """A rig whose on-screen questions get a canned answer, standing in for you."""
 
     def rig_answering(self, answer):
         rig = Rig(env={"PEERLINK_TEST_ANSWER": answer})
@@ -319,6 +319,11 @@ class OwnerPairingTest(unittest.TestCase):
         code, out = self.app("POST", "/register", body={"name": name, "scopes": scopes})
         self.assertEqual(code, 200, out)
         return out
+
+
+
+class OwnerPairingTest(OwnerRig):
+    """Owner is granted only with a yes on this machine's screen."""
 
     def test_owner_takes_effect_only_after_allow_on_screen(self):
         rig = self.rig_answering("no")
@@ -352,6 +357,68 @@ class OwnerPairingTest(unittest.TestCase):
         code, r = self.app("POST", "/inbox", gui["token"], {"kind": "approval", "id": other["id"], "action": "approve"})
         self.assertEqual(code, 202, r)
         self.assertEqual(self.status(other["token"], "active")["status"], "active")
+
+
+class StepUpTest(OwnerRig):
+    """A paired owner app calls the web UI's own routes; its riskiest writes ask on this machine's screen first."""
+
+    def main(self, method, path, token, body=None):
+        h = {"Host": f"127.0.0.1:{self.rig.port}", "Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+        req = urllib.request.Request(f"http://127.0.0.1:{self.rig.port}{path}", method=method, headers=h,
+                                     data=None if body is None else json.dumps(body).encode())
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read() or b"{}")
+
+    def owner_app(self):
+        rig = self.rig_answering("yes")
+        gui = self.register("gui", ["owner"])
+        rig.call("POST", "/api/inbox", {"kind": "approval", "id": gui["id"], "action": "approve"}, user=True)
+        self.assertEqual(self.status(gui["token"], "active")["status"], "active")
+        return rig, gui["token"]
+
+    def key_file(self):
+        with open(os.path.join(self.rig.home, "key")) as f:
+            return f.read().strip()
+
+    def test_a_yes_on_screen_lets_an_owner_app_through(self):
+        rig, token = self.owner_app()
+        code, out = self.main("PUT", "/api/config", token, {"auto_approve_all": True})
+        self.assertEqual(code, 200, out)
+        self.assertTrue(self.main("GET", "/api/config", token)[1]["auto_approve_all"])
+        old = self.key_file()
+        self.assertEqual(self.main("POST", "/api/key/rotate", token)[0], 200)
+        self.assertNotEqual(self.key_file(), old)
+        self.assertIn("yes", [e.get("step_up") for e in self.audit()])
+
+    audit = ClientTest.audit
+
+    def test_a_no_on_screen_stops_the_riskiest_writes_and_nothing_else(self):
+        rig, token = self.owner_app()
+        rig.env["PEERLINK_TEST_ANSWER"] = "no"
+        rig.crash()
+        old = self.key_file()
+        code, out = self.main("POST", "/api/key/rotate", token)
+        self.assertEqual((code, out.get("step_up")), (403, True), out)
+        self.assertEqual(self.key_file(), old)
+        self.assertEqual(self.main("PUT", "/api/config", token, {"auto_approve_all": True})[0], 403)
+        self.assertEqual(self.main("POST", "/api/discord/setup", token, {"token": "x"})[0], 403)
+        self.assertFalse(self.main("GET", "/api/config", token)[1]["auto_approve_all"])
+        # Taking away, and an owner's ordinary writes, never ask.
+        self.assertEqual(self.main("PUT", "/api/config", token, {"auto_approve_all": False})[0], 200)
+        self.assertEqual(self.main("PUT", "/api/config", token, {"inbox_enabled": True})[0], 200)
+        # Your browser is never asked: you signed it in on screen.
+        self.assertEqual(rig.call("PUT", "/api/config", {"auto_approve_all": True}, user=True)[0], 200)
+
+    def test_an_app_without_owner_stays_on_its_own_routes(self):
+        rig = self.rig_answering("yes")
+        token = ClientTest.pair(self, "phone")
+        code, out = self.main("GET", "/api/config", token)
+        self.assertEqual(code, 403, out)
+        self.assertEqual(self.main("POST", "/api/key/rotate", token)[0], 403)
+        self.assertEqual(self.main("GET", "/api/config", "plc_nope")[0], 403)
 
 
 if __name__ == "__main__":

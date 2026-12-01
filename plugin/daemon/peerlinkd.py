@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.130"
+VERSION = "0.9.131"
 # A fingerprint of this file: an agent whose plugin ships different code at the same version replaces the daemon.
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
@@ -9582,6 +9582,12 @@ class Handler(BaseHTTPRequestHandler):
             return
 
     def body(self):
+        if getattr(self, "_body", None) is not None:
+            return self._body
+        self._body = self._read_body()
+        return self._body
+
+    def _read_body(self):
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -9602,6 +9608,23 @@ class Handler(BaseHTTPRequestHandler):
     def host_ok(self):
         # A page on another site that rebinds its DNS to 127.0.0.1 still sends its own Host.
         return host_allowed(self.headers.get("Host", ""))
+
+    def owner_app(self):
+        """(name, None) for a request with a paired owner app's bearer token; (name, why) when its token is known but
+        it isn't an owner, switched on and approved; None without a bearer token."""
+        auth = self.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+        if not token or not paired[0]:
+            return None
+        name, rec = paired[0].who(token)
+        if rec is None:
+            return ("", "unknown token: pair first with POST /api/client/register")
+        if rec.get("pending") or not rec.get("enabled", True):
+            return (name, "this app isn't approved or is switched off")
+        if "owner" not in paired[0].scopes_of(rec):
+            return (name, "only an owner app calls these routes; use /api/client/* (docs/reference.md, Paired apps)")
+        paired[0].used(name)
+        return (name, None)
 
     def web_session(self):
         for part in self.headers.get("Cookie", "").split(";"):
@@ -9628,6 +9651,7 @@ class Handler(BaseHTTPRequestHandler):
         return bool(origin) and origin == f"http://{self.headers.get('Host', '')}"
 
     def route(self, method):
+        self._body = None  # a kept-alive connection reuses this handler for its next request
         url = urlparse(self.path)
         parts = [p for p in url.path.split("/") if p]
         q = parse_qs(url.query)
@@ -9666,16 +9690,32 @@ class Handler(BaseHTTPRequestHandler):
         if rest and rest[0] == "client" and self.is_local() and not self.via_remote:
             return self.client_route(method, rest[1:], q)
 
-        browser = self.is_local() and self.web_session()
-        if self.is_local() and not self.via_remote and not (self.key_ok() or browser):
+        # A paired app you made owner calls the web UI's own routes with its token, as your browser does
+        # (docs/design-client-scopes.md); apps without owner use /api/client/*. The riskiest writes ask on screen.
+        app = self.owner_app() if self.is_local() and not self.via_remote and not self.key_ok() else None
+        if app and app[1]:
+            return self.reply(403, {"error": app[1]})
+        app = app and app[0]
+        browser = self.is_local() and self.web_session() and not app
+        if self.is_local() and not self.via_remote and not (self.key_ok() or browser or app):
             if method == "GET" and url.path in ("/", "/index.html"):
                 return self.page(401, "Sign in", "Open the web UI with <code>/peerlink web</code> in Claude Code, or <code>peerlink web</code> in a shell. Each link works once.")
             return self.reply(401, {"error": "missing or wrong key"})
         if browser and method != "GET" and not self.same_origin():
             return self.reply(403, {"error": "cross-origin request refused"})
+        if app and method != "GET":
+            ask = step_up_question(method, rest or [], self.body(), app)
+            if ask:
+                yes, why = confirm_on_screen(ask, "Allow")
+                log("asked on screen:", ask.split("\n")[0], "->", "yes" if yes else why)
+                paired[0].audit(client=app, call=f"{method} {'/'.join(rest or [])}", step_up="yes" if yes else "no")
+                if not yes:
+                    return self.reply(403, {"error": f"not allowed on this machine's screen ({why})", "step_up": True})
+            elif rest:
+                paired[0].audit(client=app, call=f"{method} {'/'.join(rest)}")
         # What this caller may do as you (docs/design-client-scopes.md): your browser is the owner; the key is an
         # agent's, which acts as itself and holds none of your scopes, even beside a browser's cookie.
-        grant = clientlink.OWNER if browser and not self.key_ok() else frozenset()
+        grant = clientlink.OWNER if (browser or app) and not self.key_ok() else frozenset()
         has = grant.__contains__
 
         if method == "GET" and url.path in ("/", "/index.html"):
@@ -10659,6 +10699,33 @@ def confirm_on_screen(question, ok):
         return yes, "" if yes else "turned down on screen"
     finally:
         _asking.release()
+
+
+CHANNEL_ROUTES = ("discord", "telegram", "slack", "teams", "agentchannel")
+
+
+def step_up_question(method, rest, b, app):
+    """The on-screen question for a paired owner app's riskiest writes (docs/design-client-scopes.md, step-up), or
+    None. Taking something away never asks. Your browser is never asked: you signed it in on screen."""
+    who = f"The app \"{app}\""
+    if rest == ["key", "rotate"]:
+        return f"{who} asks to rotate peerlink's key. Every browser is signed out.\n\nAllow it?"
+    if rest == ["config"] and method in ("PUT", "POST"):
+        on = b.get("auto_approve_all") is True and not config.get("auto_approve_all")
+        added = sorted(set(b.get("auto_approve_folders") or []) - set(config.get("auto_approve_folders") or [])) \
+            if isinstance(b.get("auto_approve_folders"), list) else []
+        if on:
+            return f"{who} asks to auto-approve every agent's requests.\n\nAllow it?"
+        if added:
+            return f"{who} asks to auto-approve the requests of agents in {', '.join(map(str, added))[:300]}.\n\nAllow it?"
+    if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "config" and b.get("auto_approve") is True:
+        with lock:
+            rec = sessions.get(rest[1]) or {}
+        return f"{who} asks to auto-approve the requests of {display_name(rec) if rec else rest[1]}" \
+               f"{' in ' + rec['cwd'] if rec.get('cwd') else ''}.\n\nAllow it?"
+    if rest and rest[0] in CHANNEL_ROUTES and method in ("POST", "PUT"):
+        return f"{who} asks to change your {rest[0]} chat channel setup ({'/'.join(rest[1:]) or rest[0]}).\n\nAllow it?"
+    return None
 
 
 def ask_then(question, ok, do):
