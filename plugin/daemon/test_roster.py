@@ -94,6 +94,14 @@ class Roster(unittest.TestCase):
         self.assertEqual([x["pid"] for x in rows["rex"]["duplicates"]], [700])  # not the hc run that started it
         self.assertEqual([t["terminal"] for t in out["other_terminals"]], ["t14"])
 
+    def test_a_session_with_no_pid_on_record_is_not_its_own_duplicate(self):
+        d.sessions["s1"] = {"id": "s1", "name": "george", "cwd": "/x", "terminal": "hc:t3b@9", "last_seen": time.time()}
+        out = self.run_roster([], {}, [(900, 1, "claude.exe --resume s1")])
+        self.assertEqual(out["agents"][0]["duplicates"], [])
+        d.roster_cache.update(at=0.0, out=None)
+        out = self.run_roster([], {}, [(900, 1, "claude.exe --resume s1"), (901, 1, "claude.exe --resume s1")])
+        self.assertEqual([x["pid"] for x in out["agents"][0]["duplicates"]], [901])
+
 
 class RigFolders(unittest.TestCase):
     def test_the_live_daemon_refuses_a_rig_agent_and_a_test_daemon_does_not(self):

@@ -7462,8 +7462,10 @@ def roster(max_age_s=5):
         addr = herdr_sync.hc_address(r.get("terminal") or "")
         own = by_addr.get(addr) or {}
         seen_in = viewers.get(addr, [])
-        dups = [{"pid": pid, "why": "another Claude Code process opened on its conversation"}
-                for pid, _, cmd in procs if r["id"] in cmd and is_claude_cmd(cmd) and str(pid) != str(r.get("pid") or "")]
+        mine = [pid for pid, _, cmd in procs if r["id"] in cmd and is_claude_cmd(cmd)]
+        # With no pid on record yet (restored after a daemon restart), one process on its conversation is its own.
+        others_open = [p for p in mine if str(p) != str(r["pid"])] if r.get("pid") else mine[1:]
+        dups = [{"pid": p, "why": "another Claude Code process opened on its conversation"} for p in others_open]
         rows.append({"agent": r.get("agent") or agent_of.get(r["id"]) or "", "name": r["_name"], "space": r["_space"],
                      "sid": r["id"], "pid": r.get("pid") or None, "cwd": r.get("cwd", ""), "busy": bool(r.get("busy")),
                      "terminal": addr, "place": own.get("where") or (seen_in[0]["place"] if seen_in else ""),
@@ -9800,6 +9802,8 @@ class Handler(BaseHTTPRequestHandler):
                 if duplicate_of(rec, b.get("pid")):
                     return self.reply(409, {"error": "this conversation is already open in another process",
                                             "duplicate": {"name": display_name(rec), "where": where_of(rec), "pid": rec.get("pid")}})
+                if b.get("pid") and not rec.get("pid"):  # restored after a daemon restart without its process
+                    rec["pid"] = b["pid"]
                 rec["last_seen"] = time.time()
                 if "busy" in b:
                     if rec.get("busy") and not b["busy"]:
