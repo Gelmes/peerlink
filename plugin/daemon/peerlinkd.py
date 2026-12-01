@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.128"
+VERSION = "0.9.129"
 # A fingerprint of this file: an agent whose plugin ships different code at the same version replaces the daemon.
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
@@ -4776,6 +4776,24 @@ def running_elsewhere(other, rec):
     return bool(rec.get("pid")) and bool(other.get("pid")) and str(rec["pid"]) != str(other["pid"])
 
 
+def client_scope(method, rest, b):
+    """The scope a paired app needs for one /api/client/* call, None for a call there is none of."""
+    if method == "GET":
+        return "read" if rest in (["inbox"], ["messages"], ["peers"], ["roster"], ["spaces"], ["tasks"], ["snapshot"], ["stream"]) \
+            or (len(rest) == 2 and rest[0] == "tasks") else None
+    if method != "POST":
+        return None
+    if rest == ["inbox"]:
+        return "manage" if b.get("kind") == "approval" else "converse"
+    if rest == ["send"] or (len(rest) == 3 and rest[0] == "messages" and rest[2] in ("read", "dismiss")) \
+            or (len(rest) == 3 and rest[0] == "tasks" and rest[2] == "note"):
+        return "converse"
+    if (len(rest) == 3 and rest[0] == "agents" and rest[2] in ("config", "space", "clear")) \
+            or (len(rest) == 3 and rest[0] == "spaces" and rest[2] == "lead"):
+        return "manage"
+    return None
+
+
 def rig_folder(cwd):
     """Whether `cwd` is in a test rig's work folder (rig.py), seen from a daemon that isn't a test's own."""
     if SCRATCH_HOME or not cwd:
@@ -5933,8 +5951,16 @@ def user_answered(asked, answer, who):
         return
     question = task_title_of(asked.get("text", ""))[:300]
     task_log(t, who, "decision", f"{question}\n→ {answer}")
-    task_fan_out(t, f"Decision from {who} on task {t['id']} ({t['title']}), asked by {asked.get('from_name') or 'an agent'}:\n> {question}\n{answer}",
-                 skip={asked.get("from", "")})
+    text = f"Decision from {who} on task {t['id']} ({t['title']}), asked by {asked.get('from_name') or 'an agent'}:\n> {question}\n{answer}"
+    told = task_fan_out(t, text, skip={asked.get("from", "")})
+    # The agent that asked for the task waits on it too (an approval its lead asked you for): it hears the answer
+    # straight away, not only when the owner closes the task.
+    req = t.get("requester") or {}
+    if req.get("cwd") and not req.get("discord") and req.get("id") != asked.get("from"):
+        asker = continuation(req.get("id") or "", req.get("name") or "", req.get("cwd") or "")
+        if not asker or (asker["id"] != asked.get("from") and display_name(asker) not in told):
+            msg = task_message(t, req["cwd"], text, reply_to=t.get("msg"), prefer=asker)
+            msg["wake"] = True
     save_tasks()
 
 
@@ -9402,12 +9428,21 @@ class Handler(BaseHTTPRequestHandler):
         if status == "off":
             return self.reply(403, {"error": "this app is switched off in the peerlink web UI (Setup, Controls)", "status": status})
         reg.used(name)
+        has = clientlink.grant(reg.scopes_of(rec)).__contains__
 
         def wrote(out, call):
             reg.audit(client=name, call=call, code=out[0])
             return self.reply(*out)
 
+        # Each call needs its scope (docs/design-client-scopes.md); an answer to an approval waiting in the Inbox runs
+        # your agents, so it needs manage, more than answering a question.
         b = self.body() if method in ("POST", "PUT") else {}
+        need = client_scope(method, rest, b)
+        if need is None:
+            return self.reply(404, {"error": "not found"})
+        if not has(need):
+            reg.audit(client=name, call=f"{method} {'/'.join(rest)}", code=403)
+            return self.reply(403, {"error": f"this app needs the {need} scope for that; it has {', '.join(reg.scopes_of(rec)) or 'none'}"})
         if rest == ["inbox"] and method == "GET":
             return self.reply(200, {"items": client_inbox(), "user": USER_NAME})
         if rest == ["inbox"] and method == "POST":
@@ -9608,6 +9643,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, {"error": "missing or wrong key"})
         if browser and method != "GET" and not self.same_origin():
             return self.reply(403, {"error": "cross-origin request refused"})
+        # What this caller may do as you (docs/design-client-scopes.md): your browser is the owner; the key is an
+        # agent's, which acts as itself and holds none of your scopes, even beside a browser's cookie.
+        grant = clientlink.OWNER if browser and not self.key_ok() else frozenset()
+        has = grant.__contains__
 
         if method == "GET" and url.path in ("/", "/index.html"):
             return self.reply(200, UI_HTML, "text/html; charset=utf-8", {"Content-Security-Policy": UI_CSP})
@@ -9632,7 +9671,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"ok": True})
 
         if rest == ["key", "rotate"] and method == "POST":
-            if not (browser and not self.key_ok()):
+            if not has("owner"):
                 return self.reply(*ask_then("Rotate peerlink's key? Every browser is signed out.", "Rotate", lambda: (rotate_key(), log("key rotated"))))
             rotate_key()
             log("key rotated")
@@ -9640,12 +9679,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if rest == ["herdr", "install-mods"] and method == "POST":
             # Only you, in the browser: it copies code that herdr-app runs.
-            if not browser or self.key_ok():
+            if not has("owner"):
                 return self.reply(403, {"error": "Install herdr mods works only from the web UI in your browser"})
             return self.reply(*install_herdr_mods(self.body().get("source")))
         if rest == ["clean"] and method == "POST":
             # Only you, in the browser: no agent wipes the record of what other agents did.
-            if not browser or self.key_ok():
+            if not has("owner"):
                 return self.reply(403, {"error": "Start clean works only from the web UI in your browser"})
             return self.reply(*start_clean(self.body().get("parts")))
 
@@ -9678,10 +9717,10 @@ class Handler(BaseHTTPRequestHandler):
                 checked = {k: config_value(k, v) for k, v in self.body().items() if k in DEFAULT_CONFIG}
                 # Only you, in the browser: no agent lets itself start agents without asking.
                 mine = [k for k in checked if k in BROWSER_ONLY_SETTINGS and checked[k][0] != config.get(k)]
-                if (not browser or self.key_ok()) and mine:
+                if not has("owner") and mine:
                     return self.reply(403, {"error": f"{', '.join(mine)} is set only from the web UI, by your user (like auto-approve, the worker cap and the night guard)"})
                 # An agent may close more spaces to herdr joins, never open one.
-                if (not browser or self.key_ok()) and "herdr_join_never" in checked and isinstance(checked["herdr_join_never"][0], str) \
+                if not has("owner") and "herdr_join_never" in checked and isinstance(checked["herdr_join_never"][0], str) \
                         and not join_never(checked["herdr_join_never"][0]) >= join_never(config.get("herdr_join_never")):
                     return self.reply(403, {"error": "only the web UI takes a space off herdr_join_never"})
                 bad = [why for _, why in checked.values() if why]
@@ -9924,7 +9963,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "config" and method == "POST":
             # One agent's settings, merged here: a page or plugin holding an old copy of every agent's
             # settings must not overwrite changes made since.
-            return self.reply(*set_agent_config(rest[1], self.body(), auto_approve_ok=browser and not self.key_ok()))
+            return self.reply(*set_agent_config(rest[1], self.body(), auto_approve_ok=has("owner")))
 
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("space", "space-file") and method == "POST":
             with lock:
@@ -9978,7 +10017,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"schedules": [sched_view(c) for c in sorted(schedules.values(), key=lambda c: -c["created"])]})
         if rest == ["schedules"] and method == "POST":
             b = self.body()
-            if browser and not self.key_ok():
+            if has("manage"):
                 code, out = create_schedule(b)
             else:
                 with lock:
@@ -9989,13 +10028,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(code, out)
         # Only you edit a schedule, from the web UI: an agent cancels its own and asks for a new one.
         if len(rest) == 2 and rest[0] == "schedules" and method == "POST":
-            if not browser:
+            if not has("manage"):
                 return self.reply(403, {"error": "only your user edits a schedule, from the web UI; cancel it and ask for a new one"})
             return self.reply(*edit_schedule(rest[1], self.body()))
         # An agent sets or clears the gate on a schedule it may cancel; a new gate waits for your approval.
         if len(rest) == 3 and rest[0] == "schedules" and rest[2] == "gate" and method == "POST":
             b = self.body()
-            if browser and not self.key_ok():
+            if has("manage"):
                 return self.reply(*edit_schedule(rest[1], {"gate": b.get("gate", "")}))
             with lock:
                 by = sessions.get(str(b.get("by") or ""))
@@ -10004,16 +10043,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(*set_gate(rest[1], b.get("gate", ""), by))
         # Only you turn a schedule back on: an agent asks for a new one.
         if len(rest) == 3 and rest[0] == "schedules" and rest[2] == "enable" and method == "POST":
-            if not browser:
+            if not has("manage"):
                 return self.reply(403, {"error": "only your user turns a schedule back on, from the web UI; ask for a new one with schedule"})
             return self.reply(*enable_schedule(rest[1]))
         # Only you run a schedule out of turn, from the web UI: an agent's own run comes at its time.
         if len(rest) == 3 and rest[0] == "schedules" and rest[2] == "run" and method == "POST":
-            if not browser or self.key_ok():
+            if not has("manage"):
                 return self.reply(403, {"error": "only your user runs a schedule now, from the web UI"})
             return self.reply(*run_schedule_now(rest[1]))
         if len(rest) == 3 and rest[0] == "schedules" and rest[2] == "cancel" and method == "POST":
-            if browser and not self.key_ok():
+            if has("manage"):
                 code, out = cancel_schedule(rest[1])
             else:
                 asker = str(self.body().get("by") or "")
@@ -10040,59 +10079,59 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(code, out)
         if rest == ["limit", "resume"] and method == "POST":
             # Only you, in the browser; an agent lifts it by getting a turn through.
-            if not browser or self.key_ok():
+            if not has("manage"):
                 return self.reply(403, {"error": "the usage limit is resumed from the web UI or Discord"})
             code, out = lift_limit("resumed in the web UI")
             return self.reply(code, out)
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "clear" and method == "POST":
             # Only you, in the browser: no agent wipes another's context.
-            if not browser or self.key_ok():
+            if not has("manage"):
                 return self.reply(403, {"error": "an agent's context is cleared from the web UI"})
             code, out = clear_context(rest[1], "the web UI")
             return self.reply(code, out)
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "terminate" and method == "POST":
             # Only you, in the browser: no agent ends another.
-            if not browser or self.key_ok():
+            if not has("manage"):
                 return self.reply(403, {"error": "agents are ended from the web UI or Discord"})
             code, out = terminate(rest[1], "the web UI")
             return self.reply(code, out)
         if len(rest) == 3 and rest[0] == "spaces" and rest[2] == "lead" and method == "POST":
             # Only you, in the browser: no agent or bot makes itself, or another, a lead.
-            if not browser or self.key_ok():
+            if not has("manage"):
                 return self.reply(403, {"error": "a space's lead is set in the web UI"})
             b = self.body()
             code, out = set_lead(rest[1], str(b.get("cwd") or ""), str(b.get("id") or ""))
             return self.reply(code, out)
         if rest == ["agents", "reload"] and method == "POST":
             # It types into agents' terminals, so only you start it, from the web UI.
-            if not browser or self.key_ok():
+            if not has("manage"):
                 return self.reply(403, {"error": "reloading agents is started from the web UI"})
             ids = self.body().get("ids")
             return self.reply(200, reload_agents(ids if isinstance(ids, list) else None))
         if rest == ["folders", "space"] and method == "POST":
-            if not browser or self.key_ok():
+            if not has("manage"):
                 return self.reply(403, {"error": "a folder's space is set in the web UI"})
             b = self.body()
             # With an agent's id, that agent alone; without, the folder (agents opened there later, and any not placed).
             code, out = set_agent_space(str(b["id"]), b.get("space")) if b.get("id") else set_folder_space(str(b.get("cwd") or ""), b.get("space"))
             return self.reply(code, out)
         if len(rest) == 3 and rest[0] == "spaces" and rest[2] == "delete" and method == "POST":
-            if not browser or self.key_ok():
+            if not has("owner"):
                 return self.reply(403, {"error": "a space is deleted in the web UI"})
             return self.reply(*delete_space(rest[1]))
         if len(rest) == 3 and rest[0] == "agents" and rest[2] == "delete" and method == "POST":
             # Only you, in the browser: no agent erases another.
-            if not browser or self.key_ok():
+            if not has("owner"):
                 return self.reply(403, {"error": "an agent is deleted in the web UI"})
             return self.reply(*delete_agent(rest[1]))
         if len(rest) == 3 and rest[0] == "spaces" and rest[2] == "parent" and method == "POST":
-            if not browser or self.key_ok():
+            if not has("owner"):
                 return self.reply(403, {"error": "where a space sits is set in the web UI"})
             code, out = set_parent(rest[1], self.body().get("parent"))
             return self.reply(code, out)
         if rest == ["links"] and method == "POST":
             # Only you, in the browser: no agent links itself with another.
-            if not browser or self.key_ok():
+            if not has("owner"):
                 return self.reply(403, {"error": "links between agents are set in the web UI"})
             body = self.body()
             names = body.get("names")
@@ -10100,7 +10139,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(code, out)
         if rest == ["members"] and method == "POST":
             # Only you, in the browser: no agent or bot adds itself, or another, to a space.
-            if not browser or self.key_ok():
+            if not has("owner"):
                 return self.reply(403, {"error": "an agent's spaces are set in the web UI"})
             body = self.body()
             spaces = body.get("spaces")
@@ -10108,7 +10147,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(code, out)
         if rest == ["web", "send"] and method == "POST":
             # Only you, in the browser: it goes out in your name.
-            if not browser or self.key_ok():
+            if not has("converse"):
                 return self.reply(403, {"error": "messages from you are sent from the web UI"})
             code, out = web_send(self.body())
             return self.reply(code, out)
@@ -10116,7 +10155,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"items": inbox_items(), "user": USER_NAME, "enabled": inbox_on()})
         if rest == ["inbox"] and method == "POST":
             # Only you, in the browser: an agent holding the key must not close your tasks or answer for you.
-            if not browser:
+            if not has("converse"):
                 return self.reply(403, {"error": "the Inbox is answered from the web UI or Discord"})
             code, out = inbox_act(self.body())
             return self.reply(code, out)
@@ -10125,7 +10164,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, user_feed(q.get("after", [""])[0], q.get("limit", ["200"])[0]))
         if rest == ["feed", "read"] and method == "POST":
             # Only you, in the browser: an agent doesn't mark your messages read.
-            if not browser or self.key_ok():
+            if not has("converse"):
                 return self.reply(403, {"error": "messages are marked read from the web UI"})
             ids = [str(i) for i in self.body().get("ids") or []][:500]
             done = [i for i in ids if mark_message(i, "read")[0] == 200]
@@ -10141,7 +10180,7 @@ class Handler(BaseHTTPRequestHandler):
             item = next((i for i in inbox_items() if i["kind"] == "approval" and i["id"] == iid), None)
             if not item:
                 return self.reply(404, {"error": f"nothing waits for your approval as {iid}" if iid else "id is required, like s12"})
-            if browser and not self.key_ok():
+            if has("manage"):
                 return self.reply(*inbox_act({"kind": "approval", "id": iid, "action": "approve" if approve else "deny"}))
             verb = "Approve" if approve else "Deny"
             question = approval_question(verb, item)
@@ -10149,13 +10188,13 @@ class Handler(BaseHTTPRequestHandler):
                 "decided on screen", iid, *inbox_act({"kind": "approval", "id": iid, "action": "approve" if approve else "deny"}, via="your terminal (confirmed on screen)")[1:])))
         if len(rest) == 2 and rest[0] == "approvals" and method == "GET":
             # An agent says which message it came on and who it is; only your browser may look one up bare.
-            web = browser and not self.key_ok()
+            web = has("read")
             if not web and not (q.get("message", [""])[0] and q.get("by", [""])[0]):
                 return self.reply(400, {"error": "check_approval needs the message the approval came on, and who's asking"})
             return self.reply(*approval_status(rest[1], q.get("message", [""])[0] or None, None if web else q.get("by", [""])[0]))
         if len(rest) == 3 and rest[0] == "approvals" and rest[2] == "revoke" and method == "POST":
             # Withdrawing one only takes authority away, so anyone may: you in the browser, or an agent that was handed it.
-            return self.reply(*revoke_approval(rest[1], "web" if browser and not self.key_ok() else "key"))
+            return self.reply(*revoke_approval(rest[1], "web" if has("read") else "key"))
         if rest == ["rules"] and method == "GET":
             with lock:
                 by = sessions.get(q.get("by", [""])[0])
@@ -10164,7 +10203,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"rules": [rule_view(r) for r in shown], "lead": lead})
         if rest == ["rules"] and method == "POST":
             b = self.body()
-            if browser and not self.key_ok():
+            if has("owner"):
                 return self.reply(*add_rule(b))
             with lock:
                 by = sessions.get(str(b.get("by") or ""))
@@ -10181,18 +10220,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(*(confirm_lead_change(by, b) if rest[2:] else propose_lead_change(by, b)))
         # Only you change or drop a rule (or the rules lead, above, on your Yes in its terminal): an agent proposes one.
         if len(rest) == 2 and rest[0] == "rules" and method == "POST":
-            if not browser:
+            if not has("owner"):
                 return self.reply(403, {"error": "only your user changes or removes a rule, from the web UI: ask them"})
             return self.reply(*edit_rule(rest[1], self.body()))
         if len(rest) == 2 and rest[0] == "tasks" and method == "GET":
             with lock:
                 by = sessions.get(q.get("by", [""])[0])
-            if by is None and not (browser and not self.key_ok()):
+            if by is None and not has("read"):
                 return self.reply(403, {"error": "unknown agent; register again"})
             return self.reply(*task_view(rest[1], by))
         if len(rest) == 3 and rest[0] == "tasks" and rest[2] == "note" and method == "POST":
             # From you in the web UI, a note goes down the task's tree in your name; an agent's goes up or down by its part.
-            if browser and not self.key_ok():
+            if has("converse"):
                 return self.reply(*user_task_note(rest[1], self.body()))
             return self.reply(*task_note(rest[1], self.body()))
         if rest == ["tasks"] and method == "GET":
@@ -10204,7 +10243,7 @@ class Handler(BaseHTTPRequestHandler):
             # Every ticket a task names, with its open and closed tasks; no_open_task marks the ones nothing works on now.
             return self.reply(200, {"tickets": jira_tickets(), "base_url": config.get("jira_base_url", "")})
         if len(rest) == 2 and rest[0] == "tasks" and method == "POST":
-            code, out = update_task(rest[1], self.body(), web=bool(browser) and not self.key_ok())
+            code, out = update_task(rest[1], self.body(), web=has("converse"))
             return self.reply(code, out)
 
         if rest == ["conversation"] and method == "GET":
@@ -10223,24 +10262,24 @@ class Handler(BaseHTTPRequestHandler):
 
         if rest and rest[0] == "discord":
             # Who may talk to your agents is yours to say, as for Telegram and Slack: changes come from your browser.
-            if method != "GET" and (not browser or self.key_ok()):
+            if method != "GET" and not has("owner"):
                 return self.reply(403, {"error": "Discord is set up from the web UI"})
             return self.discord_api(rest[1:], method, q)
         if rest and rest[0] == "telegram":
             # Who may talk to your agents is yours to say: changes come from your browser, never an agent holding the key.
-            if method != "GET" and (not browser or self.key_ok()):
+            if method != "GET" and not has("owner"):
                 return self.reply(403, {"error": "Telegram is set up from the web UI"})
             return self.telegram_api(rest[1:], method)
         if rest and rest[0] == "clients" and paired[0]:
             # Apps paired to act for you. Pairing one is approved in the Inbox; switching one on is yours, from the
             # browser. Switching one off or removing it only takes authority away, so the key may too.
-            web = bool(browser) and not self.key_ok()
+            web = has("owner")
             via = "the web UI" if web else "key"
             if rest == ["clients"] and method == "GET":
                 return self.reply(200, paired[0].view())
             if len(rest) == 2 and method == "PUT":
                 on = bool(self.body().get("enabled"))
-                if on and not web:
+                if on and not has("owner"):
                     return self.reply(403, {"error": "a paired app is switched on only from the web UI"})
                 return self.reply(*paired[0].set_enabled(rest[1], on, via))
             if len(rest) == 2 and method == "DELETE":
@@ -10252,19 +10291,19 @@ class Handler(BaseHTTPRequestHandler):
             # from the browser.
             b = self.body() if method in ("POST", "PUT") else {}
             # Approving a registration is yours alone; turning one down (dismiss) is anyone's with the key.
-            if method == "PUT" and rest == ["agentchannel"] and (not browser or self.key_ok()) and set(b) - {"enabled", "dismiss"}:
+            if method == "PUT" and rest == ["agentchannel"] and not has("owner") and set(b) - {"enabled", "dismiss"}:
                 return self.reply(403, {"error": "approving registrations, the port and where clients land are set from the web UI"})
             # Who may approve for you is yours alone: never an agent's, with the key or not.
-            if rest[1:2] == ["delegation"] and method != "GET" and (not browser or self.key_ok()):
+            if rest[1:2] == ["delegation"] and method != "GET" and not has("owner"):
                 return self.reply(403, {"error": "delegated approvals are set from the web UI"})
-            return self.reply(*agents_api(rest[1:], method, b, via="web" if browser and not self.key_ok() else "key"))
+            return self.reply(*agents_api(rest[1:], method, b, via="web" if has("owner") else "key"))
         if rest and rest[0] == "slack":
-            if method != "GET" and (not browser or self.key_ok()):
+            if method != "GET" and not has("owner"):
                 return self.reply(403, {"error": "Slack is set up from the web UI"})
             return self.slack_api(rest[1:], method)
         if rest and rest[0] == "teams":
             # Signing in as you is yours alone: from your browser, never an agent holding the key.
-            if method != "GET" and (not browser or self.key_ok()):
+            if method != "GET" and not has("owner"):
                 return self.reply(403, {"error": "Teams is set up from the web UI"})
             return self.teams_api(rest[1:], method)
 
@@ -10281,7 +10320,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(code, res)
 
         if rest == ["restart"] and method == "POST":
-            if not (browser and not self.key_ok()):
+            if not has("owner"):
                 # Asked in your Inbox (the phone and Discord's Inbox too) and on screen: the first yes restarts.
                 request_restart(self.body().get("by"))
                 code, out = ask_then("Restart the peerlink daemon?", "Restart", lambda: decide_restart(True, "the screen"))
@@ -10298,7 +10337,7 @@ class Handler(BaseHTTPRequestHandler):
             theirs = str(b.get("version") or "")
             replacing = bool(theirs) and (version_tuple(theirs) > version_tuple(VERSION)
                                           or (theirs == VERSION and bool(b.get("code")) and b.get("code") != CODE))
-            if not (browser and not self.key_ok()) and not replacing:
+            if not has("owner") and not replacing:
                 return self.reply(*ask_then("Stop the peerlink daemon? Agents start it again when they next need it.", "Stop",
                                             self.server.shutdown))
             self.reply(200, {"ok": True})

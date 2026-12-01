@@ -1,6 +1,6 @@
 # Design: clients with scopes (the web UI as one client among equals)
 
-Status: proposed. It's step B toward a GUI that can live outside the daemon (step C).
+Status: step 1 built (0.9.129): scopes on clients, every browser check a scope check, and paired apps' calls checked by scope. Steps 2–5 are to come. It's step B toward a GUI that can live outside the daemon (step C).
 
 ## Why
 
@@ -24,8 +24,10 @@ Every caller is a **client** with a set of **scopes**. The agent key stays separ
 |---|---|
 | `read` | peers, roster, agents, tasks, messages, feed, schedules, spaces, snapshot, stream |
 | `converse` | `web/send`, Inbox answers (`POST inbox`), `feed/read`, task notes, `limit/resume` |
-| `manage` | session `clear`, `terminate`, `agents/reload`, agent config (nickname, role, muted), schedules (create, change, gate, enable, run, cancel), close a duplicate |
-| `owner` | everything that widens power or reaches outside: pairing approval and scope grants, `clients` on/off, spaces (lead, parent, delete, `folders/space`), `agents/<id>/delete`, `links`, `members`, rules, `herdr/install-mods`, `clean`, Discord/Telegram/Slack/Teams setup, `agentchannel` and delegation, auto-approve, `BROWSER_ONLY_SETTINGS`, key rotation, restart and shutdown |
+| `manage` | session `clear`, `terminate`, `agents/reload`, agent config (nickname, role, muted), an agent's space and a folder's (`folders/space`), a space's lead, schedules (create, change, gate, enable, run, cancel), approvals waiting in the Inbox (`decide`, Inbox `approval` answers), `limit/resume`, close a duplicate |
+| `owner` | everything that widens power or reaches outside: pairing approval and scope grants, `clients` on/off, a space's parent and deleting one, `agents/<id>/delete`, `links`, `members`, rules, `herdr/install-mods`, `clean`, Discord/Telegram/Slack/Teams setup, `agentchannel` and delegation, auto-approve, `BROWSER_ONLY_SETTINGS`, key rotation, restart and shutdown |
+
+A paired app could already set a space's lead, move an agent's space and answer approvals before scopes existed. So those are `manage`, and no app loses anything it could do.
 
 - `owner` implies the other three, and `manage` implies `converse` and `read`.
 - The split between `manage` and `owner` follows today's code: what a paired app may already do is `manage` at most, and what only the browser may do is `owner`.

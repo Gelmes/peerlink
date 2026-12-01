@@ -26,6 +26,24 @@ MAX_PENDING = 3
 AUDIT_MAX = 5 * 1024 * 1024
 CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O, 1/I
 
+# What a client may do, each scope including the ones before it (docs/design-client-scopes.md):
+#   read      see agents, tasks, messages, the roster
+#   converse  send in your name, answer the Inbox, notes on tasks
+#   manage    run your agents: clear, reload, rename, move, end, schedules, approvals waiting in the Inbox
+#   owner     widen power or reach outside: pairing, channels, auto-approve, rules, deleting, settings, the key
+SCOPES = ("read", "converse", "manage", "owner")
+# What an app paired before scopes existed could already do, and what a pairing gets unless it asks for less.
+DEFAULT_SCOPES = ("read", "converse", "manage")
+
+
+def grant(scopes):
+    """The scopes a client holds: the highest it was given, and every one below it."""
+    known = [SCOPES.index(s) for s in (scopes if isinstance(scopes, (list, tuple, set, frozenset)) else []) if s in SCOPES]
+    return frozenset(SCOPES[:max(known) + 1]) if known else frozenset()
+
+
+OWNER = grant(["owner"])
+
 
 def _sha(token):
     return hashlib.sha256(token.encode()).hexdigest()
@@ -123,7 +141,8 @@ class Clients:
             if approve:
                 old = self.data["clients"].get(req["name"])
                 self.data["clients"][req["name"]] = {"token_sha256": req["token_sha256"], "enabled": True,
-                                                     "paired": time.time(), "last_used": 0, "code": req["code"]}
+                                                     "paired": time.time(), "last_used": 0, "code": req["code"],
+                                                     "scopes": list(DEFAULT_SCOPES)}
             self.save()
         what = "approve" if approve else "deny"
         self.audit(admin=what, client=req["name"], code=req["code"], id=pid, via=via, replaced=bool(approve and old))
@@ -150,6 +169,11 @@ class Clients:
                     return p["name"], {"pending": True, "code": p["code"], "id": p["id"]}
         return None, None
 
+    @staticmethod
+    def scopes_of(rec):
+        """A client's scopes, highest last; one paired before scopes existed keeps what it could do then."""
+        return [s for s in SCOPES if s in grant(rec.get("scopes") if "scopes" in rec else DEFAULT_SCOPES)]
+
     def used(self, name):
         with self.mu:
             c = self.data["clients"].get(name)
@@ -162,7 +186,8 @@ class Clients:
     def view(self):
         with self.mu:
             return {"clients": [{"name": n, "enabled": c.get("enabled", True), "paired": c.get("paired", 0),
-                                 "last_used": c.get("last_used", 0)} for n, c in sorted(self.data["clients"].items())],
+                                 "last_used": c.get("last_used", 0), "scopes": self.scopes_of(c)}
+                                for n, c in sorted(self.data["clients"].items())],
                     "pending": [{k: p[k] for k in ("id", "name", "code", "created")} for p in self._live_pending()]}
 
     def set_enabled(self, name, on, via):

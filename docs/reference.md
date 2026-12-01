@@ -294,6 +294,13 @@ An app on this machine, such as a companion app for your phone, can do what you 
 | `POST /api/client/spaces/<name>/lead` | `{id}`: that agent leads the space; `""` clears the lead |
 
 - **States.** A question's state is `open`, `answered`, `dismissed`, or `settled` (answered in its chat channel, or more than 3 days old). An info message's state is `unread`, `read` or `dismissed`. A task message's state is its task's status.
+- **Scopes.** Each app holds scopes, each including the ones before it:
+  - `read`: the GETs;
+  - `converse`: send, answer questions, mark messages, notes on tasks;
+  - `manage`: an agent's config, space and clear, a space's lead, answering approvals in the Inbox;
+  - `owner`: everything your browser alone may do.
+
+  A call without its scope gets a `403` naming the scope it needs, and the refusal is logged in the audit. An app gets `read`, `converse` and `manage` when paired, the same as before scopes existed, and `GET /api/clients` lists each app's scopes. Your browser is the owner. The key is an agent's and holds none of your scopes. Design: `docs/design-client-scopes.md`.
 - **Yours to change.** Setup › Controls › Paired apps lists every app, with its own switch and Remove. Only your browser switches an app on. Switching one off or removing it only takes authority away, so the key may do that too (`PUT /api/clients/<name> {"enabled": false}`, `DELETE /api/clients/<name>`).
 - **Kept.** `~/.peerlink/clients.json` holds each app's name, the sha256 of its token, its switch, and when it was paired and last used. Every write an app makes, and every pairing change, is a line in `~/.peerlink/clients/audit.jsonl`: time, app, call and result, never a token or message text.
 
