@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.134"
+VERSION = "0.9.135"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -9507,6 +9507,20 @@ class Handler(BaseHTTPRequestHandler):
                                                    "Access-Control-Allow-Headers": "Authorization, Content-Type, Last-Event-ID",
                                                    "Access-Control-Max-Age": "600"})
 
+    def pair_page(self, q):
+        """GET /pair?invite=…&host=…: an invite link opened in a browser rather than an app."""
+        import html
+        invite = q.get("invite", [""])[0]
+        if not re.fullmatch(r"pli_[A-Za-z0-9_-]{8,64}", invite):
+            return self.page(404, "Not an invite", "This isn't a peerlink invite link.")
+        host = re.sub(r"[^\w.-]", "", q.get("host", [""])[0])[:64]
+        link = f"http://{self.headers.get('Host', '')}/pair?invite={invite}" + (f"&host={host}" if host else "")
+        return self.page(200, "Pair an app", f"This link pairs an app with peerlink{' on <b>' + html.escape(host) + '</b>' if host else ''}. "
+                         f"It does nothing in a browser. Paste it into your app's <b>Add a machine</b>, or scan the code "
+                         f"with your app's <b>Scan QR</b>.<br><br><input readonly value=\"{html.escape(link, quote=True)}\" "
+                         f"style=\"width:100%;font:13px ui-monospace,monospace;padding:8px\" aria-label=\"Invite link\"><br><br>"
+                         f"It works once, for 10 minutes after it was made.")
+
     def page(self, code, title, text):
         html = PAGE_HTML.replace("{title}", title).replace("{text}", text)
         return self.reply(code, html, "text/html; charset=utf-8", {"Content-Security-Policy": page_csp(html)})
@@ -9830,6 +9844,10 @@ class Handler(BaseHTTPRequestHandler):
         if remote_app:
             self.via_remote = True
             return self.client_route(method, rest[1:], q)
+        # An invite link opened in a browser (a phone's camera opens what it scans): a page that says where it goes.
+        # It shows back only what is in the link; the invite does nothing until an app sends it.
+        if method == "GET" and url.path == "/pair":
+            return self.pair_page(q)
         # Another machine's daemon (or one reached through a tunnel, so from here): only peer discovery and message delivery.
         remote_route = rest == ["peers"] and method == "GET" or rest == ["messages"] and method == "POST"
         self.via_remote = not self.is_local() or (remote_route and not self.key_ok() and not self.web_session() and self.remote_ok())

@@ -563,10 +563,13 @@ function inviteSheet(r){const link=a=>`http://${a}:${r.port}/pair?invite=${enc(r
   const warn=r.listening?'':`<div class="su-dg"><b>Other machines can’t reach this one yet</b><p class="hint">peerlink listens on this machine only (listen host ${esc(C().listen_host||'127.0.0.1')}). The link works from this machine, or through an SSH tunnel. For another machine to use it directly, let them connect: this sets the listen host to 0.0.0.0 and restarts the daemon. Other machines still need an invite or the shared token; on Windows, allow Python through the firewall if asked.</p>
     <button type="button" class="btn btn-out sm" data-su="listenall">Let other machines connect</button></div>`;
   const h=sheet({title:'Invite ready',body:`${field('Address the app reaches this machine at',`<select name="addr">${addrs.map(a=>`<option>${esc(a)}</option>`).join('')}</select>`,'Tailscale’s comes first when it’s installed. Pick one that works from the app’s machine.')}
-    <div class="su-code"><span class="mono su-ell" data-invlink>${esc(link(addrs[0]))}</span><button type="button" class="btn btn-out sm" data-su="invcopy">Copy</button></div>
+    <div class="su-qr" data-invqr>${PL.qr(link(addrs[0]),{label:'Invite link as a QR code'})}</div>
+    <p class="hint">Scan it with your app’s Scan QR, or copy the link and paste it into the app.</p>
+    <div class="su-invlink"><span class="mono" data-invlink>${esc(link(addrs[0]))}</span><button type="button" class="btn btn-out sm" data-su="invcopy">Copy</button></div>
     <p class="hint">Works once, until ${esc(new Date(r.expires*1000).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}))}. Gives ${esc(r.scopes.slice(-1)[0])} access. Anyone holding it can pair, so send it only to the app.</p>${warn}`});
   const sel=h.el.querySelector('[name=addr]'),out=h.el.querySelector('[data-invlink]');
-  sel.onchange=()=>{out.textContent=link(sel.value)}}
+  const qr=h.el.querySelector('[data-invqr]');
+  sel.onchange=()=>{out.textContent=link(sel.value);qr.innerHTML=PL.qr(link(sel.value),{label:'Invite link as a QR code'})}}
 ACT.invcopy=()=>{const t=document.querySelector('[data-invlink]')?.textContent||'';
   navigator.clipboard?.writeText(t).then(()=>PL.toast('Invite link copied'),()=>PL.toast("Couldn't copy: the browser said no",{kind:'bad'}))};
 ACT.invdel=async id=>{const r=await PL.del('/api/clients/invites/'+enc(id));if(r.error)tell(r.error);else PL.toast(`Invite ${id} revoked`);await loadApps()};

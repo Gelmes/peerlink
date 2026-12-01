@@ -315,7 +315,8 @@ class InviteTest(unittest.TestCase):
             self.skipTest(f"can't connect from {ip} here")
         r = conn.getresponse()
         try:
-            return r.status, json.loads(r.read() or b"{}")
+            raw = r.read() or b"{}"
+            return r.status, json.loads(raw) if r.getheader("Content-Type", "").startswith("application/json") else raw.decode()
         finally:
             conn.close()
 
@@ -349,6 +350,25 @@ class InviteTest(unittest.TestCase):
         conn = http.client.HTTPConnection("127.0.0.1", self.rig.port, timeout=10)
         conn.request("POST", "/api/clients/invites", body="{}", headers=h)
         self.assertEqual(conn.getresponse().status, 403)
+        conn.close()
+
+    def test_an_invite_link_opened_in_a_browser_says_where_it_goes_and_pairs_nothing(self):
+        inv = self.invite()
+        # A phone's camera opens what it scans, from another machine: a page, not the API.
+        code, _ = self.remote("GET", f"/pair?invite={inv['invite']}&host=tower")
+        self.assertEqual(code, 200)
+        conn = http.client.HTTPConnection("127.0.0.1", self.rig.port, timeout=10)
+        conn.request("GET", f"/pair?invite={inv['invite']}&host=<b>x</b>", headers={"Host": f"127.0.0.1:{self.rig.port}"})
+        r = conn.getresponse()
+        page = r.read().decode()
+        conn.close()
+        self.assertEqual(r.status, 200)
+        self.assertIn(inv["invite"], page)
+        self.assertNotIn("<b>x</b>", page.split("Pair an app", 1)[1].split("value=", 1)[1])  # shown back escaped
+        self.assertEqual([i["id"] for i in self.rig.user("GET", "/api/clients")["invites"]], [inv["id"]])  # still open
+        conn = http.client.HTTPConnection("127.0.0.1", self.rig.port, timeout=10)
+        conn.request("GET", "/pair?invite=nope", headers={"Host": f"127.0.0.1:{self.rig.port}"})
+        self.assertEqual(conn.getresponse().status, 404)
         conn.close()
 
     def test_a_revoked_invite_pairs_nothing(self):
