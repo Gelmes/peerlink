@@ -64,6 +64,30 @@ class IdentityClaims(unittest.TestCase):
         self.assertEqual(d.config["space_leads"]["crew"].get("agent"), "a6")
 
 
+    def test_a_schedule_resumes_its_agents_own_conversation_rather_than_starting_a_new_one(self):
+        """A new conversation went by the agent's name; resuming the agent itself later made two of it."""
+        sid = "5ad5fb3d-280a-400d-a0c1-c2b75da4f509"
+        d.agents["a1"] = {"id": "a1", "name": "Rex", "reg": "Rex", "cwd": self.folder, "sid": sid, "seen": 1}
+        launched = []
+        p = unittest.mock.patch.object(d, "launch", lambda sp: (launched.append(sp), ("in a test", ""))[1])
+        p.start()
+        self.addCleanup(p.stop)
+        p = unittest.mock.patch.object(d, "claude_cmdlines", lambda: [])
+        p.start()
+        self.addCleanup(p.stop)
+        c = {"id": "c1", "folder": self.folder, "agent": "Rex"}
+        d.start_for_schedule(c)
+        self.assertEqual((launched[0]["resume"], launched[0]["dir"]), (sid, self.folder))
+        # Its conversation is already open in another terminal, still starting: nothing more is started.
+        d.claude_cmdlines = lambda: [f"claude --resume {sid}"]
+        d.start_for_schedule(c)
+        self.assertEqual(len(launched), 1)
+        self.assertIn("already open", c["note"])
+        # A schedule for no agent in particular starts a new conversation, as before.
+        d.claude_cmdlines = lambda: []
+        d.start_for_schedule({"id": "c2", "folder": self.folder})
+        self.assertNotIn("resume", launched[-1])
+
     def test_a_huge_pid_counts_as_alive(self):
         self.assertTrue(d.pid_alive(10 ** 30))
 

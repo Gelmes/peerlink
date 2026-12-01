@@ -8083,8 +8083,35 @@ def fire_schedule(c, now):
     return c
 
 
+def schedule_resume_target(c):
+    """The conversation to resume for a schedule whose agent isn't running: that agent's last one, so the run is the
+    agent itself, with its history, and not a new agent going by its name (which then clashes with it the moment its
+    own conversation is resumed). None for a schedule without an agent, or one with no conversation to resume."""
+    want = str(c.get("agent") or "").lower()
+    if not want:
+        return None
+    with lock:
+        mine = [a for a in agents.values() if str(a.get("name") or "").lower() == want and a.get("cwd")
+                and same_place(a["cwd"], c["folder"]) and not agent_session(a["id"])]
+        a = max(mine, key=lambda a: a.get("seen", 0), default=None)
+        if a is None:
+            return None
+        sid = str(a.get("sid") or "").split("@")[0]
+        if agent_of.get(sid) not in (None, a["id"]):  # another agent carries that conversation on
+            return None
+        out = {"sid": sid, "cwd": a["cwd"], "name": a.get("name") or c["agent"], "agent": a["id"]}
+    return out if resumable(out) else None
+
+
 def start_for_schedule(c):
-    how, err = launch({"dir": c["folder"], "id": c["id"]})
+    target = schedule_resume_target(c)
+    if target and already_running(target):
+        how, err = "still starting elsewhere: its conversation is already open", ""
+    elif target:
+        how, err = launch({"dir": target["cwd"], "id": c["id"], "name": target["name"], "resume": target["sid"],
+                           "requester": {"name": "peerlink", "cwd": target["cwd"]}})
+    else:
+        how, err = launch({"dir": c["folder"], "id": c["id"]})
     with lock:
         who = c.get("agent") or "an agent"
         c["note"] = f"couldn't start {who}: {err}" if err else f"{who} is {how}" if how.startswith("still") else f"started {who} {how}"
