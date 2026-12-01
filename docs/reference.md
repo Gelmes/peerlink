@@ -285,6 +285,7 @@ An app on this machine, such as a companion app for your phone, can do what you 
 | `GET /api/client/stream` | server-sent events: `message` per new message (its id is the event id, so `Last-Event-ID` or `?after=` catches up), `update` when one's state changes, `inbox` when the Inbox changes |
 | `POST /api/client/send` | `{to, text, kind}`: a message or task from you, as *you (phone)* |
 | `GET /api/client/peers`, `/tasks`, `/tasks/<id>`, `/snapshot` | the agents, the tasks, one task's record, everything the web UI shows |
+| `GET /api/client/roster` (also `/api/roster` with the key) | each agent running on this machine once: `agent`, `name`, `space`, `sid`, `pid`, `cwd`, `busy`, `terminal` (the hc terminal it runs in), `place` (that terminal's herdr place, else that of a pane showing it), `viewers` (`[{terminal, place}]`: panes running `hc attach` on it, which are never agents of their own), `duplicates` (`[{pid, why}]`: other Claude Code processes open on its conversation). `other_terminals`: herdr terminals that are neither (shells, a Claude that hasn't registered). Nothing is matched by folder. Cached for 5 s |
 | `POST /api/client/tasks/<id>/note` | `{text}`: your note on a task |
 | `GET /api/client/spaces` | every named space, live agents or not: `name`, `agents` (live count), `parent`, `lead` (`name`, `cwd`, `live`) or null; `default` names the no-space space |
 | `POST /api/client/agents/<id>/config` | `{nickname?, role?, muted?}`, merged as the Agents page does. `<id>` is a peer's `id` (session) or `agent`. Auto-approve stays in your browser |
@@ -295,6 +296,10 @@ An app on this machine, such as a companion app for your phone, can do what you 
 - **States.** A question's state is `open`, `answered`, `dismissed`, or `settled` (answered in its chat channel, or more than 3 days old). An info message's state is `unread`, `read` or `dismissed`. A task message's state is its task's status.
 - **Yours to change.** Setup › Controls › Paired apps lists every app, with its own switch and Remove. Only your browser switches an app on. Switching one off or removing it only takes authority away, so the key may do that too (`PUT /api/clients/<name> {"enabled": false}`, `DELETE /api/clients/<name>`).
 - **Kept.** `~/.peerlink/clients.json` holds each app's name, the sha256 of its token, its switch, and when it was paired and last used. Every write an app makes, and every pairing change, is a line in `~/.peerlink/clients/audit.jsonl`: time, app, call and result, never a token or message text.
+
+## One conversation, one process
+
+A conversation opened a second time (`claude --resume <id>` in another terminal) while it still runs stays with the first process. The second one registers with a `409`, gets no messages, tasks or name, shows a note saying where the first runs, and tells your Inbox once. When the first process ends, the second takes over. The **Resume** command the web UI copies runs Claude in place when pasted into a herdr pane, so that pane is the agent. In any other shell it starts a detached hc terminal and attaches to it. Agents a test rig started are never registered with your own daemon, nor resumed after a reboot.
 
 ## Starting and ending agents
 

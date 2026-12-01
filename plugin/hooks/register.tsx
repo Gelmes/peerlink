@@ -6,7 +6,7 @@ const REPLY_HINT = '(Reply with send_message, reply_to the id, only if a reply i
 
 const DAEMON = 'http://127.0.0.1:7899'
 // The daemon this plugin ships; an older one running is replaced.
-const DAEMON_VERSION = '0.9.126'
+const DAEMON_VERSION = '0.9.127'
 // Recent work in this folder (Claude Code's own titles, commits) counts this far back.
 const HISTORY_DAYS = 14
 
@@ -104,6 +104,8 @@ let sessionId = ''
 // What the main agent is doing, for the reaction on a Discord message it's answering: 🤔 thinking, 🛠️ tools, ❓ asking.
 let activity: 'thinking' | 'tools' | 'asking' = 'thinking'
 let myName = ''
+// Where this same conversation already runs when it was opened twice: this copy then stays quiet ('' when it doesn't).
+let duplicateOf = ''
 let busy = false
 let cfg: ClientConfig | undefined
 let pending: PeerMessage[] = []
@@ -492,7 +494,15 @@ async function announce($: EngineInterface, succeeds?: string) {
     pid: await processId($),
     terminal: await terminalOf($),
   })
+  if (res.status === 409 && res.data?.duplicate) {
+    // This conversation already runs in another process, which keeps it: this one waits, and takes over if that one ends.
+    if (!duplicateOf) $.ui.toast(`peerlink: ${res.data.duplicate.name} is already open in ${res.data.duplicate.where}. This copy gets no messages; close it.`)
+    duplicateOf = res.data.duplicate.where
+    return false
+  }
   if (res.ok) {
+    if (duplicateOf) $.ui.toast(`peerlink: the other copy ended; this one is ${res.data.name} now`)
+    duplicateOf = ''
     myName = res.data.name
     cfg = res.data.config
     previous = res.data.previous ?? null
@@ -916,14 +926,23 @@ async function poll($: EngineInterface) {
     await announce($, old)
     return
   }
+  if (duplicateOf) {
+    await announce($).catch(() => false)
+    return
+  }
   let res
   try {
     const ack = unacked
     unacked = []
     // What's here on purpose, waiting for the next turn: the daemon needn't hand it out again while this says so.
     const holding = [...pending, ...notices, ...stuckHeld].map(m => m.id)
-    res = await call($, 'POST', `/api/sessions/${sessionId}/heartbeat`, { busy, activity: busy ? activity : undefined, context: await contextPercent($), branch: await freshBranch($), reload_queued: reloadQueued, ack, holding, stuck: stuckSince, model: (await $.session.model().catch(() => '')) || stepModel || undefined, effort: stepEffort || undefined })
+    res = await call($, 'POST', `/api/sessions/${sessionId}/heartbeat`, { pid: await processId($), busy, activity: busy ? activity : undefined, context: await contextPercent($), branch: await freshBranch($), reload_queued: reloadQueued, ack, holding, stuck: stuckSince, model: (await $.session.model().catch(() => '')) || stepModel || undefined, effort: stepEffort || undefined })
     if (!res.ok) unacked.push(...ack)
+    if (res.status === 409 && res.data?.duplicate) {
+      duplicateOf = res.data.duplicate.where
+      $.ui.toast(`peerlink: ${res.data.duplicate.name} is already open in ${duplicateOf}. This copy gets no messages; close it.`)
+      return
+    }
   } catch {
     // Either may fail again (the daemon still starting): the next poll tries again.
     if (await ensureDaemon($).catch(() => false)) await announce($).catch(() => false)

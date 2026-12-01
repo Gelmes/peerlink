@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.126"
+VERSION = "0.9.127"
 # A fingerprint of this file: an agent whose plugin ships different code at the same version replaces the daemon.
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
@@ -1203,8 +1203,11 @@ HAS_HC = {}  # looked up once: the web UI asks for every agent on every poll
 
 
 def resume_command(sid, cwd, name):
-    """A command that brings an agent's conversation back after its terminal closed, for the web UI to copy: in a
-    detached hc terminal where hc is installed (it outlives the window; `hc attach` it again), else in the shell."""
+    """A command that brings an agent's conversation back after its terminal closed, for the web UI to copy. Pasted
+    into a herdr pane (HC_TERMINAL_ID is set there) it runs in that pane, so the pane is the agent. Pasted into any
+    other shell where hc is installed, it starts a detached hc terminal (it outlives the window; `hc attach` it again)
+    and attaches to it. Without hc it just runs in the shell. Before, a herdr pane also got the detached terminal:
+    every agent then showed twice, its pane only watching an unplaced terminal."""
     if not sid or not cwd:
         return ""
     if os.name == "nt":
@@ -1212,12 +1215,16 @@ def resume_command(sid, cwd, name):
     else:
         import shlex
         where = shlex.quote(cwd)
+    here = f"cd {where}{';' if os.name == 'nt' else ' &&'} claude --resume {sid}"
     if HAS_HC.setdefault("hc", bool(shutil.which("hc"))):
         # hc names: lowercase letters, digits, - _ . ; "pl-" keeps one from looking like an address (t7).
         term = "pl-" + (re.sub(r"[^a-z0-9]+", "-", (name or "agent").lower()).strip("-") or "agent")[:28]
-        return (f"hc run --bg --no-parent --outlive-parent --name {term} --cwd {where} claude --resume {sid}"
+        away = (f"hc run --bg --no-parent --outlive-parent --name {term} --cwd {where} claude --resume {sid}"
                 f"{';' if os.name == 'nt' else ' &&'} hc attach {term}")
-    return f"cd {where}{';' if os.name == 'nt' else ' &&'} claude --resume {sid}"
+        if os.name == "nt":
+            return f"if ($env:HC_TERMINAL_ID) {{ {here} }} else {{ {away} }}"
+        return f'if [ -n "$HC_TERMINAL_ID" ]; then {here}; else {away}; fi'
+    return here
 
 
 def offline_agents(limit=300):
@@ -4769,6 +4776,48 @@ def running_elsewhere(other, rec):
     return bool(rec.get("pid")) and bool(other.get("pid")) and str(rec["pid"]) != str(other["pid"])
 
 
+def rig_folder(cwd):
+    """Whether `cwd` is in a test rig's work folder (rig.py), seen from a daemon that isn't a test's own."""
+    if SCRATCH_HOME or not cwd:
+        return False
+    return any(part.startswith("peerlink-rig-work-") for part in re.split(r"[\\/]", cwd))
+
+
+def duplicate_of(had, pid):
+    """`had`, the live session for a conversation, when process `pid` that says it is that conversation is another
+    process and `had`'s own is still running: the same conversation open twice. None otherwise, or with no pids to go by."""
+    if not had or not pid or not had.get("pid") or not is_live(had):
+        return None
+    if str(had["pid"]) == str(pid) or not pid_alive(had["pid"]):
+        return None
+    return had
+
+
+def where_of(rec):
+    """Where a session runs, for people: its terminal, else its process."""
+    return rec.get("terminal") or f"pid {rec.get('pid') or '?'}"
+
+
+duplicate_warned = set()
+
+
+def duplicate_warning(had, b):
+    """Tell your Inbox once that a conversation was opened again in a second process. Called with the lock held."""
+    key = (had["id"], str(b.get("pid")))
+    if key in duplicate_warned:
+        return
+    duplicate_warned.add(key)
+    there = b.get("terminal") or f"pid {b.get('pid')}"
+    text = (f"{display_name(had)}'s conversation was opened a second time, in {there}, while it still runs in "
+            f"{where_of(had)}. The second one gets no messages or tasks: close it.")
+    log("agent duplicate:", text)
+    msg = {"id": f"m{next_msg[0]}", "ts": time.time(), "from": "peerlink", "from_name": "peerlink", "from_host": HOSTNAME,
+           "to": "user", "to_name": USER_NAME, "from_cwd": "", "to_cwd": "", "from_space": "", "to_space": "",
+           "text": text, "expects_reply": False, "reply_to": None, "hops": 0, "status": "delivered", "v": 2}
+    next_msg[0] += 1
+    record(msg)
+
+
 split_warned = set()
 
 
@@ -7323,12 +7372,110 @@ def claude_cmdlines():
                 return []
             r = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command",
                                 "Get-CimInstance Win32_Process -Filter \"Name like 'claude%' or Name like 'node%'\" "
-                                "| ForEach-Object { $_.CommandLine }"], timeout=30, capture_output=True, text=True)
+                                "| ForEach-Object { $_.CommandLine }"], timeout=30, capture_output=True, text=True, errors="replace")
         else:
-            r = subprocess.run(["ps", "-axww", "-o", "command="], timeout=10, capture_output=True, text=True)
+            r = subprocess.run(["ps", "-axww", "-o", "command="], timeout=10, capture_output=True, text=True, errors="replace")
     except (OSError, subprocess.SubprocessError):
         return []
     return [line for line in r.stdout.splitlines() if "claude" in line.lower()]
+
+
+def process_table():
+    """[(pid, parent pid, command line)] of this machine's processes, [] when they can't be listed."""
+    try:
+        if os.name == "nt":
+            ps = shutil.which("pwsh") or shutil.which("powershell")
+            if not ps:
+                return []
+            r = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command",
+                                "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }"],
+                               timeout=30, capture_output=True, text=True, errors="replace")
+        else:
+            r = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], timeout=10, capture_output=True, text=True, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out = []
+    for line in r.stdout.splitlines():
+        parts = line.split("\t", 2) if os.name == "nt" else line.strip().split(None, 2)
+        try:
+            out.append((int(parts[0]), int(parts[1]), parts[2] if len(parts) > 2 else ""))
+        except (ValueError, IndexError):
+            continue
+    return out
+
+
+# `hc attach <terminal>` as a command line: a pane that only shows another terminal.
+HC_ATTACH = re.compile(r'(?:^|[\\/\s"])hc(?:\.exe)?"?\s+attach\s+"?([\w.@-]+)', re.I)
+roster_cache = {"at": 0.0, "out": None}
+
+
+def is_claude_cmd(cmd):
+    """Whether a command line is Claude Code itself (claude, or node running it), not something that starts it."""
+    first = re.match(r'\s*"([^"]+)"|\s*(\S+)', cmd or "")
+    prog = os.path.basename(((first.group(1) or first.group(2)) if first else "").replace("\\", "/")).lower()
+    return prog.startswith("claude") or (prog.startswith("node") and "claude" in cmd.lower())
+
+
+def roster(max_age_s=5):
+    """Each agent running on this machine once, with where you see it: {"agents": [...], "other_terminals": [...]}.
+    An agent's row has the terminal it runs in, the herdr place of that terminal or else of a pane that shows it
+    (`hc attach`), every such viewer pane, and any second process open on its conversation (`duplicates`). Viewer
+    panes are never rows of their own, and nothing is matched by folder. other_terminals: herdr terminals that are
+    neither an agent nor a viewer of one (shells, a Claude that hasn't registered). Kept for max_age_s, as apps poll it."""
+    now = time.time()
+    if roster_cache["out"] is not None and now - roster_cache["at"] < max_age_s:
+        return roster_cache["out"]
+    hc = find_hc() if config.get("use_herdr", True) else ""
+    terms = []
+    if hc:
+        try:
+            r = subprocess.run([hc, "ls", "--json"], timeout=10, capture_output=True, text=True)
+            terms = (json.loads(r.stdout) or {}).get("terminals") or [] if r.returncode == 0 else []
+        except (OSError, subprocess.SubprocessError, ValueError):
+            terms = []
+    terms = [t for t in terms if isinstance(t, dict) and t.get("address") and t.get("state", "live") == "live"]
+    by_addr = {t["address"]: t for t in terms}
+    by_name = {t["name"]: t["address"] for t in terms if t.get("name")}
+    procs = process_table()
+    kids = {}
+    for pid, ppid, cmd in procs:
+        kids.setdefault(ppid, []).append(cmd)
+    # A pane in the herdr app that runs `hc attach X`, itself or in its shell (Windows reports the shell as its
+    # foreground), is a viewer of X. Only placed panes can be viewers, so only they are looked at one by one.
+    viewers, viewing = {}, set()
+    for t in terms:
+        if not t.get("where"):
+            continue
+        info = hc_terminal(t["address"])
+        fg = " ".join((info.get("foreground") or {}).get("argv") or [])
+        for cmd in [fg, *kids.get(int(info.get("pid") or 0), [])]:
+            m = HC_ATTACH.search(cmd or "")
+            if m:
+                target = by_name.get(m.group(1), m.group(1))
+                viewers.setdefault(target, []).append({"terminal": t["address"], "place": t["where"]})
+                viewing.add(t["address"])
+                break
+    with lock:
+        recs = [dict(r, _space=space_of(r)[0], _name=display_name(r)) for r in sessions.values() if is_live(r, now) and not r.get("remote")]
+    rows, claimed = [], set(viewing)
+    for r in recs:
+        addr = herdr_sync.hc_address(r.get("terminal") or "")
+        own = by_addr.get(addr) or {}
+        seen_in = viewers.get(addr, [])
+        dups = [{"pid": pid, "why": "another Claude Code process opened on its conversation"}
+                for pid, _, cmd in procs if r["id"] in cmd and is_claude_cmd(cmd) and str(pid) != str(r.get("pid") or "")]
+        rows.append({"agent": r.get("agent") or agent_of.get(r["id"]) or "", "name": r["_name"], "space": r["_space"],
+                     "sid": r["id"], "pid": r.get("pid") or None, "cwd": r.get("cwd", ""), "busy": bool(r.get("busy")),
+                     "terminal": addr, "place": own.get("where") or (seen_in[0]["place"] if seen_in else ""),
+                     "viewers": seen_in, "duplicates": dups})
+        if addr:
+            claimed.add(addr)
+    others = [{"terminal": t["address"], "name": t.get("name") or "", "place": t.get("where") or "", "cwd": t.get("cwd") or "",
+               "program": t.get("agent") or ""} for t in terms if t["address"] not in claimed]
+    out = {"agents": sorted(rows, key=lambda x: (x["space"].lower(), x["name"].lower())), "other_terminals": others,
+           "host": HOSTNAME, "at": now}
+    roster_cache.update(at=now, out=out)
+    return out
 
 
 def already_running(a, cmdlines=None):
@@ -7403,6 +7550,8 @@ def resume_one(a, cmdlines=None):
     ("skipped", why) when it is already running."""
     if not resumable(a) or not os.path.isdir(a.get("cwd") or ""):
         return "", "its session id or folder isn't usable"
+    if rig_folder(a.get("cwd") or ""):
+        return "skipped", "a test rig's agent, left behind by a test"
     running = already_running(a, cmdlines)
     if running:
         return "skipped", running
@@ -9206,6 +9355,8 @@ class Handler(BaseHTTPRequestHandler):
             return wrote(web_send(b, via=name), f"send to {b.get('to', '')} {b.get('kind', 'message')}")
         if rest == ["peers"] and method == "GET":
             return self.reply(200, {"peers": local_peers()})
+        if rest == ["roster"] and method == "GET":
+            return self.reply(200, roster())
         if rest == ["spaces"] and method == "GET":
             return self.reply(200, spaces_view())
         # Editing an agent as the web UI's Agents page does: rename, role, mute, space, lead, clear. <id> is its
@@ -9487,6 +9638,8 @@ class Handler(BaseHTTPRequestHandler):
                 why = sync_autostart() if "start_at_login" in checked else ""
                 return self.reply(200, {**config, **({"start_at_login_error": why} if why else {})})
 
+        if rest == ["roster"] and method == "GET":
+            return self.reply(200, roster())
         if rest == ["peers"] and method == "GET":
             peers = local_peers()
             if "local" not in q:
@@ -9514,7 +9667,19 @@ class Handler(BaseHTTPRequestHandler):
             sid = b.get("id")
             if not sid:
                 return self.reply(400, {"error": "id required"})
+            if rig_folder(b.get("cwd") or ""):
+                if sid not in duplicate_warned:
+                    duplicate_warned.add(sid)
+                    log("refused a session from a test rig's folder:", sid, b.get("cwd"))
+                return self.reply(403, {"error": "a test rig's agent: it belongs to that rig's daemon, not this one"})
             with lock:
+                # The same conversation opened a second time (claude --resume <sid> in another terminal) while the
+                # first still runs: the first keeps it. The second gets no name, messages or tasks, and is told why.
+                had = duplicate_of(sessions.get(sid), b.get("pid"))
+                if had:
+                    duplicate_warning(had, b)
+                    return self.reply(409, {"error": "this conversation is already open in another process",
+                                            "duplicate": {"name": display_name(had), "where": where_of(had), "pid": had.get("pid")}})
                 fresh = sid not in sessions and not b.get("succeeds")
                 rec = sessions.get(sid, {"id": sid, "started": time.time()})
                 moved = not b.get("succeeds") and moved_folder(rec, b.get("cwd") or "")
@@ -9632,6 +9797,9 @@ class Handler(BaseHTTPRequestHandler):
                 rec = sessions.get(sid)
                 if rec is None:
                     return self.reply(404, {"error": "unknown agent; register again"})
+                if duplicate_of(rec, b.get("pid")):
+                    return self.reply(409, {"error": "this conversation is already open in another process",
+                                            "duplicate": {"name": display_name(rec), "where": where_of(rec), "pid": rec.get("pid")}})
                 rec["last_seen"] = time.time()
                 if "busy" in b:
                     if rec.get("busy") and not b["busy"]:

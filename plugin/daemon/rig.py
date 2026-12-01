@@ -39,7 +39,10 @@ class Rig:
         self.work = os.path.realpath(tempfile.mkdtemp(prefix="peerlink-rig-work-"))
         self.port = free_port()
         self.env = {**os.environ, "PEERLINK_HOME": self.home, "PEERLINK_PORT": str(self.port), "PEERLINK_REDELIVER_S": "1",
-                    "PYTHONUNBUFFERED": "1", "PEERLINK_TEST": "1", **(env or {})}
+                    "PYTHONUNBUFFERED": "1", "PEERLINK_TEST": "1",
+                    # Never a real Claude: one started by a rig daemon (in herdr, which doesn't pass this environment
+                    # on) found the live daemon instead and stayed there as an agent, resumed after every reboot.
+                    "PEERLINK_TEST_LAUNCH": os.path.join(self.home, "launched.jsonl"), **(env or {})}
         # Fast enough that a scenario doesn't wait on wall-clock defaults; nothing here is what a scenario is about.
         self.config = {"rate_limit_per_min": 1000, "wake_for": "needed", "peer_ttl_s": 30, **(config or {})}
         self.proc = self.cookie = None
