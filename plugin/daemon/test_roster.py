@@ -52,6 +52,27 @@ class SameConversationTwice(unittest.TestCase):
             self.assertEqual(rig.call("POST", f"/api/sessions/{a.sid}/heartbeat", {"pid": second, "busy": False})[0], 200)
 
 
+class QuestionBoxInTheTerminal(unittest.TestCase):
+    def test_it_reaches_the_inbox_with_its_options_and_leaves_once_answered(self):
+        with Rig() as rig:
+            a = rig.agent("phone")
+            qs = [{"question": "How should it be published?", "header": "Publish",
+                   "options": [{"label": "Clean, keep history", "description": "one new commit"}, {"label": "Push as-is"}]}]
+            code, out = rig.call("POST", f"/api/sessions/{a.sid}/asking", {"questions": qs})
+            self.assertEqual(code, 200)
+            items = [i for i in rig.user("GET", "/api/inbox")["items"] if i["kind"] == "question"]
+            self.assertEqual(len(items), 1)
+            self.assertIn("How should it be published?", items[0]["text"])
+            self.assertIn("one new commit", items[0]["text"])
+            # Answered in the terminal: it leaves the Inbox.
+            self.assertEqual(rig.call("POST", f"/api/sessions/{a.sid}/asking", {"questions": None})[0], 200)
+            self.assertFalse([i for i in rig.user("GET", "/api/inbox")["items"] if i["kind"] == "question"])
+            # Asked again and answered in the Inbox: the answer reaches the agent as a message.
+            mid = rig.call("POST", f"/api/sessions/{a.sid}/asking", {"questions": qs})[1]["id"]
+            rig.user("POST", "/api/inbox", {"kind": "question", "id": mid, "action": "reply", "text": "Push as-is"})
+            rig.wait(lambda: any("Push as-is" in m.get("text", "") for m in a.poll()), "the answer delivered")
+
+
 class Roster(unittest.TestCase):
     def setUp(self):
         d.load_config(save=False)

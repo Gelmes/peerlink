@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.127"
+VERSION = "0.9.128"
 # A fingerprint of this file: an agent whose plugin ships different code at the same version replaces the daemon.
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
@@ -5862,9 +5862,72 @@ def about_task(sender_rec, named, text):
     return ids.pop() if len(ids) == 1 else ""
 
 
+def terminal_question(sid, questions):
+    """An agent opened a question box in its own terminal (AskUserQuestion), or closed it (questions empty). Open, it
+    becomes a question to you with its options, so it reaches the Inbox, the phone and Discord, not only that
+    terminal. Closed there (answered in the terminal), it leaves the Inbox. (code, body)."""
+    with lock:
+        rec = sessions.get(sid)
+        if rec is None:
+            return 404, {"error": "unknown agent; register again"}
+        old = rec.pop("asking", None)
+        m = next((x for x in messages if x["id"] == old), None) if old else None
+        if m and not m.get("inbox_done"):
+            m["inbox_done"] = True
+            append_log({"id": old, "inbox_done": True})
+            close_buttons(m)
+    if not questions:
+        return 200, {"ok": True}
+    qs = [q for q in questions if isinstance(q, dict) and q.get("question")][:4]
+    if not qs:
+        return 400, {"error": "questions: [{question, options: [{label, description}]}]"}
+    labels = lambda q: [str(o.get("label") if isinstance(o, dict) else o)[:80] for o in (q.get("options") or [])][:6]
+    where = rec.get("terminal") or ""
+    lines = [f"Asked in its terminal{f' ({where})' if where else ''}; it waits there until answered:"]
+    for q in qs:
+        lines.append(f"\n{q['question']}")
+        lines += [f"- {o.get('label')}: {o.get('description')}" if isinstance(o, dict) and o.get("description") else f"- {lb}"
+                  for o, lb in zip(q.get("options") or [], labels(q))]
+    body = {"from": sid, "to": "user", "text": "\n".join(lines)[:4000], "expects_reply": True}
+    if len(qs) == 1 and labels(qs[0]):
+        body["options"] = labels(qs[0])
+    code, out = send(body)
+    if code == 200 and out.get("id"):
+        with lock:
+            rec["asking"] = out["id"]
+            m = next((x for x in messages if x["id"] == out["id"]), None)
+            if m is not None:
+                m["terminal_question"] = sid
+    return code, out
+
+
+def close_terminal_question(asked):
+    """You answered, outside its terminal, a question an agent still shows there: press Esc in its terminal so the box
+    closes, and your answer reaches it as the message it is. Only in a herdr terminal. Called with the lock held."""
+    sid = asked.get("terminal_question")
+    rec = sessions.get(sid or "")
+    if not rec or rec.get("asking") != asked["id"]:
+        return
+    rec.pop("asking", None)
+    addr = herdr_sync.hc_address(rec.get("terminal") or "")
+    hc = find_hc() if addr else ""
+    if not hc:
+        return
+
+    def esc():
+        env = {k: v for k, v in os.environ.items() if k not in ("HC_TERMINAL_ID", "HC_SCOPE")}
+        try:
+            subprocess.run([hc, "keys", addr, "esc"], timeout=10, capture_output=True, text=True, env=env)
+            log("agent", display_name(rec), "question box closed in", addr, "after your answer to", asked["id"])
+        except (OSError, subprocess.SubprocessError) as err:
+            log("agent", display_name(rec), "couldn't close its question box:", err)
+    threading.Thread(target=esc, daemon=True).start()
+
+
 def user_answered(asked, answer, who):
     """Your answer to an agent's question about a task is kept on the task as a decision, and goes straight to
     everyone working under it: the agent that asked doesn't have to pass it down. Called with the lock held."""
+    close_terminal_question(asked)
     t = tasks.get(asked.get("about_task") or "")
     if not t or t["status"] not in TASK_OPEN:
         return
@@ -9791,6 +9854,9 @@ class Handler(BaseHTTPRequestHandler):
             with lock:  # client_config walks the sessions, which every other agent registering now is changing
                 out = {"id": sid, "name": display_name(rec), "config": client_config(sid), "previous": previous}
             return self.reply(200, out)
+
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "asking" and method == "POST":
+            return self.reply(*terminal_question(rest[1], self.body().get("questions")))
 
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "heartbeat" and method == "POST":
             sid = rest[1]

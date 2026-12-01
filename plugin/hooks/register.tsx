@@ -6,7 +6,7 @@ const REPLY_HINT = '(Reply with send_message, reply_to the id, only if a reply i
 
 const DAEMON = 'http://127.0.0.1:7899'
 // The daemon this plugin ships; an older one running is replaced.
-const DAEMON_VERSION = '0.9.127'
+const DAEMON_VERSION = '0.9.128'
 // Recent work in this folder (Claude Code's own titles, commits) counts this far back.
 const HISTORY_DAYS = 14
 
@@ -106,6 +106,8 @@ let activity: 'thinking' | 'tools' | 'asking' = 'thinking'
 let myName = ''
 // Where this same conversation already runs when it was opened twice: this copy then stays quiet ('' when it doesn't).
 let duplicateOf = ''
+// Questions the plugin itself puts on screen (a rule change to confirm): those stay in this terminal only.
+let ownAsk = 0
 let busy = false
 let cfg: ClientConfig | undefined
 let pending: PeerMessage[] = []
@@ -2144,9 +2146,13 @@ export const register: Register = (on, options) => {
     if ((e as any).agentId !== undefined) return next(e)
     const tool = String((e as any).tool ?? '')
     activity = tool === 'AskUserQuestion' ? 'asking' : 'tools'
+    // A question box in this terminal reaches your Inbox (and phone, Discord) too: answered there, the daemon closes the box.
+    const questions = tool === 'AskUserQuestion' && !ownAsk ? ((e as any).questions ?? (e as any).input?.questions) : undefined
+    if (Array.isArray(questions) && sessionId && !duplicateOf) await call($, 'POST', `/api/sessions/${sessionId}/asking`, { questions }).catch(() => undefined)
     try {
       return await next(e)
     } finally {
+      if (Array.isArray(questions) && sessionId && !duplicateOf) await call($, 'POST', `/api/sessions/${sessionId}/asking`, { questions: null }).catch(() => undefined)
       activity = 'thinking'
     }
   })
@@ -2359,8 +2365,10 @@ export const register: Register = (on, options) => {
       if (!ask.ok && ask.data.not_lead) return text(op === 'add' ? await proposeRule($, rule) : 'Not changed: only your user changes or removes a rule, from the web UI. Ask them.')
       if (!ask.ok) return text(`Not changed: ${ask.data.error ?? ask.status}`)
       // An agent can run unattended: a question nobody answers within RULE_ASK_MS counts as dismissed, so the turn goes on.
+      // Answered only on this screen: never sent on to the Inbox like the model's own questions.
+      ownAsk++
       const asked = $.ui.ask(`Rules lead ${myName || 'this agent'} asks to ${ask.data.change}. Allow it?`, { options: ['Approve', 'Deny'], header: 'Rule' })
-      asked.catch(() => {})
+      asked.catch(() => {}).finally(() => ownAsk--)
       const answer = await Promise.race([asked, $.clock.sleep(RULE_ASK_MS).then(() => null)]).catch(() => null)
       if (answer === null) {
         if (op === 'add') return text(`Nobody answered in this terminal (an answer still on screen there now does nothing). ${await proposeRule($, rule)}`)
