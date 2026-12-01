@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.132"
+VERSION = "0.9.133"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -246,6 +246,10 @@ DEFAULT_CONFIG = {
     "herdr_join_never": "",  # spaces a tab you open in herdr never joins on its own, comma separated (a space others nest in never does either); agents can add to it, only the web UI removes
     "rules_lead": "",  # the one agent, by name, that may add, change and remove any standing rule, each change on your Yes in its own terminal and then on this screen; set only from the web UI
     "herdr_mods_source": "",  # a folder (a clone of your mods repo) that Install herdr mods copies from; set only from the web UI
+    # The built-in web UI and its browser sign-in. Off, the daemon serves only the API: a GUI of your own pairs as an
+    # owner app (docs/design-client-scopes.md, step 5). Switched off only by an owner; anyone may switch it back on,
+    # since signing in still takes your yes on screen.
+    "serve_ui": True,
     "start_at_login": False,  # the daemon starts when you log in (a LaunchAgent, or a Run value on Windows); set only from the web UI
     "resume_after_reboot": True,  # after a reboot, ask you whether to resume the agents that were running; set only from the web UI
     "lead_only_spaces": "ops",  # spaces whose hires only their own lead's auto-approve covers, never a lead above, comma separated; set only from the web UI
@@ -3810,6 +3814,10 @@ def inbox_items():
     return sorted(out, key=lambda x: (order[x["kind"]], x["since"]))
 
 
+UI_OFF_TEXT = ("This peerlink daemon serves only its API: the web UI is switched off. Use the GUI you paired, or switch "
+               "the web UI back on with <code>peerlink config serve_ui true</code> in a shell.")
+
+
 def pairing_item(p):
     """A pairing request as the Inbox shows it: the scopes it asks for, and where it came from. One from this machine
     is flagged, because your agents run here too and could be the ones asking."""
@@ -3818,9 +3826,12 @@ def pairing_item(p):
              f"setting up yourself right now." if p.get("local") else f"It asks from {p['ip'] or 'another machine'}.")
     return {"kind": "approval", "id": p["id"], "who": p["name"], "since": p["created"], "pairing": True,
             "scopes": p["scopes"], "local": bool(p.get("local")), "ip": p.get("ip", ""), "code": p["code"],
+            "origin": p.get("origin", ""),
             "title": f"Pair the app \"{p['name']}\" (code {p['code']}) with {top} access",
-            "text": f"An app asks to {clientlink.describe(p['scopes'])}. {where} Approve only if it shows the code "
-                    f"{p['code']}." + (" Owner also takes a yes on this machine's screen." if top == "owner" else "")}
+            "text": f"An app asks to {clientlink.describe(p['scopes'])}. {where}"
+                    + (f" Pages at {p['origin']} may call peerlink with its token." if p.get("origin") else "")
+                    + f" Approve only if it shows the code {p['code']}."
+                    + (" Owner also takes a yes on this machine's screen, and lasts an hour at a time." if top == "owner" else "")}
 
 
 def decide_pairing(pid, approve, via, scopes=None, confirmed=False):
@@ -9419,10 +9430,38 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "DENY")
+        self.cors_headers()
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
+
+    def cors_headers(self):
+        """A page at the origin a paired app named at pairing, calling with that app's token, may read the answer."""
+        origin = getattr(self, "_cors", "")
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+
+    def cors_for(self):
+        """The Origin to answer cross-site, set per request: only when it is the one the token's app named."""
+        origin = str(self.headers.get("Origin") or "").lower()
+        auth = self.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+        if not origin or not token or not paired[0]:
+            return ""
+        return origin if paired[0].origin_of_token(token) == origin else ""
+
+    def preflight(self):
+        """A browser asks before a page at another origin calls with a token: yes only for an origin a switched-on
+        paired app named at pairing. Never with credentials: a page elsewhere can't use your browser's sign-in."""
+        origin = str(self.headers.get("Origin") or "").lower()
+        if not (paired[0] and paired[0].origin_allowed(origin)):
+            return self.reply(403, {"error": "no paired app named this origin"})
+        self._cors = origin
+        return self.reply(204, b"", "text/plain", {"Access-Control-Allow-Methods": "GET, POST, PUT, DELETE",
+                                                   "Access-Control-Allow-Headers": "Authorization, Content-Type, Last-Event-ID",
+                                                   "Access-Control-Max-Age": "600"})
 
     def page(self, code, title, text):
         html = PAGE_HTML.replace("{title}", title).replace("{text}", text)
@@ -9450,6 +9489,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
+        self.cors_headers()
         self.end_headers()
         last, quiet = "", 0
         try:
@@ -9485,9 +9525,11 @@ class Handler(BaseHTTPRequestHandler):
         if rest == ["register"] and method == "POST":
             b = self.body()
             return self.reply(*reg.register(b.get("name"), self.client_address[0], scopes=b.get("scopes"),
-                                            local=not getattr(self, "via_remote", False)))
+                                            local=not getattr(self, "via_remote", False), origin=b.get("origin")))
         auth = self.headers.get("Authorization", "")
         token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+        if rest == ["refresh"] and method == "POST":
+            return self.client_refresh(token)
         name, rec = reg.who(token)
         if rec is None:
             return self.reply(401, {"error": "unknown token: pair first with POST /api/client/register"})
@@ -9495,6 +9537,9 @@ class Handler(BaseHTTPRequestHandler):
         if rest == ["me"] and method == "GET":
             return self.reply(200, {"name": name, "status": status, "host": HOSTNAME, "version": VERSION, "api": API_VERSION,
                                     "scopes": rec["scopes"] if status == "pending" else reg.scopes_of(rec),
+                                    **({"granted": reg.granted(rec), "owner_until": int(rec.get("owner_until", 0))}
+                                       if status != "pending" and "owner" in reg.granted(rec) else {}),
+                                    **({"origin": rec["origin"]} if rec.get("origin") else {}),
                                     **({"code": rec["code"]} if status == "pending" else {})})
         if status == "pending":
             return self.reply(403, {"error": f"not approved yet: approve the pairing (code {rec['code']}) in the peerlink web UI's Inbox", "status": status})
@@ -9571,6 +9616,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.client_stream(token, q)
         return self.reply(404, {"error": "not found"})
 
+    def client_refresh(self, token):
+        """POST /api/client/refresh: a new token for the app (its old one works a minute more). An owner app's owner
+        runs another hour; once it has run out, you're asked on this machine's screen, and the call waits for you."""
+        reg = paired[0]
+        code, out = reg.refresh(token)
+        if code == 409 and out.get("confirm"):
+            name = out.get("client", "?")
+            yes, why = confirm_on_screen(f"The app \"{name}\" asks for owner access to peerlink again: it ran out after an "
+                                         f"hour. Owner can do everything you do.\n\nAllow it?", "Allow")
+            reg.audit(client=name, call="refresh owner", step_up="yes" if yes else "no")
+            if not yes:
+                # The app keeps its token, at what it holds below owner.
+                return self.reply(403, {"error": f"owner not given back on this machine's screen ({why})", "step_up": True})
+            code, out = reg.refresh(token, confirmed=True)
+        return self.reply(code, out)
+
     def client_stream(self, token, q):
         """Server-sent events for a paired app, checked each second: `message` for each new message to you (its id is
         the event id, so a reconnect with Last-Event-ID, or ?after=<id>, catches up), `update` when one's state
@@ -9579,6 +9640,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
+        self.cors_headers()
         self.end_headers()
         after = str(self.headers.get("Last-Event-ID") or q.get("after", [""])[0]).strip()
         if after and not after.startswith("m"):
@@ -9694,13 +9756,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def route(self, method):
         self._body = None  # a kept-alive connection reuses this handler for its next request
+        self._cors = ""
+        self._app_token = None
         url = urlparse(self.path)
         parts = [p for p in url.path.split("/") if p]
         q = parse_qs(url.query)
         rest = parts[1:] if parts[:1] == ["api"] else None
 
         # A paired app on another machine, from a network you listed (client_remote_nets): its own token, nothing else.
-        if rest and rest[0] == "client" and not self.is_local() and client_remote_ok(self.client_address[0]):
+        remote_app = rest and rest[0] == "client" and not self.is_local() and client_remote_ok(self.client_address[0])
+        if method == "OPTIONS":
+            if not (self.is_local() and self.host_ok() or remote_app):
+                return self.reply(403, {"error": "forbidden"})
+            return self.preflight()
+        self._cors = self.cors_for()
+        if remote_app:
             self.via_remote = True
             return self.client_route(method, rest[1:], q)
         # Another machine's daemon (or one reached through a tunnel, so from here): only peer discovery and message delivery.
@@ -9722,6 +9792,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, f.read(), "image/png", {"Cache-Control": "max-age=86400"})
 
         if method == "GET" and url.path == "/login":
+            if not config.get("serve_ui", True):
+                return self.page(404, "Web UI off", UI_OFF_TEXT)
             cookie = redeem(q.get("t", [""])[0])
             if not cookie:
                 return self.page(403, "Link expired", "That link has expired or was already used. Run <code>/peerlink web</code> in Claude Code, or <code>peerlink web</code> in a shell, for a new one.")
@@ -9747,8 +9819,10 @@ class Handler(BaseHTTPRequestHandler):
                 why = f"this app needs the {need} scope for that" if need else "only an owner app makes that call"
                 return self.reply(403, {"error": f"{why}; it has {', '.join(s for s in clientlink.SCOPES if s in app_grant) or 'none'}"})
         app = app and app[0]
-        browser = self.is_local() and self.web_session() and not app
+        browser = self.is_local() and config.get("serve_ui", True) and self.web_session() and not app
         if self.is_local() and not self.via_remote and not (self.key_ok() or browser or app):
+            if method == "GET" and url.path in ("/", "/index.html") and not config.get("serve_ui", True):
+                return self.page(404, "Web UI off", UI_OFF_TEXT)
             if method == "GET" and url.path in ("/", "/index.html"):
                 return self.page(401, "Sign in", "Open the web UI with <code>/peerlink web</code> in Claude Code, or <code>peerlink web</code> in a shell. Each link works once.")
             return self.reply(401, {"error": "missing or wrong key"})
@@ -9770,10 +9844,15 @@ class Handler(BaseHTTPRequestHandler):
         has = grant.__contains__
 
         if method == "GET" and url.path in ("/", "/index.html"):
+            if not config.get("serve_ui", True):
+                return self.page(404, "Web UI off", UI_OFF_TEXT)
             return self.reply(200, UI_HTML, "text/html; charset=utf-8", {"Content-Security-Policy": UI_CSP})
         if rest is None:
             return self.reply(404, {"error": "not found"})
 
+        if rest == ["web", "link"] and method == "POST" and self.key_ok() and not config.get("serve_ui", True):
+            return self.reply(409, {"error": "the web UI is switched off (serve_ui): use your paired GUI, or switch it "
+                                             "back on with: peerlink config serve_ui true"})
         if rest == ["web", "link"] and method == "POST" and self.key_ok():
             # A key holder (an agent, /peerlink web, peerlink web) never gets the link: you're asked on screen, and on
             # yes it opens in your browser. The rig's own daemon hands it back, for its tests.
@@ -9840,6 +9919,9 @@ class Handler(BaseHTTPRequestHandler):
                 mine = [k for k in checked if k in BROWSER_ONLY_SETTINGS and checked[k][0] != config.get(k)]
                 if not has("owner") and mine:
                     return self.reply(403, {"error": f"{', '.join(mine)} is set only from the web UI, by your user (like auto-approve, the worker cap and the night guard)"})
+                # Switching the web UI off shuts your browser out, so it's an owner's; back on is anyone's.
+                if not has("owner") and checked.get("serve_ui", (None,))[0] is False and config.get("serve_ui", True):
+                    return self.reply(403, {"error": "the web UI is switched off only by you: from the web UI or an owner app"})
                 # An agent may close more spaces to herdr joins, never open one.
                 if not has("owner") and "herdr_join_never" in checked and isinstance(checked["herdr_join_never"][0], str) \
                         and not join_never(checked["herdr_join_never"][0]) >= join_never(config.get("herdr_join_never")):
@@ -10513,6 +10595,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self.handle_route("DELETE")
 
+    def do_OPTIONS(self):
+        self.handle_route("OPTIONS")
+
 
 def local_call(method, path, body=None, timeout=3):
     req = urllib.request.Request(
@@ -10628,6 +10713,8 @@ def serve():
     load_key()
     load_web_sessions()
     paired[0] = clientlink.Clients(HOME, log)
+    if SCRATCH_HOME and os.environ.get("PEERLINK_TEST_OWNER_TTL_S"):  # a test's daemon: owner runs out in seconds
+        clientlink.OWNER_TTL_S = float(os.environ["PEERLINK_TEST_OWNER_TTL_S"])
     load_messages()
     load_tasks()
     load_feedback()

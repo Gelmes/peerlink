@@ -482,5 +482,137 @@ class StepUpTest(OwnerRig):
         self.assertEqual(self.main("GET", "/api/inbox", "plc_nope")[0], 403)
 
 
+
+class GuiOutsideTest(OwnerRig):
+    """Step 5: a GUI of your own, outside the daemon (docs/design-client-scopes.md)."""
+
+    main = StepUpTest.main
+    audit = ClientTest.audit
+    paired_at = StepUpTest.paired_at
+
+    def raw(self, method, path, headers):
+        conn = http.client.HTTPConnection("127.0.0.1", self.rig.port, timeout=10)
+        conn.request(method, path, headers={"Host": f"127.0.0.1:{self.rig.port}", **headers})
+        r = conn.getresponse()
+        r.read()
+        conn.close()
+        return r.status, r.headers
+
+    def owner_rig(self, answer, ttl):
+        rig = Rig(env={"PEERLINK_TEST_ANSWER": answer, "PEERLINK_TEST_OWNER_TTL_S": str(ttl)})
+        rig.__enter__()
+        self.addCleanup(rig.__exit__, None, None, None)
+        self.rig = rig
+        return rig
+
+    def owner(self, rig, name="gui", origin=None):
+        code, out = self.app("POST", "/register", body={"name": name, "scopes": ["owner"], **({"origin": origin} if origin else {})})
+        self.assertEqual(code, 200, out)
+        rig.call("POST", "/api/inbox", {"kind": "approval", "id": out["id"], "action": "approve"}, user=True)
+        self.assertEqual(self.status(out["token"], "active")["status"], "active")
+        return out["token"]
+
+    def test_owner_lasts_its_hour_then_comes_back_only_with_allow_on_screen(self):
+        rig = self.owner_rig("yes", 3)
+        token = self.owner(rig)
+        me = self.app("GET", "/me", token)[1]
+        self.assertIn("owner", me["scopes"])
+        self.assertGreater(me["owner_until"], time.time())
+        self.assertEqual(self.main("GET", "/api/config", token)[0], 200)
+        time.sleep(3.5)
+        # Run out: what's below owner still works, owner doesn't.
+        me = self.app("GET", "/me", token)[1]
+        self.assertEqual((me["scopes"], me["granted"][-1]), (["read", "converse", "manage"], "owner"))
+        self.assertEqual(self.main("GET", "/api/config", token)[0], 403)
+        self.assertEqual(self.main("GET", "/api/inbox", token)[0], 200)
+        # A refresh asks on screen; on yes, a new token with owner again, and the old one works a minute more.
+        code, out = self.app("POST", "/refresh", token)
+        self.assertEqual(code, 200, out)
+        self.assertNotEqual(out["token"], token)
+        self.assertIn("owner", out["scopes"])
+        self.assertEqual(self.main("GET", "/api/config", out["token"])[0], 200)
+        self.assertEqual(self.main("GET", "/api/inbox", token)[0], 200)
+        self.assertEqual(self.app("POST", "/refresh", token)[0], 409)
+        self.assertIn("yes", [e.get("step_up") for e in self.audit() if e.get("call") == "refresh owner"])
+
+    def test_a_no_on_screen_leaves_a_run_out_owner_below_owner(self):
+        rig = self.owner_rig("yes", 2)
+        token = self.owner(rig)
+        rig.env["PEERLINK_TEST_ANSWER"] = "no"
+        rig.crash()
+        time.sleep(2.5)
+        code, out = self.app("POST", "/refresh", token)
+        self.assertEqual((code, out.get("step_up")), (403, True), out)
+        self.assertEqual(self.main("GET", "/api/config", token)[0], 403)
+        self.assertEqual(self.main("GET", "/api/inbox", token)[0], 200)
+
+    def test_owner_given_from_setup_also_runs_out(self):
+        rig = self.owner_rig("yes", 2)
+        token = ClientTest.pair(self, "phone")
+        code, out = rig.call("PUT", "/api/clients/phone", {"scopes": ["owner"]}, user=True)
+        self.assertEqual(code, 202, out)
+        self.assertIn("owner", self.status_scopes(token, "owner"))
+        time.sleep(2.5)
+        self.assertNotIn("owner", self.app("GET", "/me", token)[1]["scopes"])
+
+    def status_scopes(self, token, want, timeout=5):
+        end = time.time() + timeout
+        while True:
+            scopes = self.app("GET", "/me", token)[1]["scopes"]
+            if want in scopes or time.time() > end:
+                return scopes
+            time.sleep(0.1)
+
+    def test_any_app_may_refresh_its_token(self):
+        token = self.paired_at(self.owner_rig("yes", 3600), "phone", ["read", "converse", "manage"])
+        code, out = self.app("POST", "/refresh", token)
+        self.assertEqual(code, 200, out)
+        self.assertEqual((out["scopes"], "owner_until" in out), (["read", "converse", "manage"], False))
+        self.assertEqual(self.app("GET", "/me", out["token"])[0], 200)
+        self.assertEqual(self.app("POST", "/refresh", "plc_nope")[0], 401)
+
+    def test_only_the_page_an_app_named_may_call_with_its_token(self):
+        rig = self.owner_rig("yes", 3600)
+        self.assertEqual(self.app("POST", "/register", body={"name": "bad", "origin": "http://x/path"})[0], 400)
+        gui = "http://localhost:5173"
+        ask = {"Origin": gui, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "authorization"}
+        self.assertEqual(self.raw("OPTIONS", "/api/inbox", ask)[0], 403)  # nobody named it yet
+        token = self.owner(rig, origin=gui)
+        item_origin = self.app("GET", "/me", token)[1]["origin"]
+        self.assertEqual(item_origin, gui)
+        code, h = self.raw("OPTIONS", "/api/inbox", ask)
+        self.assertEqual((code, h["Access-Control-Allow-Origin"]), (204, gui))
+        self.assertIn("Authorization", h["Access-Control-Allow-Headers"])
+        self.assertIsNone(h["Access-Control-Allow-Credentials"])
+        self.assertEqual(self.raw("OPTIONS", "/api/inbox", {**ask, "Origin": "http://evil.example"})[0], 403)
+        auth = {"Authorization": f"Bearer {token}"}
+        for path in ("/api/inbox", "/api/client/me"):
+            code, h = self.raw("GET", path, {**auth, "Origin": gui})
+            self.assertEqual((code, h["Access-Control-Allow-Origin"]), (200, gui), path)
+            self.assertIsNone(self.raw("GET", path, {**auth, "Origin": "http://evil.example"})[1]["Access-Control-Allow-Origin"])
+        # Another app's token from that page gets no CORS: the origin is the app's own.
+        other = self.paired_at(rig, "phone", ["read"])
+        self.assertIsNone(self.raw("GET", "/api/inbox", {"Authorization": f"Bearer {other}", "Origin": gui})[1]["Access-Control-Allow-Origin"])
+        # Switched off, its page can't even ask.
+        rig.call("PUT", "/api/clients/gui", {"enabled": False})
+        self.assertEqual(self.raw("OPTIONS", "/api/inbox", ask)[0], 403)
+
+    def test_the_web_ui_can_be_switched_off_by_an_owner_and_back_on_by_anyone(self):
+        rig = self.owner_rig("yes", 3600)
+        token = self.owner(rig)
+        self.assertEqual(rig.call("PUT", "/api/config", {"serve_ui": False})[0], 403)  # the key can't
+        self.assertEqual(rig.call("GET", "/api/inbox", user=True)[0], 200)
+        self.assertEqual(self.main("PUT", "/api/config", token, {"serve_ui": False})[0], 200)
+        self.assertEqual(self.raw("GET", "/", {})[0], 404)
+        self.assertEqual(rig.call("GET", "/api/inbox", user=True)[0], 401)  # the browser's sign-in no longer counts
+        self.assertEqual(rig.call("POST", "/api/web/link", {})[0], 409)
+        # The API is still there for the GUI and for agents.
+        self.assertEqual(self.main("GET", "/api/inbox", token)[0], 200)
+        self.assertEqual(rig.call("GET", "/api/peers")[0], 200)
+        self.assertEqual(rig.call("PUT", "/api/config", {"serve_ui": True})[0], 200)
+        self.assertEqual(rig.call("GET", "/api/inbox", user=True)[0], 200)
+        self.assertEqual(self.raw("GET", "/", {"Cookie": rig.cookie})[0], 200)
+
+
 if __name__ == "__main__":
     unittest.main()

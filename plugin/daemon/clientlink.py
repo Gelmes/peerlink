@@ -26,6 +26,13 @@ PENDING_TTL_S = 86400
 MAX_PENDING = 3
 AUDIT_MAX = 5 * 1024 * 1024
 CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O, 1/I
+# Owner lasts this long after it was granted or last refreshed (POST /api/client/refresh); after that the app holds
+# what's below owner until a refresh gets a yes on this machine's screen. A GUI keeps refreshing while it runs.
+OWNER_TTL_S = 3600
+# A refreshed token's old one still works this long, for calls already on their way.
+OLD_TOKEN_GRACE_S = 60
+# A page's origin an app may name at pairing, so a GUI served from it may call the daemon (CORS): scheme, host, port.
+ORIGIN_RE = re.compile(r"^https?://(\[[0-9a-f:]+\]|[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?)(:[0-9]{1,5})?$")
 
 # What a client may do, each scope including the ones before it (docs/design-client-scopes.md):
 #   read      see agents, tasks, messages, the roster
@@ -67,6 +74,16 @@ def describe(scopes):
                       "your agents: clear, rename, move and schedule them",
             "owner": "do everything you do in the web UI, including pairing other apps, chat channels, auto-approve, "
                      "rules, deleting and the key"}[top]
+
+
+def origin_of(value):
+    """(origin, None) for an origin an app may name at pairing, ("", None) for none, or (None, why not)."""
+    if value in (None, ""):
+        return "", None
+    o = str(value).strip().lower().rstrip("/")
+    if not ORIGIN_RE.match(o):
+        return None, "origin is a page's scheme, host and port, like http://localhost:5173"
+    return o, None
 
 
 def _sha(token):
@@ -127,15 +144,19 @@ class Clients:
 
     # Pairing
 
-    def register(self, name, ip="", scopes=None, local=False):
+    def register(self, name, ip="", scopes=None, local=False, origin=None):
         """(code, body): a pairing request for `scopes` (asked()). The token is returned once, here, and works only
-        after you approve. `local` says the request came from this machine, where agents run too."""
+        after you approve. `local` says the request came from this machine, where agents run too. `origin`: the page
+        a GUI is served from, which may then call the daemon from a browser (CORS) with this app's token."""
         name = str(name or "").strip().lower()
         if not NAME_RE.match(name):
             return 400, {"error": "name is 1-31 characters: a-z first, then a-z, 0-9 or -"}
         want = asked(scopes)
         if want is None:
             return 400, {"error": f"scopes are some of {', '.join(SCOPES)}"}
+        origin, why = origin_of(origin)
+        if why:
+            return 400, {"error": why}
         with self.mu:
             pending = self._live_pending()
             if len(pending) >= MAX_PENDING:
@@ -145,19 +166,20 @@ class Clients:
             n = max([int(p["id"][2:]) for p in self.data["pending"] if p["id"][2:].isdigit()] + [self.data.get("next", 0)]) + 1
             self.data["next"] = n
             req = {"id": f"pc{n}", "name": name, "code": code, "token_sha256": _sha(token), "created": time.time(), "ip": ip,
-                   "scopes": want, "local": bool(local)}
+                   "scopes": want, "local": bool(local), **({"origin": origin} if origin else {})}
             self.data["pending"] = pending + [req]
             self.save()
         self.audit(admin="register", client=name, code=code, id=req["id"], scopes=want)
         self.log("clients", "pairing request from", name, "code", code, "for", "+".join(want))
         return 200, {"token": token, "code": code, "id": req["id"], "status": "pending", "scopes": want,
+                     **({"origin": origin} if origin else {}),
                      "note": "approve the pairing in the peerlink web UI's Inbox; check the code matches"
                              + ("; owner also takes a yes on that machine's screen" if "owner" in want else "")}
 
     @staticmethod
     def _shown(p):
         return {**{k: p[k] for k in ("id", "name", "code", "created")}, "scopes": asked(p.get("scopes")),
-                "ip": p.get("ip", ""), "local": bool(p.get("local"))}
+                "ip": p.get("ip", ""), "local": bool(p.get("local")), "origin": p.get("origin", "")}
 
     def pending(self):
         with self.mu:
@@ -190,7 +212,8 @@ class Clients:
                 old = self.data["clients"].get(req["name"])
                 self.data["clients"][req["name"]] = {"token_sha256": req["token_sha256"], "enabled": True,
                                                      "paired": time.time(), "last_used": 0, "code": req["code"],
-                                                     "scopes": want}
+                                                     "scopes": want, **({"origin": req["origin"]} if req.get("origin") else {}),
+                                                     **({"owner_until": time.time() + OWNER_TTL_S} if "owner" in want else {})}
             self.save()
         what = "approve" if approve else "deny"
         self.audit(admin=what, client=req["name"], code=req["code"], id=pid, via=via, replaced=bool(approve and old),
@@ -207,10 +230,12 @@ class Clients:
         if not token:
             return None, None
         h = _sha(token)
-        found = None
+        found, now = None, time.time()
         with self.mu:
             for name, c in self.data["clients"].items():
                 if hmac.compare_digest(c["token_sha256"], h):
+                    found = (name, c)
+                elif c.get("old_sha256") and c.get("old_until", 0) > now and hmac.compare_digest(c["old_sha256"], h):
                     found = (name, c)
             if found:
                 return found[0], dict(found[1])
@@ -220,9 +245,58 @@ class Clients:
         return None, None
 
     @staticmethod
-    def scopes_of(rec):
-        """A client's scopes, highest last; one paired before scopes existed keeps what it could do then."""
+    def granted(rec):
+        """The scopes a client was given, highest last, owner even once it has run out; one paired before scopes
+        existed keeps what it could do then."""
         return [s for s in SCOPES if s in grant(rec.get("scopes") if "scopes" in rec else DEFAULT_SCOPES)]
+
+    @staticmethod
+    def scopes_of(rec, now=None):
+        """What a client may do now, highest last. Owner counts only until owner_until (OWNER_TTL_S after it was
+        granted or refreshed); after that, what's below it."""
+        have = Clients.granted(rec)
+        if "owner" in have and rec.get("owner_until", 0) <= (now or time.time()):
+            have.remove("owner")
+        return have
+
+    def refresh(self, token, confirmed=False):
+        """(code, body): a new token for the client holding `token`; the old one keeps working OLD_TOKEN_GRACE_S more.
+        An owner app's owner runs OWNER_TTL_S from now. Once it has run out it comes back only when `confirmed` (a yes
+        on this machine's screen): 409 with confirm until then."""
+        h, now = _sha(token or ""), time.time()
+        with self.mu:
+            name = next((n for n, c in self.data["clients"].items() if hmac.compare_digest(c["token_sha256"], h)), None)
+            if name is None:
+                old = any(c.get("old_sha256") and hmac.compare_digest(c["old_sha256"], h) for c in self.data["clients"].values())
+                return (409, {"error": "this token was already refreshed: use the new one"}) if old else \
+                    (401, {"error": "unknown token: pair first with POST /api/client/register"})
+            c = self.data["clients"][name]
+            if not c.get("enabled", True):
+                return 403, {"error": "this app is switched off in the peerlink web UI (Setup, Controls)"}
+            owner = "owner" in self.granted(c)
+            lapsed = owner and c.get("owner_until", 0) <= now
+            if lapsed and not confirmed:
+                return 409, {"error": "owner ran out; it comes back with a yes on this machine's screen", "confirm": True,
+                             "client": name}
+            new = "plc_" + secrets.token_urlsafe(32)
+            c["old_sha256"], c["old_until"], c["token_sha256"] = c["token_sha256"], now + OLD_TOKEN_GRACE_S, _sha(new)
+            if owner:
+                c["owner_until"] = now + OWNER_TTL_S
+            self.save()
+            out = {"token": new, "scopes": self.scopes_of(c, now), **({"owner_until": int(c["owner_until"])} if owner else {})}
+        self.audit(admin="refresh", client=name, **({"owner_again": True} if lapsed else {}))
+        return 200, out
+
+    def origin_of_token(self, token):
+        """The page origin the switched-on app holding `token` named at pairing, or ""."""
+        name, rec = self.who(token)
+        return rec.get("origin", "") if rec and not rec.get("pending") and rec.get("enabled", True) else ""
+
+    def origin_allowed(self, origin):
+        """Whether a switched-on paired app named this page origin at pairing: a browser there may ask (CORS preflight)."""
+        o = str(origin or "").lower()
+        with self.mu:
+            return bool(o) and any(c.get("origin") == o and c.get("enabled", True) for c in self.data["clients"].values())
 
     def used(self, name):
         with self.mu:
@@ -236,7 +310,9 @@ class Clients:
     def view(self):
         with self.mu:
             return {"clients": [{"name": n, "enabled": c.get("enabled", True), "paired": c.get("paired", 0),
-                                 "last_used": c.get("last_used", 0), "scopes": self.scopes_of(c)}
+                                 "last_used": c.get("last_used", 0), "scopes": self.scopes_of(c),
+                                 "granted": self.granted(c), "origin": c.get("origin", ""),
+                                 **({"owner_until": int(c.get("owner_until", 0))} if "owner" in self.granted(c) else {})}
                                 for n, c in sorted(self.data["clients"].items())],
                     "pending": [self._shown(p) for p in self._live_pending()]}
 
@@ -269,6 +345,8 @@ class Clients:
             if "owner" in give and "owner" not in had and not confirmed:
                 return 409, {"error": "owner is granted only with a yes on this machine's screen", "confirm": True}
             c["scopes"] = give
+            if "owner" in give and "owner" not in had:
+                c["owner_until"] = time.time() + OWNER_TTL_S
             self.save()
         self.audit(admin="scopes", client=name, scopes=give, had=had, via=via)
         return 200, self.view()
