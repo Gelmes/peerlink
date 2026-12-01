@@ -584,8 +584,10 @@ function banners(st){
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-stalerun]');if(!b)return;b.disabled=true;
   try{const r=await post('/api/agents/reload',{ids:b.dataset.stalerun.split(',').filter(Boolean)});
     if(r.error)throw new Error(r.error);
-    const sk=(r.skipped||[]).map(x=>`${x.name}: ${x.why}`);
-    PL.toast((r.sent?.length?`Reloading ${r.sent.join(', ')}.`:'No agent reloaded.')+(sk.length?` Not now: ${sk.join('; ')}`:''),{kind:sk.length&&!r.sent?.length?'bad':'ok',ms:sk.length?12000:5000});
+    // Short: busy agents reload by themselves when their turn ends, so they're named, not explained one by one.
+    const sk=r.skipped||[],busy=sk.filter(x=>/turn|working/.test(x.why)).map(x=>x.name),other=sk.filter(x=>!/turn|working/.test(x.why));
+    PL.toast([r.sent?.length?`Reloading ${r.sent.join(', ')}.`:'No agent reloaded.',busy.length?`Busy, reloads after its turn: ${busy.join(', ')}.`:'',
+      ...other.map(x=>`${x.name}: ${x.why}.`)].filter(Boolean).join(' '),{kind:sk.length&&!r.sent?.length?'bad':'ok',ms:sk.length?9000:5000});
     refresh(true).catch(()=>{})}
   catch(err){PL.toast(`Reload failed: ${err.message||err}`,{kind:'bad'})}
   finally{b.disabled=false}});

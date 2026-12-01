@@ -380,7 +380,7 @@ button.row:disabled{opacity:1;cursor:default}
   .sheet-wrap.on .sheet{transform:none}}
 
 /* ---- Toasts: a dark pill from the bottom (the top while a sheet is open), with Undo ----------------------------- */
-.toasts{position:fixed;left:calc(50% + var(--side-w)/2);bottom:calc(24px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);z-index:70;display:flex;flex-direction:column;gap:8px;align-items:center;width:max-content;max-width:calc(100vw - 32px);pointer-events:none}
+.toasts{position:fixed;left:calc(50% + var(--side-w)/2);bottom:calc(24px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);z-index:70;display:flex;flex-direction:column;gap:8px;align-items:center;width:max-content;max-width:min(640px,calc(100vw - var(--side-w,0px) - 32px));pointer-events:none}
 @media (max-width:899px){.toasts{bottom:calc(var(--tabbar-h) + 12px + env(safe-area-inset-bottom,0px))}}
 body.sheet-open .toasts{bottom:auto;top:calc(16px + env(safe-area-inset-top,0px))}
 .toast{display:flex;align-items:center;gap:10px;min-height:44px;padding:8px 16px 8px 14px;border-radius:var(--r14);background:var(--toast);color:var(--toast-fg);box-shadow:var(--shadow-lg);
