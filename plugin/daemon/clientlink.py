@@ -32,6 +32,10 @@ OWNER_TTL_S = 3600
 # A refreshed token's old one still works this long, for calls already on their way.
 OLD_TOKEN_GRACE_S = 60
 # A page's origin an app may name at pairing, so a GUI served from it may call the daemon (CORS): scheme, host, port.
+# An invite (Setup, Paired apps, Invite an app) pairs one app at once, with no Inbox approval: a one-use secret you
+# hand to that app, from this machine's web UI. It runs out this soon, and never gives owner.
+INVITE_TTL_S = 600
+MAX_INVITES = 5
 ORIGIN_RE = re.compile(r"^https?://(\[[0-9a-f:]+\]|[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?)(:[0-9]{1,5})?$")
 
 # What a client may do, each scope including the ones before it (docs/design-client-scopes.md):
@@ -101,7 +105,7 @@ class Clients:
         self.home, self.log = home, log
         self.path = os.path.join(home, "clients.json")
         self.mu = threading.Lock()
-        self.data = {"clients": {}, "pending": []}
+        self.data = {"clients": {}, "pending": [], "invites": []}
         self.load()
 
     # State
@@ -113,7 +117,9 @@ class Clients:
         except (OSError, ValueError):
             return
         if isinstance(d, dict):
-            self.data = {"clients": dict(d.get("clients") or {}), "pending": list(d.get("pending") or [])}
+            self.data = {"clients": dict(d.get("clients") or {}), "pending": list(d.get("pending") or []),
+                         "invites": list(d.get("invites") or []),
+                         **{k: d[k] for k in ("next", "next_invite") if isinstance(d.get(k), int)}}
 
     def save(self):
         tmp = self.path + ".tmp"
@@ -144,10 +150,11 @@ class Clients:
 
     # Pairing
 
-    def register(self, name, ip="", scopes=None, local=False, origin=None):
+    def register(self, name, ip="", scopes=None, local=False, origin=None, invite=None):
         """(code, body): a pairing request for `scopes` (asked()). The token is returned once, here, and works only
         after you approve. `local` says the request came from this machine, where agents run too. `origin`: the page
-        a GUI is served from, which may then call the daemon from a browser (CORS) with this app's token."""
+        a GUI is served from, which may then call the daemon from a browser (CORS) with this app's token. With an
+        `invite` you made in the web UI, the app is paired at once (redeem())."""
         name = str(name or "").strip().lower()
         if not NAME_RE.match(name):
             return 400, {"error": "name is 1-31 characters: a-z first, then a-z, 0-9 or -"}
@@ -157,6 +164,8 @@ class Clients:
         origin, why = origin_of(origin)
         if why:
             return 400, {"error": why}
+        if invite not in (None, ""):
+            return self.redeem(name, str(invite), want, ip, local, origin)
         with self.mu:
             pending = self._live_pending()
             if len(pending) >= MAX_PENDING:
@@ -175,6 +184,84 @@ class Clients:
                      **({"origin": origin} if origin else {}),
                      "note": "approve the pairing in the peerlink web UI's Inbox; check the code matches"
                              + ("; owner also takes a yes on that machine's screen" if "owner" in want else "")}
+
+    # Invites
+
+    def _live_invites(self, now=None):
+        now = now or time.time()
+        return [i for i in self.data.get("invites", []) if now - i["created"] < INVITE_TTL_S]
+
+    def invite(self, scopes, via):
+        """(code, body): a one-use invite that pairs one app with `scopes` (read, converse or manage; never owner) for
+        INVITE_TTL_S. The secret is returned once, here; only its hash is kept."""
+        want = asked(scopes)
+        if want is None:
+            return 400, {"error": f"scopes are some of {', '.join(SCOPES)}"}
+        if "owner" in want:
+            return 400, {"error": "an invite gives read, converse or manage; owner is granted only in the Inbox, "
+                                  "with a yes on this machine's screen"}
+        with self.mu:
+            live = self._live_invites()
+            if len(live) >= MAX_INVITES:
+                return 429, {"error": f"{len(live)} invites are already open; revoke one or let it run out first"}
+            secret = "pli_" + secrets.token_urlsafe(24)
+            n = self.data.get("next_invite", 0) + 1
+            inv = {"id": f"iv{n}", "sha256": _sha(secret), "created": time.time(), "scopes": want}
+            self.data["next_invite"], self.data["invites"] = n, live + [inv]
+            self.save()
+        self.audit(admin="invite", id=inv["id"], scopes=want, via=via)
+        self.log("clients", "invite", inv["id"], "for", "+".join(want), "via", via)
+        return 200, {"invite": secret, "id": inv["id"], "scopes": want, "expires": int(inv["created"] + INVITE_TTL_S)}
+
+    def revoke_invite(self, iid, via):
+        with self.mu:
+            live = self._live_invites()
+            if not any(i["id"] == iid for i in live):
+                return 404, {"error": f"no open invite {iid}"}
+            self.data["invites"] = [i for i in live if i["id"] != iid]
+            self.save()
+        self.audit(admin="revoke-invite", id=iid, via=via)
+        return 200, self.view()
+
+    def redeem(self, name, secret, want, ip, local, origin):
+        """Pair `name` at once with an open invite, used up here. It gets what it asked for, never more than the
+        invite gives. One paired from another machine is held to the address it paired from (pinned_ip_ok())."""
+        h = _sha(secret)
+        with self.mu:
+            live = self._live_invites()
+            inv = next((i for i in live if hmac.compare_digest(i["sha256"], h)), None)
+            if inv is None:
+                return 403, {"error": "that invite has run out or was already used: make a new one in the peerlink "
+                                      "web UI (Setup, Controls, Paired apps)"}
+            give = [s for s in want if s in inv["scopes"]] or inv["scopes"][:1]
+            token = "plc_" + secrets.token_urlsafe(32)
+            old = self.data["clients"].get(name)
+            self.data["invites"] = [i for i in live if i is not inv]
+            self.data["clients"][name] = {"token_sha256": _sha(token), "enabled": True, "paired": time.time(),
+                                          "last_used": 0, "scopes": give, "invite": inv["id"],
+                                          **({"ip": str(ip)} if ip and not local else {}),
+                                          **({"origin": origin} if origin else {})}
+            self.save()
+        self.audit(admin="redeem", client=name, id=inv["id"], scopes=give, ip=ip, replaced=bool(old))
+        self.log("clients", "invite", inv["id"], "paired", name, "from", ip or "local", "for", "+".join(give))
+        return 200, {"token": token, "status": "active", "name": name, "scopes": give,
+                     **({"origin": origin} if origin else {})}
+
+    def pinned_ip_ok(self, ip, token=None):
+        """Whether an app paired by invite from another machine calls from the address it paired from: any such
+        switched-on app (token None, so the call reaches the handler), or the one holding `token`."""
+        ip = str(ip or "")
+        if not ip:
+            return False
+        now = time.time()
+        with self.mu:
+            if token is None:
+                return any(c.get("ip") == ip and c.get("enabled", True) for c in self.data["clients"].values())
+            h = _sha(token)
+            return any(c.get("ip") == ip and (hmac.compare_digest(c["token_sha256"], h)
+                                              or bool(c.get("old_sha256")) and c.get("old_until", 0) > now
+                                              and hmac.compare_digest(c["old_sha256"], h))
+                       for c in self.data["clients"].values())
 
     @staticmethod
     def _shown(p):
@@ -311,10 +398,12 @@ class Clients:
         with self.mu:
             return {"clients": [{"name": n, "enabled": c.get("enabled", True), "paired": c.get("paired", 0),
                                  "last_used": c.get("last_used", 0), "scopes": self.scopes_of(c),
-                                 "granted": self.granted(c), "origin": c.get("origin", ""),
+                                 "granted": self.granted(c), "origin": c.get("origin", ""), "ip": c.get("ip", ""),
                                  **({"owner_until": int(c.get("owner_until", 0))} if "owner" in self.granted(c) else {})}
                                 for n, c in sorted(self.data["clients"].items())],
-                    "pending": [self._shown(p) for p in self._live_pending()]}
+                    "pending": [self._shown(p) for p in self._live_pending()],
+                    "invites": [{"id": i["id"], "scopes": i["scopes"], "created": i["created"],
+                                 "expires": int(i["created"] + INVITE_TTL_S)} for i in self._live_invites()]}
 
     def set_enabled(self, name, on, via):
         with self.mu:
@@ -362,5 +451,5 @@ class Clients:
     def clear(self):
         """Start clean: every pairing goes."""
         with self.mu:
-            self.data = {"clients": {}, "pending": []}
+            self.data = {"clients": {}, "pending": [], "invites": []}
             self.save()

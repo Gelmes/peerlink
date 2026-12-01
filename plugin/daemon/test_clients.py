@@ -295,6 +295,92 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.app("GET", "/me", token)[1]["scopes"], ["read", "converse", "manage"])
 
 
+class InviteTest(unittest.TestCase):
+    """An invite you make in the web UI pairs one app at once, from this machine or another, with no Inbox step."""
+
+    setUp = ClientTest.setUp
+    app = ClientTest.app
+
+    def invite(self, scopes=("manage",)):
+        return self.rig.user("POST", "/api/clients/invites", {"scopes": list(scopes)})
+
+    def remote(self, method, path, token=None, body=None, ip="127.0.0.2"):
+        # Another machine, as the daemon sees it: a caller whose address isn't 127.0.0.1 (see ClientTest).
+        conn = http.client.HTTPConnection("127.0.0.1", self.rig.port, timeout=10, source_address=(ip, 0))
+        try:
+            conn.request(method, path, body=None if body is None else json.dumps(body),
+                         headers={"Host": f"tower.example:{self.rig.port}", "Content-Type": "application/json",
+                                  **({"Authorization": f"Bearer {token}"} if token else {})})
+        except OSError:
+            self.skipTest(f"can't connect from {ip} here")
+        r = conn.getresponse()
+        try:
+            return r.status, json.loads(r.read() or b"{}")
+        finally:
+            conn.close()
+
+    def test_an_invite_pairs_an_app_at_once_and_only_once(self):
+        inv = self.invite(["converse"])
+        self.assertTrue(inv["invite"].startswith("pli_"))
+        self.assertEqual((inv["scopes"], inv["port"]), (["read", "converse"], self.rig.port))
+        self.assertIn("listening", inv)
+        self.assertEqual([i["id"] for i in self.rig.user("GET", "/api/clients")["invites"]], [inv["id"]])
+        # It asks for more than the invite gives, and gets what the invite gives.
+        code, out = self.app("POST", "/register", body={"name": "phone", "invite": inv["invite"], "scopes": ["manage"]})
+        self.assertEqual((code, out["status"], out["scopes"]), (200, "active", ["read", "converse"]), out)
+        self.assertEqual(self.app("GET", "/inbox", out["token"])[0], 200)
+        self.assertEqual(self.rig.user("GET", "/api/inbox")["items"], [])  # nothing waited for you
+        # Used up: a second app with it is turned away, and the invite is gone from the list.
+        self.assertEqual(self.app("POST", "/register", body={"name": "other", "invite": inv["invite"]})[0], 403)
+        self.assertEqual(self.rig.user("GET", "/api/clients")["invites"], [])
+        # Neither secret is kept.
+        with open(os.path.join(self.rig.home, "clients.json")) as f:
+            kept = f.read()
+        self.assertNotIn(inv["invite"], kept)
+        self.assertNotIn(out["token"], kept)
+
+    def test_only_you_make_an_invite_and_it_never_gives_owner(self):
+        self.assertEqual(self.rig.call("POST", "/api/clients/invites", {"scopes": ["read"]})[0], 403)  # an agent's key
+        self.assertEqual(self.rig.call("POST", "/api/clients/invites", {"scopes": ["owner"]}, user=True)[0], 400)
+        # An app below owner can't make one either.
+        inv = self.invite(["manage"])
+        tok = self.app("POST", "/register", body={"name": "phone", "invite": inv["invite"]})[1]["token"]
+        h = {"Host": f"127.0.0.1:{self.rig.port}", "Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+        conn = http.client.HTTPConnection("127.0.0.1", self.rig.port, timeout=10)
+        conn.request("POST", "/api/clients/invites", body="{}", headers=h)
+        self.assertEqual(conn.getresponse().status, 403)
+        conn.close()
+
+    def test_a_revoked_invite_pairs_nothing(self):
+        inv = self.invite()
+        self.rig.user("DELETE", f"/api/clients/invites/{inv['id']}")
+        self.assertEqual(self.app("POST", "/register", body={"name": "phone", "invite": inv["invite"]})[0], 403)
+        self.assertEqual(self.app("POST", "/register", body={"name": "phone", "invite": "pli_nope"})[0], 403)
+
+    def test_another_machine_pairs_by_invite_and_calls_only_from_where_it_paired(self):
+        # Without an invite or a listed network, another machine can't even ask to pair.
+        self.assertEqual(self.remote("POST", "/api/client/register", body={"name": "laptop"})[0], 403)
+        self.assertEqual(self.rig.user("GET", "/api/clients")["pending"], [])
+        inv = self.invite()
+        code, out = self.remote("POST", "/api/client/register", body={"name": "laptop", "invite": inv["invite"]})
+        self.assertEqual((code, out.get("status")), (200, "active"), out)
+        token = out["token"]
+        self.assertEqual(self.remote("GET", "/api/client/me", token)[1]["status"], "active")
+        self.assertEqual(self.remote("GET", "/api/client/inbox", token)[0], 200)
+        self.assertEqual(self.rig.user("GET", "/api/clients")["clients"][0]["ip"], "127.0.0.2")
+        # The same token from another address is refused, and the rest of the API stays this machine's.
+        self.assertEqual(self.remote("GET", "/api/client/inbox", token, ip="127.0.0.3")[0], 403)
+        self.assertEqual(self.remote("GET", "/api/health")[0], 403)
+        self.assertEqual(self.remote("GET", "/api/config", token)[0], 403)
+        # Its token refreshes from where it paired, and the new one keeps working there.
+        code, ref = self.remote("POST", "/api/client/refresh", token)
+        self.assertEqual(code, 200, ref)
+        self.assertEqual(self.remote("GET", "/api/client/me", ref["token"])[1]["status"], "active")
+        # Switched off, it's shut out.
+        self.rig.user("PUT", "/api/clients/laptop", {"enabled": False})
+        self.assertEqual(self.remote("GET", "/api/client/me", ref["token"])[0], 403)
+
+
 class OwnerRig(unittest.TestCase):
     """A rig whose on-screen questions get a canned answer, standing in for you."""
 

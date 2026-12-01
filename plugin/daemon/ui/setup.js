@@ -535,7 +535,10 @@ const appRows=()=>{const a=S.apps;if(!a)return row({icon:'agents',title:'Paired 
   const list=(a.clients||[]).map(c=>`<div class="row"><span class="row-main"><span class="row-t">${esc(c.name)}</span>
     <span class="row-s">${esc(top(c.scopes))} access${(c.granted||[]).includes('owner')&&!(c.scopes||[]).includes('owner')?' (owner ran out; it asks on screen to refresh)':''}${c.origin?` · pages at <span class="mono">${esc(c.origin)}</span>`:''} · paired ${PL.ago(c.paired)} ago · ${c.last_used?`last used ${PL.ago(c.last_used)} ago`:'not used yet'} · <button type="button" class="su-link" data-su="appscope" data-arg="${esc(c.name)}">Access</button> · <button type="button" class="su-link" data-su="appdel" data-arg="${esc(c.name)}">Remove</button></span></span>
     <span class="row-v">${sw(c.enabled,`${c.name} on`,`data-su-tog="app" data-arg="${esc(c.name)}"`)}</span></div>`);
-  return [...pend,...list].join('')||row({icon:'agents',title:'No paired apps',sub:'An app on this machine pairs with POST /api/client/register; you approve it in the Inbox. It can then answer, approve and send in your name.'})};
+  const inv=(a.invites||[]).map(i=>`<div class="row"><span class="row-main"><span class="row-t">Invite ${esc(i.id)}</span>
+    <span class="row-s">${esc(top(i.scopes))} access · works once · runs out in ${Math.max(1,Math.round((i.expires-Date.now()/1000)/60))} min · <button type="button" class="su-link" data-su="invdel" data-arg="${esc(i.id)}">Revoke</button></span></span></div>`);
+  const invite=row({act:'appinvite',icon:'plus',title:'Invite an app',sub:'A link that pairs one app at once, from this machine or another: no Inbox step. Works once, for 10 minutes.'});
+  return [...pend,...inv,...list].join('')+invite};
 TOG.app=async(n,on)=>{const set=async v=>{const r=await PL.put('/api/clients/'+enc(n),{enabled:v});if(r.error)PL.toast(r.error,{kind:'bad'});await loadApps();return !r.error};
   return await set(on)&&!!PL.toast(on?`${n} can act for you again`:`${n} is off: it can no longer act for you`,{undo:()=>set(!on)})};
 // What a paired app may do. Less is immediate; more is yours, and owner is asked once more on this machine's screen.
@@ -547,6 +550,29 @@ ACT.appscope=n=>{const c=(S.apps?.clients||[]).find(x=>x.name===n);if(!c)return;
       PL.toast(r.asked?(r.note||'Asked on this machine’s screen'):`${n} now has ${v} access`);await loadApps()}})};
 ACT.appdel=async n=>{if(!await ask(`Remove ${n}? Its token stops working; to use it again it pairs again.`,{ok:'Remove'}))return;
   const r=await PL.del('/api/clients/'+enc(n));if(r.error)tell(r.error);else PL.toast(`${n} removed`);await loadApps()};
+// An invite: a one-use link that pairs one app at once. You paste it into the app, which pairs with it.
+const INVITE_SCOPES=['read','converse','manage'];
+ACT.appinvite=()=>sheet({title:'Invite an app',saveLabel:'Make invite',
+  body:field('Access',`<select name="scope">${INVITE_SCOPES.map(k=>`<option value="${k}"${k==='manage'?' selected':''}>${esc(SCOPE_WORDS[k])}</option>`).join('')}</select>`,
+    'An invite never gives owner: that is asked for in the Inbox, and once more on this machine’s screen.')
+    +'<p class="hint">You get a link that works once, for 10 minutes. Paste it into the app; it pairs at once, with no Inbox step. An app on another machine then calls only from the address it paired from.</p>',
+  onSave:async f=>{const r=await post('/api/clients/invites',{scopes:[f.elements.scope.value]});if(r.error)return r.error;
+    await loadApps();inviteSheet(r)}});
+function inviteSheet(r){const link=a=>`http://${a}:${r.port}/pair?invite=${enc(r.invite)}&host=${enc(r.host)}`;
+  const addrs=r.addresses?.length?r.addresses:['127.0.0.1'];
+  const warn=r.listening?'':`<div class="su-dg"><b>Other machines can’t reach this one yet</b><p class="hint">peerlink listens on this machine only (listen host ${esc(C().listen_host||'127.0.0.1')}). The link works from this machine, or through an SSH tunnel. For another machine to use it directly, let them connect: this sets the listen host to 0.0.0.0 and restarts the daemon. Other machines still need an invite or the shared token; on Windows, allow Python through the firewall if asked.</p>
+    <button type="button" class="btn btn-out sm" data-su="listenall">Let other machines connect</button></div>`;
+  const h=sheet({title:'Invite ready',body:`${field('Address the app reaches this machine at',`<select name="addr">${addrs.map(a=>`<option>${esc(a)}</option>`).join('')}</select>`,'Tailscale’s comes first when it’s installed. Pick one that works from the app’s machine.')}
+    <div class="su-code"><span class="mono su-ell" data-invlink>${esc(link(addrs[0]))}</span><button type="button" class="btn btn-out sm" data-su="invcopy">Copy</button></div>
+    <p class="hint">Works once, until ${esc(new Date(r.expires*1000).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}))}. Gives ${esc(r.scopes.slice(-1)[0])} access. Anyone holding it can pair, so send it only to the app.</p>${warn}`});
+  const sel=h.el.querySelector('[name=addr]'),out=h.el.querySelector('[data-invlink]');
+  sel.onchange=()=>{out.textContent=link(sel.value)}}
+ACT.invcopy=()=>{const t=document.querySelector('[data-invlink]')?.textContent||'';
+  navigator.clipboard?.writeText(t).then(()=>PL.toast('Invite link copied'),()=>PL.toast("Couldn't copy: the browser said no",{kind:'bad'}))};
+ACT.invdel=async id=>{const r=await PL.del('/api/clients/invites/'+enc(id));if(r.error)tell(r.error);else PL.toast(`Invite ${id} revoked`);await loadApps()};
+ACT.listenall=async()=>{if(!await ask('Let other machines connect? The listen host becomes 0.0.0.0 and the daemon restarts. Agents reconnect by themselves. Other machines still need an invite or the shared token.',{ok:'Let them connect'}))return;
+  const r=await PL.put('/api/config',{listen_host:'0.0.0.0'});if(r.error)return tell(r.error);PL.setCfg(r);
+  await post('/api/restart');PL.toast('Restarting…');setTimeout(()=>location.reload(),2500)};
 ACT.logout=async()=>{await post('/api/web/logout');location.reload()};
 ACT.logoutall=async()=>{if(!await ask('Sign out every browser, including this one?'))return;await post('/api/web/logout',{all:true});location.reload()};
 ACT.rotate=async()=>{if(!await ask('Rotate the key? Every browser is signed out; agents pick up the new key by themselves.'))return;await post('/api/key/rotate');location.reload()};

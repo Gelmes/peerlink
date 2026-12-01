@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.133"
+VERSION = "0.9.134"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -530,6 +530,50 @@ def client_remote_ok(ip):
     if getattr(addr, "ipv4_mapped", None):
         addr = addr.ipv4_mapped
     return any(addr.version == n.version and addr in n for n in remote_nets(config.get("client_remote_nets")) or [])
+
+
+def tailscale_exe():
+    """Tailscale's command line, or "" when it isn't installed."""
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    for path in (r"C:\Program Files\Tailscale\tailscale.exe", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"):
+        if os.path.exists(path):
+            return path
+    return ""
+
+
+def invite_addresses():
+    """Where another machine may reach this daemon, best first: its Tailscale addresses, then this machine's name (which
+    Tailscale's MagicDNS answers to), then its other network addresses. Never loopback or link-local."""
+    tailnet, other = [], []
+    exe = tailscale_exe()
+    if exe:
+        try:
+            out = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True, timeout=3).stdout
+            tailnet += [line.strip() for line in out.splitlines() if line.strip()]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        found = [a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
+    except OSError:
+        found = []
+    cgnat = ipaddress.ip_network("100.64.0.0/10")
+    for ip in found:
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if addr.is_loopback or addr.is_link_local:
+            continue
+        (tailnet if addr in cgnat else other).append(ip)
+    name = socket.gethostname().split(".")[0].lower()
+    return list(dict.fromkeys(tailnet + ([name] if name else []) + other))
+
+
+def listening_beyond_loopback():
+    """Whether other machines can reach this daemon at all: its listen_host isn't a loopback address."""
+    return str(config.get("listen_host", "")).strip().lower() not in ("", "127.0.0.1", "localhost", "::1")
 
 
 NAME_LOOKUP_S = 1.0
@@ -9522,12 +9566,22 @@ class Handler(BaseHTTPRequestHandler):
         reg = paired[0]
         if reg is None:
             return self.reply(503, {"error": "starting up"})
+        ip = self.client_address[0]
+        # From another machine outside client_remote_nets, an app pairs only with an invite, and then calls only from
+        # the address it paired from.
+        listed = not getattr(self, "via_remote", False) or client_remote_ok(ip)
         if rest == ["register"] and method == "POST":
             b = self.body()
-            return self.reply(*reg.register(b.get("name"), self.client_address[0], scopes=b.get("scopes"),
-                                            local=not getattr(self, "via_remote", False), origin=b.get("origin")))
+            if not listed and not b.get("invite"):
+                return self.reply(403, {"error": "from another machine, pair with an invite: make one in this machine's "
+                                                 "peerlink web UI (Setup, Controls, Paired apps, Invite an app)"})
+            return self.reply(*reg.register(b.get("name"), ip, scopes=b.get("scopes"),
+                                            local=not getattr(self, "via_remote", False), origin=b.get("origin"),
+                                            invite=b.get("invite")))
         auth = self.headers.get("Authorization", "")
         token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+        if not listed and not reg.pinned_ip_ok(ip, token):
+            return self.reply(403, {"error": "this app paired from another address: pair it again with a new invite"})
         if rest == ["refresh"] and method == "POST":
             return self.client_refresh(token)
         name, rec = reg.who(token)
@@ -9763,8 +9817,11 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(url.query)
         rest = parts[1:] if parts[:1] == ["api"] else None
 
-        # A paired app on another machine, from a network you listed (client_remote_nets): its own token, nothing else.
-        remote_app = rest and rest[0] == "client" and not self.is_local() and client_remote_ok(self.client_address[0])
+        # A paired app on another machine, from a network you listed (client_remote_nets), or one paired by invite from
+        # the caller's address (or redeeming an invite now): its own token, nothing else.
+        ip = self.client_address[0]
+        remote_app = rest and rest[0] == "client" and not self.is_local() and (
+            client_remote_ok(ip) or rest[1:] == ["register"] or bool(paired[0] and paired[0].pinned_ip_ok(ip)))
         if method == "OPTIONS":
             if not (self.is_local() and self.host_ok() or remote_app):
                 return self.reply(403, {"error": "forbidden"})
@@ -10482,7 +10539,18 @@ class Handler(BaseHTTPRequestHandler):
             web = has("owner")
             via = "the web UI" if web else "key"
             if rest == ["clients"] and method == "GET":
-                return self.reply(200, paired[0].view())
+                return self.reply(200, {**paired[0].view(), "listening": listening_beyond_loopback()})
+            # An invite pairs an app at once, so only you make one: from the browser or an owner app, never the key.
+            if rest == ["clients", "invites"] and method == "POST":
+                if not has("owner"):
+                    return self.reply(403, {"error": "invites are made from the web UI"})
+                code, out = paired[0].invite(self.body().get("scopes") or ["manage"], via)
+                if code == 200:
+                    out.update({"addresses": invite_addresses(), "port": PORT, "host": HOSTNAME,
+                                "listening": listening_beyond_loopback()})
+                return self.reply(code, out)
+            if len(rest) == 3 and rest[1] == "invites" and method == "DELETE":
+                return self.reply(*paired[0].revoke_invite(rest[2], via))
             if len(rest) == 2 and method == "PUT":
                 b = self.body()
                 if "scopes" in b:
