@@ -1,6 +1,6 @@
 # Design: clients with scopes (the web UI as one client among equals)
 
-Status: step 1 built (0.9.129): scopes on clients, every browser check a scope check, and paired apps' calls checked by scope. Steps 2–5 are to come. It's step B toward a GUI that can live outside the daemon (step C).
+Status: step 1 built (0.9.129): scopes on clients, every browser check a scope check, and paired apps' calls checked by scope. Step 2 built (0.9.130): pairing asks for scopes, the Inbox shows them and where the request came from, an owner app may answer pairings, and owner is granted only on Allow on screen; Setup changes an app's access (less is free, owner asks on screen). Steps 3–5 are to come. It's step B toward a GUI that can live outside the daemon (step C).
 
 ## Why
 

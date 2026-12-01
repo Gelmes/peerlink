@@ -1,7 +1,8 @@
 """peerlink's paired clients: apps on this machine that act for you, such as a companion app on your phone.
 
-A client asks to pair (POST /api/client/register, no credentials) and gets a token and a short code at once. The
-token does nothing until you approve the pairing in the web UI's Inbox, where the request shows its name and code.
+A client asks to pair (POST /api/client/register, no credentials) with the scopes it wants, and gets a token and a
+short code at once. The token does nothing until you approve the pairing in the web UI's Inbox, where the request
+shows its name, code, scopes and where it came from. Granting owner also takes a yes on this machine's screen.
 After that it calls /api/client/* with `Authorization: Bearer <token>`, and can do what you do in the web UI:
 read the Inbox, agents, tasks and every message to you, answer questions, approve or deny requests, send
 messages and add task notes, all in your name.
@@ -43,6 +44,29 @@ def grant(scopes):
 
 
 OWNER = grant(["owner"])
+
+
+def asked(scopes):
+    """The scopes a pairing request asks for, highest last: a list or one scope name; none means DEFAULT_SCOPES.
+    None when one of them isn't a scope."""
+    if scopes in (None, "", []):
+        scopes = DEFAULT_SCOPES
+    if isinstance(scopes, str):
+        scopes = [scopes]
+    if not isinstance(scopes, (list, tuple)) or any(s not in SCOPES for s in scopes):
+        return None
+    return [s for s in SCOPES if s in grant(scopes)]
+
+
+def describe(scopes):
+    """What a set of scopes lets an app do, in words for the Inbox."""
+    top = (asked(scopes) or ["read"])[-1]
+    return {"read": "see your agents, tasks and messages",
+            "converse": "see your agents, tasks and messages, answer your Inbox and send messages in your name",
+            "manage": "see your agents, tasks and messages, answer and approve in your name, send messages, and run "
+                      "your agents: clear, rename, move and schedule them",
+            "owner": "do everything you do in the web UI, including pairing other apps, chat channels, auto-approve, "
+                     "rules, deleting and the key"}[top]
 
 
 def _sha(token):
@@ -103,11 +127,15 @@ class Clients:
 
     # Pairing
 
-    def register(self, name, ip=""):
-        """(code, body): a pairing request. The token is returned once, here, and works only after you approve."""
+    def register(self, name, ip="", scopes=None, local=False):
+        """(code, body): a pairing request for `scopes` (asked()). The token is returned once, here, and works only
+        after you approve. `local` says the request came from this machine, where agents run too."""
         name = str(name or "").strip().lower()
         if not NAME_RE.match(name):
             return 400, {"error": "name is 1-31 characters: a-z first, then a-z, 0-9 or -"}
+        want = asked(scopes)
+        if want is None:
+            return 400, {"error": f"scopes are some of {', '.join(SCOPES)}"}
         with self.mu:
             pending = self._live_pending()
             if len(pending) >= MAX_PENDING:
@@ -116,38 +144,60 @@ class Clients:
             code = "".join(secrets.choice(CODE_CHARS) for _ in range(6))
             n = max([int(p["id"][2:]) for p in self.data["pending"] if p["id"][2:].isdigit()] + [self.data.get("next", 0)]) + 1
             self.data["next"] = n
-            req = {"id": f"pc{n}", "name": name, "code": code, "token_sha256": _sha(token), "created": time.time(), "ip": ip}
+            req = {"id": f"pc{n}", "name": name, "code": code, "token_sha256": _sha(token), "created": time.time(), "ip": ip,
+                   "scopes": want, "local": bool(local)}
             self.data["pending"] = pending + [req]
             self.save()
-        self.audit(admin="register", client=name, code=code, id=req["id"])
-        self.log("clients", "pairing request from", name, "code", code)
-        return 200, {"token": token, "code": code, "id": req["id"], "status": "pending",
-                     "note": "approve the pairing in the peerlink web UI's Inbox; check the code matches"}
+        self.audit(admin="register", client=name, code=code, id=req["id"], scopes=want)
+        self.log("clients", "pairing request from", name, "code", code, "for", "+".join(want))
+        return 200, {"token": token, "code": code, "id": req["id"], "status": "pending", "scopes": want,
+                     "note": "approve the pairing in the peerlink web UI's Inbox; check the code matches"
+                             + ("; owner also takes a yes on that machine's screen" if "owner" in want else "")}
+
+    @staticmethod
+    def _shown(p):
+        return {**{k: p[k] for k in ("id", "name", "code", "created")}, "scopes": asked(p.get("scopes")),
+                "ip": p.get("ip", ""), "local": bool(p.get("local"))}
 
     def pending(self):
         with self.mu:
-            return [{k: p[k] for k in ("id", "name", "code", "created")} for p in self._live_pending()]
+            return [self._shown(p) for p in self._live_pending()]
+
+    def request(self, pid):
+        """A pending pairing request as pending() shows it, or None."""
+        return next((p for p in self.pending() if p["id"] == pid), None)
 
     def is_pending(self, pid):
         return any(p["id"] == pid for p in self.pending())
 
-    def decide(self, pid, approve, via):
-        """Your answer to a pairing request. Only your browser calls this."""
+    def decide(self, pid, approve, via, scopes=None, confirmed=False):
+        """Your answer to a pairing request, from an owner. `scopes` may narrow what it asked for, never widen it.
+        Owner is granted only when `confirmed`: you said yes on this machine's screen."""
         with self.mu:
             req = next((p for p in self._live_pending() if p["id"] == pid), None)
             if req is None:
                 return 404, {"error": f"no pairing request {pid}"}
+            want = asked(req.get("scopes"))
+            if approve and scopes not in (None, "", []):
+                give = asked(scopes)
+                if give is None or not set(give) <= set(want):
+                    return 400, {"error": f"{req['name']} asked for {', '.join(want)}; approve that or less"}
+                want = give
+            if approve and "owner" in want and not confirmed:
+                return 409, {"error": "owner is granted only with a yes on this machine's screen", "confirm": True}
             self.data["pending"] = [p for p in self.data["pending"] if p is not req]
             if approve:
                 old = self.data["clients"].get(req["name"])
                 self.data["clients"][req["name"]] = {"token_sha256": req["token_sha256"], "enabled": True,
                                                      "paired": time.time(), "last_used": 0, "code": req["code"],
-                                                     "scopes": list(DEFAULT_SCOPES)}
+                                                     "scopes": want}
             self.save()
         what = "approve" if approve else "deny"
-        self.audit(admin=what, client=req["name"], code=req["code"], id=pid, via=via, replaced=bool(approve and old))
-        self.log("clients", "pairing", pid, req["name"], what + "d", "via", via)
-        return 200, {"id": pid, "client": req["name"], "status": "approved" if approve else "denied"}
+        self.audit(admin=what, client=req["name"], code=req["code"], id=pid, via=via, replaced=bool(approve and old),
+                   **({"scopes": want} if approve else {}))
+        self.log("clients", "pairing", pid, req["name"], what + "d", "via", via, *(["for", "+".join(want)] if approve else []))
+        return 200, {"id": pid, "client": req["name"], "status": "approved" if approve else "denied",
+                     **({"scopes": want} if approve else {})}
 
     # Who's calling
 
@@ -166,7 +216,7 @@ class Clients:
                 return found[0], dict(found[1])
             for p in self._live_pending():
                 if hmac.compare_digest(p["token_sha256"], h):
-                    return p["name"], {"pending": True, "code": p["code"], "id": p["id"]}
+                    return p["name"], {"pending": True, "code": p["code"], "id": p["id"], "scopes": asked(p.get("scopes"))}
         return None, None
 
     @staticmethod
@@ -188,7 +238,7 @@ class Clients:
             return {"clients": [{"name": n, "enabled": c.get("enabled", True), "paired": c.get("paired", 0),
                                  "last_used": c.get("last_used", 0), "scopes": self.scopes_of(c)}
                                 for n, c in sorted(self.data["clients"].items())],
-                    "pending": [{k: p[k] for k in ("id", "name", "code", "created")} for p in self._live_pending()]}
+                    "pending": [self._shown(p) for p in self._live_pending()]}
 
     def set_enabled(self, name, on, via):
         with self.mu:
@@ -198,6 +248,29 @@ class Clients:
             c["enabled"] = bool(on)
             self.save()
         self.audit(admin="on" if on else "off", client=name, via=via)
+        return 200, self.view()
+
+    def scopes_named(self, name, switched_on=True):
+        """The scopes of the paired client `name` (only while switched on, unless switched_on is False); [] for none."""
+        with self.mu:
+            c = self.data["clients"].get(name)
+            return self.scopes_of(c) if c and (c.get("enabled", True) or not switched_on) else []
+
+    def set_scopes(self, name, scopes, via, confirmed=False):
+        """Change what a paired client may do. Narrowing is free; owner is granted only when `confirmed` on screen."""
+        give = asked(scopes) if scopes not in (None, "", []) else None
+        if give is None:
+            return 400, {"error": f"scopes are some of {', '.join(SCOPES)}"}
+        with self.mu:
+            c = self.data["clients"].get(name)
+            if c is None:
+                return 404, {"error": f"no paired client '{name}'"}
+            had = self.scopes_of(c)
+            if "owner" in give and "owner" not in had and not confirmed:
+                return 409, {"error": "owner is granted only with a yes on this machine's screen", "confirm": True}
+            c["scopes"] = give
+            self.save()
+        self.audit(admin="scopes", client=name, scopes=give, had=had, via=via)
         return 200, self.view()
 
     def remove(self, name, via):

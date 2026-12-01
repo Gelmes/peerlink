@@ -454,8 +454,10 @@ async function answer(box,action,text){
   if(kind==='approval'&&action==='approve'&&PL.itemType({kind,id})==='spawn'&&!await ask('Start a new Claude Code session in that folder?',{ok:'Start'}))return;
   // Resuming starts every agent on the list again, each in its folder with claude --resume: asked first too.
   if(kind==='approval'&&action==='approve'&&PL.itemType({kind,id})==='resume'&&!await ask('Resume these agents? Each starts again in its folder with claude --resume.',{ok:'Resume'}))return;
-  // Pairing lets an app answer, approve and send in your name: asked first, with the code to compare.
-  if(kind==='approval'&&action==='approve'&&PL.itemType({kind,id})==='pairing'&&!await ask(`Let ${who} act for you? It can answer, approve and send messages in your name. Pair it only if the app shows the same code.`,{ok:'Pair it'}))return;
+  // Pairing lets an app act in your name with the access it asked for: asked first, with the code to compare.
+  // Owner is asked once more on this machine's screen, by the daemon.
+  if(kind==='approval'&&action==='approve'&&PL.itemType({kind,id})==='pairing'){const it=(inbox||[]).find(x=>x.id===id)||{},top=(it.scopes||[]).slice(-1)[0]||'manage';
+    if(!await ask(`Let ${who} act for you with ${top} access?${it.local?' It asks from this machine, where your agents run too.':''} Pair it only if the app shows the same code${it.code?' ('+it.code+')':''}.${top==='owner'?' You’ll be asked once more on this machine’s screen.':''}`,{ok:'Pair it'}))return}
   const ctl=[...box.querySelectorAll('button,input')];ctl.forEach(b=>b.disabled=true);
   let r;try{r=await post('/api/inbox',{kind,id,action,text})}catch(e){r={error:String(e.message||e)}}
   if(r.error){ctl.forEach(b=>b.disabled=false);PL.toast(r.error,{kind:'bad'});return}
@@ -467,6 +469,7 @@ async function answer(box,action,text){
     if(u.error)PL.toast(u.error,{kind:'bad'});gone.delete(key);refresh(true)};
   if(kind==='feedback'&&action==='dismissed')undo=async()=>{const u=await post('/api/issues/'+encodeURIComponent(id),{status:'new'});
     if(u.error)PL.toast(u.error,{kind:'bad'});gone.delete(key);refresh(true)};
+  if(r.asked){PL.toast(r.note||'Asked on this machine’s screen');refresh(true);return}
   PL.toast(action==='reply'?`Sent to ${who}`+(r.waiting?'; it isn’t running, so the answer waits for it':''):`${IDONE[action]||'Done'}: ${id}`,{undo});
   refresh(true)}
 document.addEventListener('click',e=>{const b=e.target.closest('[data-iact]');if(!b)return;const box=b.closest('[data-iid]');if(!box)return;

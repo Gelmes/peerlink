@@ -269,8 +269,9 @@ An AI agent that isn't on this machine, any MCP client (Grok, another company's 
 
 An app on this machine, such as a companion app for your phone, can do what you do in the web UI: read your Inbox, agents, tasks and every message to you, answer questions, mark tasks done, approve or deny requests, send messages, add task notes, and rename, re-role, mute, move, clear or make leads of agents, all in your name. Auto-approve, terminating and deleting agents stay in your browser. It uses its own token, never the key or a browser's cookie. It reaches the daemon on 127.0.0.1, through a tunnel, or from a network you list.
 
-- **Pairing.** The app calls `POST /api/client/register {"name": "phone"}` with no credentials. It gets back a `token` and a six-character `code`, and shows you the code. The request waits in your Inbox as *Pair the app "phone" (code …)*. Approve it there, in your browser, only if the codes match. Neither an agent holding the key, nor a chat channel, nor another paired app can approve a pairing. Pending requests expire after a day, and at most 3 wait at once.
-- **Calls.** Send `Authorization: Bearer <token>` and the usual `Host: 127.0.0.1:<port>`. `GET /api/client/me` says `pending`, `active` or `off`, plus the daemon's `host` and `version`, so an app paired with several machines can label each. Everything else answers 403 until you approve the pairing.
+- **Pairing.** The app calls `POST /api/client/register {"name": "phone", "scopes": ["manage"]}` with no credentials. `scopes` is optional (a list, or one scope name; see **Scopes** below) and defaults to `read`, `converse` and `manage`. It gets back a `token`, a six-character `code` and the `scopes` it asked for, and shows you the code. The request waits in your Inbox as *Pair the app "phone" (code …) with manage access*. The card says what that access allows and where the request came from. A request from this machine is flagged, because your agents run here too and could be the ones asking. Approve it only if the codes match. You may give less than it asked for (`"scopes"` in the approval), never more. Your browser or an app you made owner can approve a pairing; an agent holding the key, a chat channel, or an app without owner can't. Pending requests expire after a day, and at most 3 wait at once.
+- **Owner takes a yes on screen.** Approving a request for `owner`, or giving `owner` later in Setup, answers `202` and asks on this machine's screen. It takes effect only when you click Allow there, wherever it was approved from, and a no leaves things as they were.
+- **Calls.** Send `Authorization: Bearer <token>` and the usual `Host: 127.0.0.1:<port>`. `GET /api/client/me` says `pending`, `active` or `off`, its `scopes` (asked for while pending), plus the daemon's `host` and `version`, so an app paired with several machines can label each. Everything else answers 403 until you approve the pairing.
 - **From another machine.** Two ways in, both with the same token:
   - *A tunnel.* An SSH forward from any local port (for example `ssh -L 7900:127.0.0.1:7899 tower`) works as it is: a loopback Host (`127.0.0.1`, `localhost`, `[::1]`) is accepted on any port. A page that rebinds its DNS to 127.0.0.1 still sends its own name, so it is still refused.
   - *Directly.* In Setup › Other machines, list the networks in **Paired apps may connect from** (`client_remote_nets`, for example `100.64.0.0/10` for Tailscale) and set a listen host other than 127.0.0.1. A caller from a listed network reaches `/api/client/*` and nothing else; `/api/health` and the rest of the API stay this machine's. The daemon speaks plain HTTP, so list only an encrypted network. Only your browser changes this setting.
@@ -278,7 +279,7 @@ An app on this machine, such as a companion app for your phone, can do what you 
 
 | Call | What |
 |---|---|
-| `GET /api/client/inbox` | what waits on you, as in the web UI (pairing requests left out) |
+| `GET /api/client/inbox` | what waits on you, as in the web UI (pairing requests only for an owner app) |
 | `POST /api/client/inbox` | `{kind, id, action, text}`: a question `reply` or `dismiss`, a task `done` or `failed`, an approval `approve` or `deny` |
 | `GET /api/client/messages?after=<id>&limit=<n>` | every message to you, oldest first: `kind` (`question`, `task` or `info`), `needs_answer`, `state`, `options`, `answer`. Also `cursor` and `waiting`, the ids still waiting on you |
 | `POST /api/client/messages/<id>/read` or `/dismiss` | mark a message read, or dismiss it (a question leaves the Inbox) |
@@ -298,10 +299,10 @@ An app on this machine, such as a companion app for your phone, can do what you 
   - `read`: the GETs;
   - `converse`: send, answer questions, mark messages, notes on tasks;
   - `manage`: an agent's config, space and clear, a space's lead, answering approvals in the Inbox;
-  - `owner`: everything your browser alone may do.
+  - `owner`: everything your browser alone may do, including answering pairing requests.
 
-  A call without its scope gets a `403` naming the scope it needs, and the refusal is logged in the audit. An app gets `read`, `converse` and `manage` when paired, the same as before scopes existed, and `GET /api/clients` lists each app's scopes. Your browser is the owner. The key is an agent's and holds none of your scopes. Design: `docs/design-client-scopes.md`.
-- **Yours to change.** Setup › Controls › Paired apps lists every app, with its own switch and Remove. Only your browser switches an app on. Switching one off or removing it only takes authority away, so the key may do that too (`PUT /api/clients/<name> {"enabled": false}`, `DELETE /api/clients/<name>`).
+  A call without its scope gets a `403` naming the scope it needs, and the refusal is logged in the audit. An app gets the scopes you approved when it paired; one paired before scopes existed keeps `read`, `converse` and `manage`. `GET /api/clients` lists each app's scopes, and each pending request's scopes, `ip` and `local`. Your browser is the owner. The key is an agent's and holds none of your scopes. Design: `docs/design-client-scopes.md`.
+- **Yours to change.** Setup › Controls › Paired apps lists every app with its access, its own switch, **Access** and Remove. Only your browser switches an app on or gives it more access (`PUT /api/clients/<name> {"scopes": ["manage"]}`), and owner asks on screen as above. Switching one off, removing it or giving it less access only takes authority away, so the key may do that too (`PUT /api/clients/<name> {"enabled": false}` or `{"scopes": ["read"]}`, `DELETE /api/clients/<name>`).
 - **Kept.** `~/.peerlink/clients.json` holds each app's name, the sha256 of its token, its switch, and when it was paired and last used. Every write an app makes, and every pairing change, is a line in `~/.peerlink/clients/audit.jsonl`: time, app, call and result, never a token or message text.
 
 ## One conversation, one process

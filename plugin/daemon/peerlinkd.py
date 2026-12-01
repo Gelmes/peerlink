@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.129"
+VERSION = "0.9.130"
 # A fingerprint of this file: an agent whose plugin ships different code at the same version replaces the daemon.
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
@@ -1757,7 +1757,7 @@ def public_peer(rec):
         "terminating": bool(rec.get("terminate")),
         "last_seen_s": round(time.time() - rec["last_seen"], 1),
         # Getting back to it after its window closed: the hc terminal it runs in, and its conversation once it ends.
-        "attach": f"hc attach {rec['terminal'][3:]}" if str(rec.get("terminal") or "").startswith("hc:") else "",
+        "attach": f"hc attach {herdr_sync.hc_address(rec.get('terminal'))}" if herdr_sync.hc_address(rec.get("terminal")) else "",
         "resume": resume_command(rec["id"], rec.get("cwd", ""), display_name(rec)),
     }
 
@@ -3802,13 +3802,37 @@ def inbox_items():
                                 f"reconnect by themselves and no messages or tasks are lost; the web UI and the app reload "
                                 f"in a few seconds."})
     if paired[0]:
-        out += [{"kind": "approval", "id": p["id"], "who": p["name"], "since": p["created"], "pairing": True,
-                 "title": f"Pair the app \"{p['name']}\" (code {p['code']})",
-                 "text": f"An app on this machine asks to act for you: read your Inbox, agents, tasks and messages, answer and "
-                         f"approve in your name, and send messages. Approve only if it shows the code {p['code']}."}
-                for p in paired[0].pending()]
+        out += [pairing_item(p) for p in paired[0].pending()]
     order = {"approval": 0, "task": 1, "question": 2, "feedback": 3}
     return sorted(out, key=lambda x: (order[x["kind"]], x["since"]))
+
+
+def pairing_item(p):
+    """A pairing request as the Inbox shows it: the scopes it asks for, and where it came from. One from this machine
+    is flagged, because your agents run here too and could be the ones asking."""
+    top = p["scopes"][-1]
+    where = (f"It asks from this machine ({p['ip'] or 'local'}), where your agents run too: approve only an app you are "
+             f"setting up yourself right now." if p.get("local") else f"It asks from {p['ip'] or 'another machine'}.")
+    return {"kind": "approval", "id": p["id"], "who": p["name"], "since": p["created"], "pairing": True,
+            "scopes": p["scopes"], "local": bool(p.get("local")), "ip": p.get("ip", ""), "code": p["code"],
+            "title": f"Pair the app \"{p['name']}\" (code {p['code']}) with {top} access",
+            "text": f"An app asks to {clientlink.describe(p['scopes'])}. {where} Approve only if it shows the code "
+                    f"{p['code']}." + (" Owner also takes a yes on this machine's screen." if top == "owner" else "")}
+
+
+def decide_pairing(pid, approve, via, scopes=None, confirmed=False):
+    """Your answer to a pairing request. Granting owner asks on this machine's screen first, in the background: (202,
+    asked) at once, and it takes effect only on Allow there."""
+    reg = paired[0]
+    code, out = reg.decide(pid, approve, via, scopes=scopes, confirmed=confirmed)
+    if code != 409 or not out.get("confirm"):
+        return code, out
+    req = reg.request(pid) or {}
+    return ask_then(f"The app \"{req.get('name', pid)}\" wants owner access to peerlink, code {req.get('code', '?')}"
+                    f"{' (asking from this machine)' if req.get('local') else ''}. Owner can do everything you do, "
+                    f"including pairing apps and changing the key.\n\nAllow it?", "Allow",
+                    lambda: log("pairing owner on screen", pid, *reg.decide(pid, True, via + ", confirmed on screen",
+                                                                          scopes=scopes, confirmed=True)[1:]))
 
 
 def approval_question(verb, item, words=300):
@@ -3821,17 +3845,18 @@ def approval_question(verb, item, words=300):
     return head[:300] + (f"\n\nThe request's own words:\n{text}" if text else "")
 
 
-def inbox_act(body, discord_from=None, via=None, client=None):
+def inbox_act(body, discord_from=None, via=None, client=None, confirmed=False):
     """Done or failed for your task, an answer or dismissal for a question, accept or dismiss for feedback. client is
-    the paired app answering for you, by name; None for your browser."""
+    the paired app answering for you, by name; None for your browser. confirmed: you already said yes on screen."""
     kind, iid, action, text = body.get("kind"), body.get("id", ""), body.get("action", ""), (body.get("text") or "").strip()
     if kind == "approval" and paired[0] and paired[0].is_pending(iid):
-        # Who may act for you is yours alone, from your browser: never a chat channel or another paired app.
-        if discord_from or client:
+        # Who may act for you is an owner's to say: your browser or an app you made owner, never a chat channel.
+        if discord_from or (client and "owner" not in paired[0].scopes_named(client)):
             return 403, {"error": "a pairing is approved only in the peerlink web UI"}
         if action not in ("approve", "deny"):
             return 400, {"error": "a pairing is approved or denied"}
-        return paired[0].decide(iid, action == "approve", "the web UI")
+        return decide_pairing(iid, action == "approve", via or (f"the app {client}" if client else "the web UI"),
+                              scopes=body.get("scopes"), confirmed=confirmed)
     if kind == "task":
         if action not in ("done", "failed"):
             return 400, {"error": "a task is done or failed"}
@@ -3948,9 +3973,9 @@ def fyi_items():
                 and not m.get("read") and not m.get("inbox_done")][-100:]
 
 
-def client_inbox():
-    """The Inbox as a paired app sees it: everything but pairing requests, which are yours to answer in the browser."""
-    return [i for i in inbox_items() if not i.get("pairing")]
+def client_inbox(owner=False):
+    """The Inbox as a paired app sees it: pairing requests only for an owner app, the others answer none."""
+    return [i for i in inbox_items() if owner or not i.get("pairing")]
 
 
 def mark_message(mid, what):
@@ -4784,7 +4809,9 @@ def client_scope(method, rest, b):
     if method != "POST":
         return None
     if rest == ["inbox"]:
-        return "manage" if b.get("kind") == "approval" else "converse"
+        if b.get("kind") == "approval":
+            return "owner" if re.match(r"^pc\d+$", str(b.get("id") or "")) else "manage"
+        return "converse"
     if rest == ["send"] or (len(rest) == 3 and rest[0] == "messages" and rest[2] in ("read", "dismiss")) \
             or (len(rest) == 3 and rest[0] == "tasks" and rest[2] == "note"):
         return "converse"
@@ -9413,7 +9440,9 @@ class Handler(BaseHTTPRequestHandler):
         if reg is None:
             return self.reply(503, {"error": "starting up"})
         if rest == ["register"] and method == "POST":
-            return self.reply(*reg.register(self.body().get("name"), self.client_address[0]))
+            b = self.body()
+            return self.reply(*reg.register(b.get("name"), self.client_address[0], scopes=b.get("scopes"),
+                                            local=not getattr(self, "via_remote", False)))
         auth = self.headers.get("Authorization", "")
         token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
         name, rec = reg.who(token)
@@ -9422,6 +9451,7 @@ class Handler(BaseHTTPRequestHandler):
         status = "pending" if rec.get("pending") else "active" if rec.get("enabled", True) else "off"
         if rest == ["me"] and method == "GET":
             return self.reply(200, {"name": name, "status": status, "host": HOSTNAME, "version": VERSION,
+                                    "scopes": rec["scopes"] if status == "pending" else reg.scopes_of(rec),
                                     **({"code": rec["code"]} if status == "pending" else {})})
         if status == "pending":
             return self.reply(403, {"error": f"not approved yet: approve the pairing (code {rec['code']}) in the peerlink web UI's Inbox", "status": status})
@@ -9444,7 +9474,7 @@ class Handler(BaseHTTPRequestHandler):
             reg.audit(client=name, call=f"{method} {'/'.join(rest)}", code=403)
             return self.reply(403, {"error": f"this app needs the {need} scope for that; it has {', '.join(reg.scopes_of(rec)) or 'none'}"})
         if rest == ["inbox"] and method == "GET":
-            return self.reply(200, {"items": client_inbox(), "user": USER_NAME})
+            return self.reply(200, {"items": client_inbox(has("owner")), "user": USER_NAME})
         if rest == ["inbox"] and method == "POST":
             return wrote(inbox_act(b, client=name), f"inbox {b.get('kind', '')} {b.get('id', '')} {b.get('action', '')}")
         if rest == ["messages"] and method == "GET":
@@ -10185,7 +10215,8 @@ class Handler(BaseHTTPRequestHandler):
             verb = "Approve" if approve else "Deny"
             question = approval_question(verb, item)
             return self.reply(*ask_then(question, verb, lambda: log(
-                "decided on screen", iid, *inbox_act({"kind": "approval", "id": iid, "action": "approve" if approve else "deny"}, via="your terminal (confirmed on screen)")[1:])))
+                "decided on screen", iid, *inbox_act({"kind": "approval", "id": iid, "action": "approve" if approve else "deny"},
+                                                     via="your terminal (confirmed on screen)", confirmed=True)[1:])))
         if len(rest) == 2 and rest[0] == "approvals" and method == "GET":
             # An agent says which message it came on and who it is; only your browser may look one up bare.
             web = has("read")
@@ -10278,7 +10309,21 @@ class Handler(BaseHTTPRequestHandler):
             if rest == ["clients"] and method == "GET":
                 return self.reply(200, paired[0].view())
             if len(rest) == 2 and method == "PUT":
-                on = bool(self.body().get("enabled"))
+                b = self.body()
+                if "scopes" in b:
+                    # Narrowing takes authority away, so the key may; widening is an owner's, and owner asks on screen.
+                    give, had = clientlink.asked(b["scopes"]), paired[0].scopes_named(rest[1], switched_on=False)
+                    if give is not None and not set(give) <= set(had) and not has("owner"):
+                        return self.reply(403, {"error": "a paired app gets more access only from the web UI"})
+                    code, out = paired[0].set_scopes(rest[1], b["scopes"], via)
+                    if code == 409 and out.get("confirm"):
+                        name = rest[1]
+                        return self.reply(*ask_then(f"Give the app \"{name}\" owner access to peerlink? Owner can do "
+                                                    f"everything you do, including pairing apps and changing the key.",
+                                                    "Allow", lambda: log("client owner on screen", name, *paired[0].set_scopes(
+                                                        name, b["scopes"], via + ", confirmed on screen", confirmed=True)[:1])))
+                    return self.reply(code, out)
+                on = bool(b.get("enabled"))
                 if on and not has("owner"):
                     return self.reply(403, {"error": "a paired app is switched on only from the web UI"})
                 return self.reply(*paired[0].set_enabled(rest[1], on, via))

@@ -529,13 +529,21 @@ function renderControls(st){const s=st.status;
 async function loadApps(){const r=await api('/api/clients');if(!r||r.error)return;
   const had=JSON.stringify(S.apps);S.apps=r;if(had!==JSON.stringify(S.apps))PL.render()}
 const appRows=()=>{const a=S.apps;if(!a)return row({icon:'agents',title:'Paired apps',sub:'Loading…'});
-  const pend=(a.pending||[]).map(p=>row({href:'#inbox',icon:'alert',title:esc(p.name),sub:`Waiting for you in the Inbox · code <span class="mono">${esc(p.code)}</span>`}));
+  const top=s=>(s||[]).slice(-1)[0]||'none';
+  const pend=(a.pending||[]).map(p=>row({href:'#inbox',icon:'alert',title:esc(p.name),sub:`Waiting for you in the Inbox · code <span class="mono">${esc(p.code)}</span> · asks for ${esc(top(p.scopes))}${p.local?' · from this machine':''}`}));
   const list=(a.clients||[]).map(c=>`<div class="row"><span class="row-main"><span class="row-t">${esc(c.name)}</span>
-    <span class="row-s">paired ${PL.ago(c.paired)} ago · ${c.last_used?`last used ${PL.ago(c.last_used)} ago`:'not used yet'} · <button type="button" class="su-link" data-su="appdel" data-arg="${esc(c.name)}">Remove</button></span></span>
+    <span class="row-s">${esc(top(c.scopes))} access · paired ${PL.ago(c.paired)} ago · ${c.last_used?`last used ${PL.ago(c.last_used)} ago`:'not used yet'} · <button type="button" class="su-link" data-su="appscope" data-arg="${esc(c.name)}">Access</button> · <button type="button" class="su-link" data-su="appdel" data-arg="${esc(c.name)}">Remove</button></span></span>
     <span class="row-v">${sw(c.enabled,`${c.name} on`,`data-su-tog="app" data-arg="${esc(c.name)}"`)}</span></div>`);
   return [...pend,...list].join('')||row({icon:'agents',title:'No paired apps',sub:'An app on this machine pairs with POST /api/client/register; you approve it in the Inbox. It can then answer, approve and send in your name.'})};
 TOG.app=async(n,on)=>{const set=async v=>{const r=await PL.put('/api/clients/'+enc(n),{enabled:v});if(r.error)PL.toast(r.error,{kind:'bad'});await loadApps();return !r.error};
   return await set(on)&&!!PL.toast(on?`${n} can act for you again`:`${n} is off: it can no longer act for you`,{undo:()=>set(!on)})};
+// What a paired app may do. Less is immediate; more is yours, and owner is asked once more on this machine's screen.
+const SCOPE_WORDS={read:'Read: see agents, tasks and messages',converse:'Converse: also answer the Inbox and send in your name',
+  manage:'Manage: also approve, and clear, rename, move and schedule agents',owner:'Owner: everything, including pairing apps, channels and the key'};
+ACT.appscope=n=>{const c=(S.apps?.clients||[]).find(x=>x.name===n);if(!c)return;const cur=(c.scopes||[]).slice(-1)[0];
+  sheet({title:n,saveLabel:'Save',body:field('Access',`<select name="scope">${Object.keys(SCOPE_WORDS).map(k=>`<option value="${k}"${k===cur?' selected':''}>${esc(SCOPE_WORDS[k])}</option>`).join('')}</select>`,'Each level includes the ones above it. Owner is asked once more on this machine’s screen.'),
+    onSave:async f=>{const v=f.elements.scope.value;if(v===cur)return;const r=await PL.put('/api/clients/'+enc(n),{scopes:[v]});if(r.error)return r.error;
+      PL.toast(r.asked?(r.note||'Asked on this machine’s screen'):`${n} now has ${v} access`);await loadApps()}})};
 ACT.appdel=async n=>{if(!await ask(`Remove ${n}? Its token stops working; to use it again it pairs again.`,{ok:'Remove'}))return;
   const r=await PL.del('/api/clients/'+enc(n));if(r.error)tell(r.error);else PL.toast(`${n} removed`);await loadApps()};
 ACT.logout=async()=>{await post('/api/web/logout');location.reload()};

@@ -5,6 +5,7 @@ import json
 import http.client
 import os
 import sys
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -256,6 +257,101 @@ class ClientTest(unittest.TestCase):
         self.rig.user("POST", "/api/inbox", {"kind": "question", "id": ask, "action": "reply", "text": "yes"})
         _, m = next_event("update")
         self.assertEqual((m["id"], m["state"]), (ask, "answered"))
+
+    def test_a_pairing_asks_for_scopes_and_the_inbox_shows_them_and_where_it_came_from(self):
+        self.assertEqual(self.app("POST", "/register", body={"name": "x", "scopes": ["root"]})[0], 400)
+        code, out = self.app("POST", "/register", body={"name": "viewer", "scopes": ["read"]})
+        self.assertEqual((code, out["scopes"]), (200, ["read"]), out)
+        self.assertEqual(self.app("GET", "/me", out["token"])[1]["scopes"], ["read"])
+        item = next(i for i in self.rig.user("GET", "/api/inbox")["items"] if i["id"] == out["id"])
+        self.assertEqual((item["scopes"], item["local"], item["code"]), (["read"], True, out["code"]))
+        self.assertIn("read access", item["title"])
+        self.assertIn("from this machine", item["text"])
+        # You may give less than it asked for, never more.
+        code, err = self.rig.call("POST", "/api/inbox", {"kind": "approval", "id": out["id"], "action": "approve",
+                                                         "scopes": ["manage"]}, user=True)
+        self.assertEqual(code, 400, err)
+        self.rig.user("POST", "/api/inbox", {"kind": "approval", "id": out["id"], "action": "approve"})
+        self.assertEqual(self.app("GET", "/me", out["token"])[1]["scopes"], ["read"])
+        self.assertEqual(self.app("GET", "/inbox", out["token"])[0], 200)
+        code, err = self.app("POST", "/send", out["token"], {"to": "nobody", "text": "hi"})
+        self.assertEqual(code, 403, err)
+        # Asking for nothing in particular gets what an app could always do; narrowed at approval.
+        _, dflt = self.app("POST", "/register", body={"name": "phone"})
+        self.assertEqual(dflt["scopes"], ["read", "converse", "manage"])
+        self.rig.user("POST", "/api/inbox", {"kind": "approval", "id": dflt["id"], "action": "approve", "scopes": ["converse"]})
+        self.assertEqual(self.app("GET", "/me", dflt["token"])[1]["scopes"], ["read", "converse"])
+        self.assertEqual([e.get("scopes") for e in self.audit() if e.get("admin") == "approve"], [["read"], ["read", "converse"]])
+
+    def test_less_access_is_free_more_is_yours(self):
+        token = self.pair("phone")
+        # The key may narrow (it only takes authority away) but not widen.
+        code, out = self.rig.call("PUT", "/api/clients/phone", {"scopes": ["read"]})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.app("GET", "/me", token)[1]["scopes"], ["read"])
+        self.assertEqual(self.rig.call("PUT", "/api/clients/phone", {"scopes": ["manage"]})[0], 403)
+        code, out = self.rig.call("PUT", "/api/clients/phone", {"scopes": ["manage"]}, user=True)
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.app("GET", "/me", token)[1]["scopes"], ["read", "converse", "manage"])
+
+
+class OwnerPairingTest(unittest.TestCase):
+    """Owner is granted only with a yes on this machine's screen (the rig's canned answer stands in for you)."""
+
+    def rig_answering(self, answer):
+        rig = Rig(env={"PEERLINK_TEST_ANSWER": answer})
+        rig.__enter__()
+        self.addCleanup(rig.__exit__, None, None, None)
+        self.rig = rig
+        return rig
+
+    app = ClientTest.app
+
+    def status(self, token, want, timeout=5):
+        end = time.time() + timeout
+        while True:
+            me = self.app("GET", "/me", token)[1]
+            if me["status"] == want or time.time() > end:
+                return me
+            time.sleep(0.1)
+
+    def register(self, name, scopes):
+        code, out = self.app("POST", "/register", body={"name": name, "scopes": scopes})
+        self.assertEqual(code, 200, out)
+        return out
+
+    def test_owner_takes_effect_only_after_allow_on_screen(self):
+        rig = self.rig_answering("no")
+        out = self.register("gui", ["owner"])
+        code, r = rig.call("POST", "/api/inbox", {"kind": "approval", "id": out["id"], "action": "approve"}, user=True)
+        self.assertEqual((code, r.get("asked")), (202, True), r)
+        time.sleep(1)
+        self.assertEqual(self.app("GET", "/me", out["token"])[1]["status"], "pending")
+        # Granting owner later to a paired app asks the same way, and a no leaves it as it was.
+        token = ClientTest.pair(self, "phone")
+        code, r = rig.call("PUT", "/api/clients/phone", {"scopes": ["owner"]}, user=True)
+        self.assertEqual(code, 202, r)
+        time.sleep(1)
+        self.assertEqual(self.app("GET", "/me", token)[1]["scopes"], ["read", "converse", "manage"])
+
+    def test_an_owner_app_pairs_others_and_owner_still_asks_on_screen(self):
+        rig = self.rig_answering("yes")
+        gui = self.register("gui", ["owner"])
+        self.assertEqual(rig.call("POST", "/api/inbox", {"kind": "approval", "id": gui["id"], "action": "approve"}, user=True)[0], 202)
+        me = self.status(gui["token"], "active")
+        self.assertEqual(me["scopes"], ["read", "converse", "manage", "owner"])
+        # An owner app sees pairing requests and answers them; a manage one doesn't (see the test above).
+        phone = self.register("phone", ["manage"])
+        items = self.app("GET", "/inbox", gui["token"])[1]["items"]
+        self.assertIn(phone["id"], [i["id"] for i in items])
+        code, r = self.app("POST", "/inbox", gui["token"], {"kind": "approval", "id": phone["id"], "action": "approve"})
+        self.assertEqual(code, 200, r)
+        self.assertEqual(self.app("GET", "/me", phone["token"])[1]["status"], "active")
+        # Owner for another app, even from an owner app, still asks on screen.
+        other = self.register("other", ["owner"])
+        code, r = self.app("POST", "/inbox", gui["token"], {"kind": "approval", "id": other["id"], "action": "approve"})
+        self.assertEqual(code, 202, r)
+        self.assertEqual(self.status(other["token"], "active")["status"], "active")
 
 
 if __name__ == "__main__":
