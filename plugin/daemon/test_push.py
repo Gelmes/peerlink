@@ -200,6 +200,50 @@ class DaemonPushTest(unittest.TestCase):
         self.assertEqual(self.app("DELETE", "/push/subscribe", reader), (200, {"ok": True, "removed": True}))
         self.assertEqual(self.app("GET", "/me", reader)[1]["push"]["subscribed"], False)
 
+    def test_turn_alerts_go_only_to_the_apps_that_switched_them_on(self):
+        pub, priv = vapid_pair()
+        reader, other, manager = self.paired("phone", ["read"]), self.paired("tablet", ["read"]), self.paired("setup", ["manage"])
+        self.app("POST", "/push/key", manager, {"publicKey": pub, "privateKey": priv, "subject": "mailto:me@example.com"})
+        phone = Phone(f"http://127.0.0.1:{self.service.server_port}/sub/phone")
+        tablet = Phone(f"http://127.0.0.1:{self.service.server_port}/sub/tablet")
+        self.app("POST", "/push/subscribe", reader, {"subscription": phone.sub})
+        self.app("POST", "/push/subscribe", other, {"subscription": tablet.sub})
+        self.assertEqual(self.app("GET", "/push/prefs", reader), (200, {"your_turn": False, "done": False}))
+        self.assertEqual(self.app("POST", "/push/prefs", reader, {"loud": True})[0], 400)
+        self.assertEqual(self.app("POST", "/push/prefs", reader, {"your_turn": "yes"})[0], 400)
+        self.assertEqual(self.app("POST", "/push/prefs", reader, {"your_turn": True}), (200, {"your_turn": True, "done": False}))
+        self.assertEqual(self.app("POST", "/push/prefs", other, {"done": True}), (200, {"your_turn": False, "done": True}))
+        self.assertEqual(self.app("GET", "/push/prefs", reader)[1], {"your_turn": True, "done": False})
+        time.sleep(2.5)
+        sid = "11111111-2222-3333-4444-555555555555"
+        self.rig.call("POST", "/api/sessions", {"id": sid, "name": "builder", "cwd": self.rig.folder("builder"), "plugin": "rig"})
+        self.rig.call("POST", f"/api/sessions/{sid}/turn", {"answer": "PR #12 is open.", "reason": "answer"})
+        end = time.time() + 10
+        while time.time() < end and len(FakePushService.got) < 2:
+            time.sleep(0.2)
+        by = {g["path"]: g for g in FakePushService.got}
+        mine = phone.decrypt(by["/sub/phone"]["body"])
+        theirs = tablet.decrypt(by["/sub/tablet"]["body"])
+        host = self.rig.call("GET", "/api/health")[1]["host"]
+        self.assertEqual((mine["type"], mine["title"], mine["body"], mine["data"]["kind"]),
+                         ("alert", f"[{host}] builder is waiting on you", "PR #12 is open.", "your_turn"))
+        self.assertTrue(mine["tag"].startswith("turn-a"), mine)
+        self.assertEqual((mine["data"]["agent"], mine["data"]["host"]), (mine["tag"][len("turn-"):], host))
+        self.assertEqual((theirs["data"]["kind"], theirs["tag"]), ("done", mine["tag"]))
+        # A turn without an answer is done's alone; with neither on, nothing is pushed.
+        self.rig.call("POST", f"/api/sessions/{sid}/turn", {"answer": "", "reason": "aborted"})
+        end = time.time() + 10
+        while time.time() < end and len(FakePushService.got) < 3:
+            time.sleep(0.2)
+        time.sleep(1)
+        self.assertEqual([g["path"] for g in FakePushService.got[2:]], ["/sub/tablet"])
+        self.assertEqual(tablet.decrypt(FakePushService.got[2]["body"])["data"]["kind"], "done")
+        self.app("POST", "/push/prefs", reader, {"your_turn": False})
+        self.app("POST", "/push/prefs", other, {"done": False})
+        self.rig.call("POST", f"/api/sessions/{sid}/turn", {"answer": "again", "reason": "answer"})
+        time.sleep(1.5)
+        self.assertEqual(len(FakePushService.got), 3)
+
     def test_a_key_turned_down_on_screen_is_not_stored(self):
         self.rig.__exit__(None, None, None)
         from rig import Rig

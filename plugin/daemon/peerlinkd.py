@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.155"
+VERSION = "0.9.156"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -5001,7 +5001,8 @@ def client_scope(method, rest, b):
     if rest[:1] == ["push"]:
         # Its own phone's subscription is read's; the key every daemon signs with is manage's, allowed on screen.
         return {("GET", "key"): "read", ("POST", "key"): "manage", ("POST", "subscribe"): "read",
-                ("DELETE", "subscribe"): "read", ("POST", "test"): "read"}.get((method, "/".join(rest[1:])))
+                ("DELETE", "subscribe"): "read", ("POST", "test"): "read", ("GET", "prefs"): "read",
+                ("POST", "prefs"): "read"}.get((method, "/".join(rest[1:])))
     if method == "GET":
         return "read" if rest in (["inbox"], ["messages"], ["peers"], ["roster"], ["spaces"], ["tasks"], ["snapshot"], ["stream"],
                                   ["agents", "folders"], ["sessions"]) \
@@ -6358,6 +6359,7 @@ def agent_turn_ended(sid, b):
             rec["your_turn"] = True
         else:
             rec.pop("your_turn", None)
+        push_turn_ended(rec, bool(rec.get("your_turn")))
     return 200, {"ok": True}
 
 
@@ -6737,7 +6739,8 @@ def transcript_updates(client, pos, got):
 # agent's prompt, an Inbox task, question or approval) and closes it once it's answered anywhere. push.json holds the
 # key, the subscriptions and what's open, readable by you alone.
 PUSH_PATH = os.path.join(HOME, "push.json")
-push_state = {"key": None, "subs": {}, "open": None}
+push_state = {"key": None, "subs": {}, "open": None, "prefs": {}}
+PUSH_PREFS = ("your_turn", "done")  # optional alerts, off until an app switches them on for itself
 push_lock = threading.Lock()
 push_queue = queue.Queue()
 if SCRATCH_HOME and os.environ.get("PEERLINK_TEST_PUSH_HOSTS"):  # a test's daemon: a fake push service
@@ -6749,7 +6752,8 @@ def load_push():
     with push_lock:
         push_state.update({"key": d.get("key") if isinstance(d.get("key"), dict) else None,
                            "subs": d.get("subs") if isinstance(d.get("subs"), dict) else {},
-                           "open": d.get("open") if isinstance(d.get("open"), dict) else None})
+                           "open": d.get("open") if isinstance(d.get("open"), dict) else None,
+                           "prefs": d.get("prefs") if isinstance(d.get("prefs"), dict) else {}})
 
 
 def save_push():
@@ -6825,6 +6829,41 @@ def push_subscribe(name, b):
     return 200, {"ok": True, **push_status(name)}
 
 
+def push_prefs(name, b=None):
+    """An app's optional alerts, {your_turn, done}, all off by default; b switches some for that app alone. (code, body)."""
+    if b is not None:
+        bad = [k for k in b if k not in PUSH_PREFS or not isinstance(b[k], bool)]
+        if bad:
+            return 400, {"error": f"unknown or non-boolean: {', '.join(map(str, bad))}; known: {', '.join(PUSH_PREFS)}"}
+    with push_lock:
+        mine = {k: bool((push_state["prefs"].get(name) or {}).get(k)) for k in PUSH_PREFS}
+        if b:
+            mine.update(b)
+            push_state["prefs"][name] = mine
+            save_push()
+    return 200, mine
+
+
+def push_turn_ended(rec, answered):
+    """Called with the lock held when an agent's turn ends: queue its optional alert to each app that wants one. An app
+    with your_turn on gets that for a turn that ended with an answer; one with done on gets done for any other."""
+    with push_lock:
+        if not (push_state["key"] and push_state["subs"]) or not webpush.available():
+            return
+        prefs = dict(push_state["prefs"])
+    if rec.get("remote"):
+        return
+    aid = rec.get("agent") or agent_of.get(rec["id"]) or rec["id"]
+    name = display_name(rec)
+    turn = {n for n, x in prefs.items() if answered and x.get("your_turn")}
+    done = {n for n, x in prefs.items() if x.get("done")} - turn
+    body = _clip(rec.get("last_message") or "", 200) if answered else ""
+    for kind, names, what in (("your_turn", turn, "is waiting on you"), ("done", done, "finished its turn")):
+        if names:
+            push_queue.put(({"type": "alert", "title": f"[{HOSTNAME}] {name} {what}", "body": body, "tag": f"turn-{aid}",
+                             "data": {"kind": kind, "agent": aid, "host": HOSTNAME}}, "normal", names))
+
+
 def push_unsubscribe(name):
     with push_lock:
         had = push_state["subs"].pop(name, None)
@@ -6841,6 +6880,7 @@ def push_targets():
         gone = [n for n in push_state["subs"] if n not in clients]
         for n in gone:
             push_state["subs"].pop(n)
+            push_state["prefs"].pop(n, None)
         if gone:
             save_push()
         return [(n, x["subscription"]) for n, x in push_state["subs"].items() if clients[n].get("enabled", True)]
@@ -6855,7 +6895,7 @@ def push_deliver(payload, urgency="high", only=None):
         return {}
     out = {}
     for name, sub in push_targets():
-        if only and name != only:
+        if only and (name not in only if isinstance(only, (set, frozenset)) else name != only):
             continue
         try:
             code = webpush.send(sub, payload, key, ttl=600, urgency=urgency, topic=webpush.topic_of(payload.get("tag")))
@@ -6876,9 +6916,9 @@ def push_deliver(payload, urgency="high", only=None):
 
 def push_worker():
     while True:
-        payload, urgency = push_queue.get()
+        payload, urgency, *only = push_queue.get()
         try:
-            push_deliver(payload, urgency)
+            push_deliver(payload, urgency, only=only[0] if only else None)
         except Exception as err:  # noqa: BLE001 - the worker must outlive one bad push
             log("push worker:", err)
 
@@ -11214,6 +11254,10 @@ class Handler(BaseHTTPRequestHandler):
             return wrote(push_subscribe(name, b), "push subscribe")
         if rest == ["push", "subscribe"] and method == "DELETE":
             return wrote(push_unsubscribe(name), "push unsubscribe")
+        if rest == ["push", "prefs"] and method == "GET":
+            return self.reply(*push_prefs(name))
+        if rest == ["push", "prefs"] and method == "POST":
+            return wrote(push_prefs(name, b if isinstance(b, dict) else {}), "push prefs")
         if rest == ["push", "test"] and method == "POST":
             st = push_status(name)
             if not st["sends"]:
