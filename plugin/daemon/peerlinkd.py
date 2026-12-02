@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.136"
+VERSION = "0.9.137"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -250,6 +250,9 @@ DEFAULT_CONFIG = {
     # owner app (docs/design-client-scopes.md, step 5). Switched off only by an owner; anyone may switch it back on,
     # since signing in still takes your yes on screen.
     "serve_ui": True,
+    # A paired app's agent start waits for Allow on this machine's screen; off, it starts at once. Set only from the web
+    # UI, and an owner app switching it off asks on screen first.
+    "app_start_asks": True,
     "start_at_login": False,  # the daemon starts when you log in (a LaunchAgent, or a Run value on Windows); set only from the web UI
     "resume_after_reboot": True,  # after a reboot, ask you whether to resume the agents that were running; set only from the web UI
     "lead_only_spaces": "ops",  # spaces whose hires only their own lead's auto-approve covers, never a lead above, comma separated; set only from the web UI
@@ -810,7 +813,7 @@ CONFIG_MIN_1 = {"poll_interval_ms", "peer_ttl_s", "max_hops", "rate_limit_per_mi
 
 
 # What no agent changes for itself: who starts agents without asking, and how many workers run when.
-BROWSER_ONLY_SETTINGS = ("inbox_enabled", "auto_approve_all", "auto_approve_folders", "max_live_spawns", "night_guard", "herdr_mods_source", "rules_lead",
+BROWSER_ONLY_SETTINGS = ("app_start_asks", "inbox_enabled", "auto_approve_all", "auto_approve_folders", "max_live_spawns", "night_guard", "herdr_mods_source", "rules_lead",
                          "start_at_login", "resume_after_reboot", "worktree_root", "lead_only_spaces", "client_remote_nets")
 
 
@@ -9744,10 +9747,12 @@ class Handler(BaseHTTPRequestHandler):
         if rest == ["agents", "start"] and method == "POST":
             if not b.get("dir") or not os.path.isdir(os.path.abspath(os.path.expanduser(str(b["dir"])))):
                 return self.reply(*user_start(b, f"the app {name}"))  # refused before anyone is asked
-            yes, why = confirm_on_screen(step_up_question("POST", rest, b, name), "Allow")
-            reg.audit(client=name, call="agent start", step_up="yes" if yes else "no")
-            if not yes:
-                return self.reply(403, {"error": f"not allowed on this machine's screen ({why})", "step_up": True})
+            ask = step_up_question("POST", rest, b, name)
+            if ask:
+                yes, why = confirm_on_screen(ask, "Allow")
+                reg.audit(client=name, call="agent start", step_up="yes" if yes else "no")
+                if not yes:
+                    return self.reply(403, {"error": f"not allowed on this machine's screen ({why})", "step_up": True})
             return wrote(user_start(b, f"the app {name}"), f"agent start in {b.get('dir', '')}")
         if rest == ["agents", "folders"] and method == "GET":
             return self.reply(200, start_folders())
@@ -11054,6 +11059,8 @@ def step_up_question(method, rest, b, app):
             if isinstance(b.get("auto_approve_folders"), list) else []
         if on:
             return f"{who} asks to auto-approve every agent's requests.\n\nAllow it?"
+        if b.get("app_start_asks") is False and config.get("app_start_asks", True):
+            return f"{who} asks to let paired apps start agents without asking you on screen.\n\nAllow it?"
         if added:
             return f"{who} asks to auto-approve the requests of agents in {', '.join(map(str, added))[:300]}.\n\nAllow it?"
     if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "config" and b.get("auto_approve") is True:
@@ -11061,9 +11068,9 @@ def step_up_question(method, rest, b, app):
             rec = sessions.get(rest[1]) or {}
         return f"{who} asks to auto-approve the requests of {display_name(rec) if rec else rest[1]}" \
                f"{' in ' + rec['cwd'] if rec.get('cwd') else ''}.\n\nAllow it?"
-    if rest == ["agents", "start"] and method == "POST":
+    if rest == ["agents", "start"] and method == "POST" and config.get("app_start_asks", True):
         # An agent started runs as you with no one watching it start: you allow each one an app asks for (decided
-        # 2026-12-01). Your browser starts one without asking.
+        # 2026-12-01), unless you switched that off in Settings. Your browser starts one without asking.
         space, prompt = clean_space(b.get("space") or ""), str(b.get("first_prompt") or "").strip()
         return (f"{who} asks to start a Claude Code agent in {tilde_path(os.path.abspath(os.path.expanduser(str(b.get('dir') or ''))))}"
                 f"{' (space ' + space + ')' if space else ''}"

@@ -503,6 +503,16 @@ class StartRefusedTest(StartTest):
         finally:
             conn.close()
 
+    def test_switched_off_in_settings_an_app_starts_one_without_asking(self):
+        folder = self.rig.folder("lab")
+        token = self.paired(["manage"])
+        # Only you switch it off: not an agent's key, nor an app below owner.
+        self.assertEqual(self.rig.call("POST", "/api/config", {"app_start_asks": False})[0], 403)
+        self.assertEqual(self.app_main("POST", "/api/config", token, {"app_start_asks": False})[0], 403)
+        self.rig.user("POST", "/api/config", {"app_start_asks": False})
+        code, out = self.app("POST", "/agents/start", token, {"dir": folder})
+        self.assertEqual((code, out.get("status")), (200, "started"), out)
+
     # The yes-only cases of StartTest don't hold here.
     test_an_app_with_manage_starts_an_agent_in_a_space_and_its_first_prompt_comes_from_you = None
     test_an_app_on_another_machine_starts_one_through_its_client_routes = None

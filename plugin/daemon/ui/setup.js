@@ -450,6 +450,8 @@ const SETS=[
     {k:'resume_after_reboot',t:'After a restart, ask me whether to resume the agents that were running',short:'Ask to resume agents after a restart',type:'bool',
       sub:'Asked once, in the Inbox (or Approvals) and on your chat channel, with each agent’s name, folder and session id. Nothing starts until you say yes; no answer within a day is a no. An agent you ended isn’t on the list.'},
     {k:'start_at_login',t:'Start peerlink when I log in',short:'Start peerlink at login',sub:'So that question comes without opening an agent first',type:'bool'},
+    {k:'app_start_asks',t:'Ask me on this computer’s screen before a paired app starts an agent',short:'Apps ask before starting agents',type:'bool',
+      sub:'Off, an app with manage access (your phone, say) starts agents at once. Only you change this, here.'},
     {k:'serve_ui',t:'Serve this web UI',short:'Serve the web UI',sub:'Off, peerlink serves only its API, for a GUI you paired as an owner app; this page signs out. Back on with: peerlink config serve_ui true',type:'bool'}]],
   ['Jira',[{k:'jira_base_url',t:'Jira address',type:'text',hint:'Like https://acme.atlassian.net. A task’s ticket keys link to <this>/browse/<KEY>. Empty shows them plain. peerlink never posts to Jira.'},
     {k:'jira_notify',t:'When a linked task changes status, remind',type:'choice',opts:[['lead','The space’s lead','It posts on the ticket if it matters','The lead'],['asker','Whoever asked for the task','','Whoever asked'],['off','Nobody','','Nobody']]}]],
