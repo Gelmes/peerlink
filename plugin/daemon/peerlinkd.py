@@ -83,11 +83,12 @@ UI_CSP = page_csp(UI_HTML)
 import herdr_sync  # noqa: E402
 import herdr_mod  # noqa: E402
 import reboot  # noqa: E402
+import transcripts  # noqa: E402
 
 # A fingerprint of the daemon's code: this file and the modules beside it together.
 _h = hashlib.sha256()
 CODE_FILES = ("peerlinkd.py", "chatlink.py", "discordlink.py", "telegramlink.py", "slacklink.py", "teamslink.py", "agentslink.py",
-              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py")
+              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py")
 for _name in CODE_FILES:
     with open(os.path.join(_here, _name), "rb") as _f:
         _h.update(_f.read())
@@ -4969,7 +4970,8 @@ def client_scope(method, rest, b):
     if method == "GET":
         return "read" if rest in (["inbox"], ["messages"], ["peers"], ["roster"], ["spaces"], ["tasks"], ["snapshot"], ["stream"],
                                   ["agents", "folders"], ["sessions"]) \
-            or (len(rest) == 2 and rest[0] == "tasks") else None
+            or (len(rest) == 2 and rest[0] == "tasks") \
+            or (len(rest) == 3 and rest[0] == "sessions" and rest[2] == "transcript") else None
     if method != "POST":
         return None
     if rest == ["inbox"]:
@@ -4997,7 +4999,7 @@ def app_scope(method, rest, b):
                     ["tasks"], ["jira"], ["schedules"], ["spawns"], ["rules"], ["conversation"], ["messages"], ["issues"],
                     ["agents", "folders"], ["sessions"]) \
                 or (one and rest[0] in ("tasks", "approvals")) \
-                or (len(rest) == 3 and rest[0] == "sessions" and rest[2] == "threads"):
+                or (len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("threads", "transcript")):
             return "read"
         return None
     if method not in ("POST", "PUT"):
@@ -6598,6 +6600,63 @@ def press_keys(x, b, who):
         return 502, {"error": "couldn't press keys in its terminal", "detail": str(err)[:200]}
     log("agent", name, "keys", " ".join(keys), "by", who)
     return 200, {"ok": True, "id": session_row_id(sid), "keys": keys}
+
+
+# Transcripts for a paired app's chat view (transcripts.py). A client that read an agent's transcript in the last 15
+# minutes watches it: its stream sends `transcript` events with what's new.
+transcript_store = transcripts.Transcripts(lambda name, inp: tool_summary(name, inp))
+def int_arg(q, key, default):
+    try:
+        return int(q.get(key, [default])[0])
+    except (TypeError, ValueError):
+        return default
+
+
+transcript_watch = {}  # client name -> {agent id: (when it last read, the cursor it got)}
+
+
+def session_transcript(x, cursor="", limit=200, client=None):
+    """{id, sid, items, cursor, reset?, gap?}: an agent's chat, after `cursor` or the latest `limit` items. (code, body)."""
+    sid = live_sid(x)
+    with lock:
+        rec = sessions.get(sid) if sid else None
+        if rec is None:
+            return 409, {"error": "that agent isn't running", "state": "gone"}
+        cwd = rec.get("cwd", "")
+    aid = session_row_id(sid)
+    out = {"id": aid, **transcript_store.page(sid, cwd, cursor, max(1, min(1000, limit)))}
+    if client:
+        with lock:
+            transcript_watch.setdefault(client, {})[aid] = (time.time(), out["cursor"])
+    return 200, out
+
+
+def transcript_updates(client, pos, got):
+    """The `transcript` events for one client's stream: [(data)], moving pos (agent id -> cursor) and got (agent id ->
+    when the client last read it, so a newer read moves the stream's cursor to what that read returned)."""
+    now = time.time()
+    with lock:
+        watched = {a: w for a, w in (transcript_watch.get(client) or {}).items() if now - w[0] < transcripts.KEEP_S}
+        if client in transcript_watch:
+            transcript_watch[client] = watched
+    out = []
+    for aid in [a for a in pos if a not in watched]:
+        pos.pop(aid)
+        got.pop(aid, None)
+    for aid, (when, cursor) in watched.items():
+        if got.get(aid) != when:
+            pos[aid], got[aid] = cursor, when
+        sid = live_sid(aid)
+        with lock:
+            rec = sessions.get(sid) if sid else None
+            cwd = rec.get("cwd", "") if rec else ""
+        if rec is None:
+            continue
+        page = transcript_store.page(sid, cwd, pos[aid], 500)
+        if page["items"] or page.get("reset"):
+            out.append({"id": aid, "session": aid, **page})
+        pos[aid] = page["cursor"]
+    return out
 
 
 def user_answered(asked, answer, who):
@@ -10451,6 +10510,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, roster())
         if rest == ["sessions"] and method == "GET":
             return self.reply(200, sessions_view())
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "transcript" and method == "GET":
+            return self.reply(*session_transcript(rest[1], q.get("after", [""])[0], int_arg(q, "limit", 200), client=name))
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompt" and method == "POST":
             return wrote(answer_prompt(rest[1], b, f"the app {name}"), f"session {rest[1]} prompt {b.get('prompt_id', '')} {b.get('decision', 'answers')}")
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "type" and method == "POST":
@@ -10530,8 +10591,9 @@ class Handler(BaseHTTPRequestHandler):
         """Server-sent events for a paired app, checked each second: `message` for each new message to you (its id is
         the event id, so a reconnect with Last-Event-ID, or ?after=<id>, catches up), `update` when one's state
         changes (answered, dismissed, read, done), `inbox` with every Inbox item whenever that list changes, `session`
-        with an agent's row (sessions_view) when it changes, or {id, gone: true} when it stops, and a comment every 15 s.
-        Ends when the app is unpaired or switched off."""
+        with an agent's row (sessions_view) when it changes, or {id, gone: true} when it stops, `transcript` with what's
+        new in the chat of each agent whose transcript this app read in the last 15 minutes ({id, session, sid, items,
+        cursor, reset?}), and a comment every 15 s. Ends when the app is unpaired or switched off."""
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -10541,14 +10603,14 @@ class Handler(BaseHTTPRequestHandler):
         if after and not after.startswith("m"):
             after = "m" + after
         seen, last_inbox, quiet, first = {}, None, 0, True
-        rows = {}
+        rows, tpos, tgot = {}, {}, {}
 
         def emit(event, data, eid=None):
             self.wfile.write(((f"id: {eid}\n" if eid else "") + f"event: {event}\ndata: {json.dumps(data)}\n\n").encode())
 
         try:
             while True:
-                _, rec = paired[0].who(token)
+                app_name, rec = paired[0].who(token)
                 if rec is None or rec.get("pending") or not rec.get("enabled", True):
                     return
                 sent = False
@@ -10580,6 +10642,9 @@ class Handler(BaseHTTPRequestHandler):
                 for rid in [x for x in rows if x not in now_rows]:
                     emit("session", {"id": rid, "gone": True})
                     rows.pop(rid)
+                    sent = True
+                for page in transcript_updates(app_name, tpos, tgot):
+                    emit("transcript", page)
                     sent = True
                 if sent:
                     quiet = 0
@@ -11037,6 +11102,10 @@ class Handler(BaseHTTPRequestHandler):
             if not has("read"):
                 return self.reply(403, {"error": "the sessions list is for you and your paired apps"})
             return self.reply(200, sessions_view())
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "transcript" and method == "GET":
+            if not has("read"):
+                return self.reply(403, {"error": "an agent's transcript is for you and your paired apps"})
+            return self.reply(*session_transcript(rest[1], q.get("after", [""])[0], int_arg(q, "limit", 200)))
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompt" and method == "POST":
             # It types into an agent's terminal, as you at the keyboard: never an agent's call.
             if not has("drive"):

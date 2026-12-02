@@ -54,8 +54,10 @@ class SessionsTest(unittest.TestCase):
                 f.write(f"#!{sys.executable}\n" + FAKE_HC)
             os.chmod(exe, os.stat(exe).st_mode | stat.S_IEXEC)
         self.screens([""])
+        self.claude = tempfile.mkdtemp(prefix="peerlink-claude-dir-")
         self.rig = Rig(config={"use_herdr": False},
-                       env={"PATH": self.hc + os.pathsep + os.environ.get("PATH", ""), "FAKE_HC_DIR": self.hc})
+                       env={"PATH": self.hc + os.pathsep + os.environ.get("PATH", ""), "FAKE_HC_DIR": self.hc,
+                            "CLAUDE_CONFIG_DIR": self.claude})
         self.rig.__enter__()
         self.addCleanup(self.rig.__exit__, None, None, None)
         self.sid = "11111111-2222-3333-4444-555555555555"
@@ -237,6 +239,59 @@ class SessionsTest(unittest.TestCase):
         code, out = self.app("POST", f"/sessions/{self.sid}/keys", drive, {"keys": ["shift+tab", "ctrl+c", "2"]})
         self.assertEqual(code, 200, out)
         self.assertEqual(self.keys(), [["keys", "t9", "esc"], ["keys", "t9", "shift+tab", "ctrl+c", "2"]])
+
+    def transcript(self, *records):
+        folder = os.path.join(self.claude, "projects", "".join(c if c.isalnum() else "-" for c in self.rig.folder("builder")))
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, self.sid + ".jsonl"), "a", encoding="utf-8", newline="") as f:
+            for r in records:
+                f.write(json.dumps(r) + "\n")
+
+    def test_an_app_reads_an_agents_chat_from_its_transcript_and_then_only_whats_new(self):
+        say = lambda kind, content, uuid: {"type": kind, "uuid": uuid, "timestamp": "2026-12-01T10:00:00Z", "message": {"content": content}}
+        self.transcript(say("user", "fix the build", "u1"),
+                        say("assistant", [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make"}}], "a1"))
+        read = self.paired("read")
+        aid = self.row(read)["id"]
+        code, out = self.app("GET", f"/sessions/{aid}/transcript", read)
+        self.assertEqual(code, 200, out)
+        self.assertEqual((out["id"], out["sid"]), (aid, self.sid))
+        self.assertEqual([(i["kind"], i.get("text") or i.get("summary")) for i in out["items"]], [("text", "fix the build"), ("tool", "make")])
+        self.transcript(say("user", [{"type": "tool_result", "tool_use_id": "t1", "content": "built"}], "u2"),
+                        say("assistant", [{"type": "text", "text": "Done."}], "a2"))
+        code, more = self.app("GET", f"/sessions/{aid}/transcript?after={out['cursor']}", read)
+        self.assertEqual([(i["id"], (i.get("result") or {}).get("text") or i.get("text")) for i in more["items"]], [("t1", "built"), ("a2:0", "Done.")])
+        # The agent key holds no scopes; a stopped agent is 409 gone.
+        self.assertEqual(self.rig.call("GET", f"/api/sessions/{self.sid}/transcript")[0], 403)
+        self.assertEqual(len(self.rig.user("GET", f"/api/sessions/{self.sid}/transcript")["items"]), 3)
+        self.rig.call("DELETE", f"/api/sessions/{self.sid}")
+        code, out = self.app("GET", f"/sessions/{aid}/transcript", read)
+        self.assertEqual((code, out.get("state")), (409, "gone"), out)
+
+    def test_the_stream_sends_transcript_events_for_a_chat_the_app_read(self):
+        say = lambda text, uuid: {"type": "assistant", "uuid": uuid, "message": {"content": [{"type": "text", "text": text}]}}
+        self.transcript(say("hello", "a1"))
+        token = self.paired("read")
+        aid = self.row(token)["id"]
+        first = self.app("GET", f"/sessions/{aid}/transcript", token)[1]
+        conn = http.client.HTTPConnection("127.0.0.1", self.rig.port, timeout=10)
+        conn.request("GET", "/api/client/stream", headers={"Host": f"127.0.0.1:{self.rig.port}", "Authorization": f"Bearer {token}"})
+        resp = conn.getresponse()
+        self.addCleanup(conn.close)
+        time.sleep(1.5)
+        self.transcript(say("working on it", "a2"))
+        event, end = None, time.time() + 8
+        while time.time() < end:
+            line = resp.fp.readline().decode().strip()
+            if line.startswith("event: "):
+                event = line[7:]
+            elif line.startswith("data: ") and event == "transcript":
+                got = json.loads(line[6:])
+                self.assertEqual((got["id"], got["session"]), (aid, aid))
+                self.assertEqual([i["text"] for i in got["items"]], ["working on it"])
+                self.assertNotEqual(got["cursor"], first["cursor"])
+                return
+        self.fail("no transcript event")
 
 
 if __name__ == "__main__":
