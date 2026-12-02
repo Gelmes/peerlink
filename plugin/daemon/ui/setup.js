@@ -545,7 +545,9 @@ const appRows=()=>{const a=S.apps;if(!a)return row({icon:'agents',title:'Paired 
     <span class="row-v">${sw(c.enabled,`${c.name} on`,`data-su-tog="app" data-arg="${esc(c.name)}"`)}</span></div>`);
   const inv=(a.invites||[]).map(i=>`<div class="row"><span class="row-main"><span class="row-t">Invite ${esc(i.id)}</span>
     <span class="row-s">${esc(top(i.scopes))} access · works once · runs out in ${Math.max(1,Math.round((i.expires-Date.now()/1000)/60))} min · <button type="button" class="su-link" data-su="invdel" data-arg="${esc(i.id)}">Revoke</button></span></span></div>`);
-  const invite=row({act:'appinvite',icon:'plus',title:'Invite an app',sub:'A link that pairs one app at once, from this machine or another: no Inbox step. Works once, for 10 minutes.'});
+  const https=a.https?row({icon:'key',title:'HTTPS',sub:`Other machines reach this one at <span class="mono">${esc(a.https)}</span> (Tailscale serve)`})
+    :a.tailscale?row({act:'https',icon:'key',title:'Set up HTTPS',sub:'Through Tailscale serve: an app on another machine reaches this one over HTTPS, while peerlink keeps listening on this machine only'}):'';
+  const invite=https+row({act:'appinvite',icon:'plus',title:'Invite an app',sub:'A link that pairs one app at once, from this machine or another: no Inbox step. Works once, for 10 minutes.'});
   return [...pend,...inv,...list].join('')+invite};
 TOG.app=async(n,on)=>{const set=async v=>{const r=await PL.put('/api/clients/'+enc(n),{enabled:v});if(r.error)PL.toast(r.error,{kind:'bad'});await loadApps();return !r.error};
   return await set(on)&&!!PL.toast(on?`${n} can act for you again`:`${n} is off: it can no longer act for you`,{undo:()=>set(!on)})};
@@ -566,11 +568,11 @@ ACT.appinvite=()=>sheet({title:'Invite an app',saveLabel:'Make invite',
     +'<p class="hint">You get a link that works once, for 10 minutes. Paste it into the app; it pairs at once, with no Inbox step. An app on another machine then calls only from the address it paired from.</p>',
   onSave:async f=>{const r=await post('/api/clients/invites',{scopes:[f.elements.scope.value]});if(r.error)return r.error;
     await loadApps();inviteSheet(r)}});
-function inviteSheet(r){const link=a=>`http://${a}:${r.port}/pair?invite=${enc(r.invite)}&host=${enc(r.host)}`;
-  const addrs=r.addresses?.length?r.addresses:['127.0.0.1'];
+function inviteSheet(r){const link=b=>`${b}/pair?invite=${enc(r.invite)}&host=${enc(r.host)}`;
+  const addrs=r.bases?.length?r.bases:(r.addresses?.length?r.addresses:['127.0.0.1']).map(a=>`http://${a}:${r.port}`);
   const warn=r.listening?'':`<div class="su-dg"><b>Other machines can’t reach this one yet</b><p class="hint">peerlink listens on this machine only (listen host ${esc(C().listen_host||'127.0.0.1')}). The link works from this machine, or through an SSH tunnel. For another machine to use it directly, let them connect: this sets the listen host to 0.0.0.0 and restarts the daemon. Other machines still need an invite or the shared token; on Windows, allow Python through the firewall if asked.</p>
-    <button type="button" class="btn btn-out sm" data-su="listenall">Let other machines connect</button></div>`;
-  const h=sheet({title:'Invite ready',body:`${field('Address the app reaches this machine at',`<select name="addr">${addrs.map(a=>`<option>${esc(a)}</option>`).join('')}</select>`,'Tailscale’s comes first when it’s installed. Pick one that works from the app’s machine.')}
+    <button type="button" class="btn btn-out sm" data-su="listenall">Let other machines connect</button>${S.apps?.tailscale?' <button type="button" class="btn btn-out sm" data-su="https">Set up HTTPS with Tailscale</button>':''}</div>`;
+  const h=sheet({title:'Invite ready',body:`${field('Address the app reaches this machine at',`<select name="addr">${addrs.map(a=>`<option>${esc(a)}</option>`).join('')}</select>`,'The HTTPS one (Tailscale serve) comes first when it’s set up, then Tailscale’s address. Pick one that works from the app’s machine.')}
     <div class="su-qr" data-invqr>${PL.qr(link(addrs[0]),{label:'Invite link as a QR code'})}</div>
     <p class="hint">Scan it with your app’s Scan QR, or copy the link and paste it into the app.</p>
     <div class="su-invlink"><span class="mono" data-invlink>${esc(link(addrs[0]))}</span><button type="button" class="btn btn-out sm" data-su="invcopy">Copy</button></div>
@@ -581,6 +583,8 @@ function inviteSheet(r){const link=a=>`http://${a}:${r.port}/pair?invite=${enc(r
 ACT.invcopy=()=>{const t=document.querySelector('[data-invlink]')?.textContent||'';
   navigator.clipboard?.writeText(t).then(()=>PL.toast('Invite link copied'),()=>PL.toast("Couldn't copy: the browser said no",{kind:'bad'}))};
 ACT.invdel=async id=>{const r=await PL.del('/api/clients/invites/'+enc(id));if(r.error)tell(r.error);else PL.toast(`Invite ${id} revoked`);await loadApps()};
+ACT.https=async()=>{if(!await ask('Set up HTTPS with Tailscale? peerlink gets a second listener on this machine only, and Tailscale serve makes it reachable from your tailnet over HTTPS. Apps there still need an invite.',{ok:'Set up'}))return;
+  const r=await post('/api/clients/https');if(r.error)return tell(r.error);PL.toast('HTTPS: '+r.url);await loadApps();PL.sheet.close()};
 ACT.listenall=async()=>{if(!await ask('Let other machines connect? The listen host becomes 0.0.0.0 and the daemon restarts. Agents reconnect by themselves. Other machines still need an invite or the shared token.',{ok:'Let them connect'}))return;
   const r=await PL.put('/api/config',{listen_host:'0.0.0.0'});if(r.error)return tell(r.error);PL.setCfg(r);
   await post('/api/restart');PL.toast('Restarting…');setTimeout(()=>location.reload(),2500)};

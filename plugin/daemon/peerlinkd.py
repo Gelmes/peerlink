@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.142"
+VERSION = "0.9.143"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -274,6 +274,10 @@ DEFAULT_CONFIG = {
     "folder_names": {},
     "remotes": [],
     "listen_host": "127.0.0.1",
+    # A second listener, on 127.0.0.1 only, for an https proxy in front of the daemon (Tailscale serve): everything that
+    # arrives on it is another machine's, whatever its Host says. 0 is off. Set from the web UI (Set up HTTPS).
+    "proxy_port": 0,
+    "serve_https_url": "",  # the https address Tailscale serve gives this daemon, once set up from the web UI
     "local_name": "peerlink.local",  # the web UI's name on this machine, published over Bonjour; empty is off; a restart applies it
     "token": "",
     # Networks (CIDR, comma separated) a paired app may reach /api/client/* from, besides this machine; empty is off.
@@ -579,6 +583,68 @@ def invite_addresses():
     return list(dict.fromkeys(tailnet + ([name] if name else []) + other))
 
 
+proxy_ref = [None]
+
+
+def start_proxy():
+    """Listen on 127.0.0.1:proxy_port for the https proxy, when it's set and not listening yet: (ok, why not)."""
+    port = int(config.get("proxy_port") or 0)
+    if not port or proxy_ref[0]:
+        return bool(proxy_ref[0]), ""
+    try:
+        srv = agentslink.Server(("127.0.0.1", port), type("ProxyHandler", (Handler,), {"behind_proxy": True}))
+    except OSError as err:
+        log("proxy listener", port, "-", err)
+        return False, f"port {port} is taken: {err}"
+    proxy_ref[0] = srv
+    threading.Thread(target=srv.serve_forever, name="proxy", daemon=True).start()
+    log("proxy listener on 127.0.0.1:" + str(port))
+    return True, ""
+
+
+def tailscale_dns_name():
+    """This machine's MagicDNS name on the tailnet (like pc.tail1234.ts.net), or ""."""
+    exe = tailscale_exe()
+    if not exe:
+        return ""
+    try:
+        out = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=10).stdout
+        return str((json.loads(out).get("Self") or {}).get("DNSName") or "").rstrip(".").lower()
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        return ""
+
+
+def setup_https():
+    """Set up HTTPS with Tailscale: the proxy listener on 127.0.0.1, and `tailscale serve` from https://<name>.ts.net:<port>
+    to it. The daemon itself keeps listening on 127.0.0.1 only. (code, body)."""
+    exe = tailscale_exe()
+    if not exe:
+        return 409, {"error": "Tailscale isn't installed on this machine"}
+    name = tailscale_dns_name()
+    if not name:
+        return 409, {"error": "Tailscale isn't signed in, or MagicDNS is off: its status names no DNS name for this machine"}
+    with lock:
+        if not int(config.get("proxy_port") or 0):
+            config["proxy_port"] = PORT - 2 if PORT > 2 else 7897
+            save_config()
+        port = int(config["proxy_port"])
+    ok, why = start_proxy()
+    if not ok:
+        return 409, {"error": why or "the proxy listener didn't start"}
+    try:
+        r = subprocess.run([exe, "serve", "--bg", f"--https={PORT}", f"http://127.0.0.1:{port}"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as err:
+        return 502, {"error": f"tailscale serve didn't run: {err}"}
+    if r.returncode != 0:
+        return 502, {"error": "tailscale serve failed: " + ((r.stderr or r.stdout).strip()[:400] or f"exit {r.returncode}")}
+    url = f"https://{name}:{PORT}"
+    with lock:
+        config["serve_https_url"] = url
+        save_config()
+    log("https set up:", url, "-> 127.0.0.1:" + str(port))
+    return 200, {"url": url, "proxy_port": port, "note": (r.stdout or "").strip()[:400]}
+
+
 def listening_beyond_loopback():
     """Whether other machines can reach this daemon at all: its listen_host isn't a loopback address."""
     return str(config.get("listen_host", "")).strip().lower() not in ("", "127.0.0.1", "localhost", "::1")
@@ -818,7 +884,7 @@ CONFIG_MIN_1 = {"poll_interval_ms", "peer_ttl_s", "max_hops", "rate_limit_per_mi
 
 
 # What no agent changes for itself: who starts agents without asking, and how many workers run when.
-BROWSER_ONLY_SETTINGS = ("app_start_asks", "auto_park", "park_idle_days", "resume_parked", "inbox_enabled", "auto_approve_all", "auto_approve_folders", "max_live_spawns", "night_guard", "herdr_mods_source", "rules_lead",
+BROWSER_ONLY_SETTINGS = ("proxy_port", "serve_https_url", "app_start_asks", "auto_park", "park_idle_days", "resume_parked", "inbox_enabled", "auto_approve_all", "auto_approve_folders", "max_live_spawns", "night_guard", "herdr_mods_source", "rules_lead",
                          "start_at_login", "resume_after_reboot", "worktree_root", "lead_only_spaces", "client_remote_nets")
 
 
@@ -9791,7 +9857,8 @@ class Handler(BaseHTTPRequestHandler):
         """A browser asks before a page at another origin calls with a token: yes only for an origin a switched-on
         paired app named at pairing. Never with credentials: a page elsewhere can't use your browser's sign-in."""
         origin = str(self.headers.get("Origin") or "").lower()
-        if not (paired[0] and paired[0].origin_allowed(origin)):
+        pairing = self.behind_proxy and urlparse(self.path).path.rstrip("/") == "/api/client/register"
+        if not origin or not (pairing or (paired[0] and paired[0].origin_allowed(origin))):
             return self.reply(403, {"error": "no paired app named this origin"})
         self._cors = origin
         return self.reply(204, b"", "text/plain", {"Access-Control-Allow-Methods": "GET, POST, PUT, DELETE",
@@ -9805,7 +9872,8 @@ class Handler(BaseHTTPRequestHandler):
         if not re.fullmatch(r"pli_[A-Za-z0-9_-]{8,64}", invite):
             return self.page(404, "Not an invite", "This isn't a peerlink invite link.")
         host = re.sub(r"[^\w.-]", "", q.get("host", [""])[0])[:64]
-        link = f"http://{self.headers.get('Host', '')}/pair?invite={invite}" + (f"&host={host}" if host else "")
+        base = config.get("serve_https_url") if self.behind_proxy and config.get("serve_https_url") else f"http://{self.headers.get('Host', '')}"
+        link = f"{base}/pair?invite={invite}" + (f"&host={host}" if host else "")
         return self.page(200, "Pair an app", f"This link pairs an app with peerlink{' on <b>' + html.escape(host) + '</b>' if host else ''}. "
                          f"It does nothing in a browser. Paste it into your app's <b>Add a machine</b>, or scan the code "
                          f"with your app's <b>Scan QR</b>.<br><br><input readonly value=\"{html.escape(link, quote=True)}\" "
@@ -9871,7 +9939,7 @@ class Handler(BaseHTTPRequestHandler):
         reg = paired[0]
         if reg is None:
             return self.reply(503, {"error": "starting up"})
-        ip = self.client_address[0]
+        ip = self.caller_ip()
         # From another machine outside client_remote_nets, an app pairs only with an invite, and then calls only from
         # the address it paired from.
         listed = not getattr(self, "via_remote", False) or client_remote_ok(ip)
@@ -10079,8 +10147,22 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         return out if isinstance(out, dict) else {}
 
+    behind_proxy = False  # ProxyHandler: the https proxy's listener
+
     def is_local(self):
-        return self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+        # Through the https proxy every request comes from 127.0.0.1, but none is this machine's.
+        return not self.behind_proxy and self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+    def caller_ip(self):
+        """Who is calling, for client_remote_nets and an invite's pinning: the socket's address, or through the https
+        proxy the address it forwarded (X-Forwarded-For), else the Tailscale user it names, else the proxy itself."""
+        if not self.behind_proxy:
+            return self.client_address[0]
+        fwd = str(self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        if fwd:
+            return fwd
+        login = str(self.headers.get("Tailscale-User-Login") or "").strip()
+        return f"tailscale:{login[:120]}" if login else "proxy"
 
     def host_ok(self):
         # A page on another site that rebinds its DNS to 127.0.0.1 still sends its own Host.
@@ -10137,7 +10219,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # A paired app on another machine, from a network you listed (client_remote_nets), or one paired by invite from
         # the caller's address (or redeeming an invite now): its own token, nothing else.
-        ip = self.client_address[0]
+        ip = self.caller_ip()
         remote_app = rest and rest[0] == "client" and not self.is_local() and (
             client_remote_ok(ip) or rest[1:] == ["register"] or bool(paired[0] and paired[0].pinned_ip_ok(ip)))
         if method == "OPTIONS":
@@ -10145,6 +10227,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(403, {"error": "forbidden"})
             return self.preflight()
         self._cors = self.cors_for()
+        if self.behind_proxy and rest == ["client", "register"] and self.headers.get("Origin"):
+            # An app's page pairs through the proxy by invite, from any origin, never with credentials.
+            self._cors = str(self.headers.get("Origin")).lower()
         if remote_app:
             self.via_remote = True
             return self.client_route(method, rest[1:], q)
@@ -10871,15 +10956,24 @@ class Handler(BaseHTTPRequestHandler):
             web = has("owner")
             via = "the web UI" if web else "key"
             if rest == ["clients"] and method == "GET":
-                return self.reply(200, {**paired[0].view(), "listening": listening_beyond_loopback()})
+                https = config.get("serve_https_url") if proxy_ref[0] else ""
+                return self.reply(200, {**paired[0].view(), "listening": listening_beyond_loopback() or bool(https), "https": https or "",
+                                        "tailscale": bool(tailscale_exe())})
+            # HTTPS for other machines through Tailscale serve: reaching outside is yours, from the browser or an owner app.
+            if rest == ["clients", "https"] and method == "POST":
+                if not has("owner"):
+                    return self.reply(403, {"error": "HTTPS is set up from the web UI"})
+                return self.reply(*setup_https())
             # An invite pairs an app at once, so only you make one: from the browser or an owner app, never the key.
             if rest == ["clients", "invites"] and method == "POST":
                 if not has("owner"):
                     return self.reply(403, {"error": "invites are made from the web UI"})
                 code, out = paired[0].invite(self.body().get("scopes") or ["manage"], via)
                 if code == 200:
-                    out.update({"addresses": invite_addresses(), "port": PORT, "host": HOSTNAME,
-                                "listening": listening_beyond_loopback()})
+                    addrs = invite_addresses()
+                    https = [config["serve_https_url"]] if config.get("serve_https_url") and proxy_ref[0] else []
+                    out.update({"addresses": addrs, "port": PORT, "host": HOSTNAME, "bases": https + [f"http://{a}:{PORT}" for a in addrs],
+                                "https": https[0] if https else "", "listening": listening_beyond_loopback() or bool(https)})
                 return self.reply(code, out)
             if len(rest) == 3 and rest[1] == "invites" and method == "DELETE":
                 return self.reply(*paired[0].revoke_invite(rest[2], via))
@@ -11110,6 +11204,7 @@ def serve():
             time.sleep(0.2)
     server_ref[0] = server
     save_config()
+    start_proxy()
     load_key()
     load_web_sessions()
     paired[0] = clientlink.Clients(HOME, log)
@@ -11265,6 +11360,8 @@ def step_up_question(method, rest, b, app):
             rec = sessions.get(rest[1]) or {}
         return f"{who} asks to auto-approve the requests of {display_name(rec) if rec else rest[1]}" \
                f"{' in ' + rec['cwd'] if rec.get('cwd') else ''}.\n\nAllow it?"
+    if rest == ["clients", "https"] and method == "POST":
+        return f"{who} asks to make peerlink reachable over HTTPS from your tailnet (Tailscale serve).\n\nAllow it?"
     if rest == ["agents", "start"] and method == "POST" and config.get("app_start_asks", True):
         # An agent started runs as you with no one watching it start: you allow each one an app asks for (decided
         # 2026-12-01), unless you switched that off in Settings. Your browser starts one without asking.
