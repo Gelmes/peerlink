@@ -545,7 +545,7 @@ const appRows=()=>{const a=S.apps;if(!a)return row({icon:'agents',title:'Paired 
     <span class="row-v">${sw(c.enabled,`${c.name} on`,`data-su-tog="app" data-arg="${esc(c.name)}"`)}</span></div>`);
   const inv=(a.invites||[]).map(i=>`<div class="row"><span class="row-main"><span class="row-t">Invite ${esc(i.id)}</span>
     <span class="row-s">${esc(top(i.scopes))} access · works once · runs out in ${Math.max(1,Math.round((i.expires-Date.now()/1000)/60))} min · <button type="button" class="su-link" data-su="invdel" data-arg="${esc(i.id)}">Revoke</button></span></span></div>`);
-  const https=a.https?row({icon:'key',title:'HTTPS',sub:`Other machines reach this one at <span class="mono">${esc(a.https)}</span> (Tailscale serve)`})
+  const https=a.https?row({act:'https',icon:'key',title:'HTTPS',sub:`Other machines reach this one at <span class="mono">${esc(a.https)}</span> (Tailscale serve). Tap to set it up again, for example after the port changed.`})
     :a.tailscale?row({act:'https',icon:'key',title:'Set up HTTPS',sub:'Through Tailscale serve: an app on another machine reaches this one over HTTPS, while peerlink keeps listening on this machine only'}):'';
   const invite=https+row({act:'appinvite',icon:'plus',title:'Invite an app',sub:'A link that pairs one app at once, from this machine or another: no Inbox step. Works once, for 10 minutes.'});
   return [...pend,...inv,...list].join('')+invite};
