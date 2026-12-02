@@ -99,6 +99,28 @@ class RecordsTest(unittest.TestCase):
             self.assertIn("Yes, after CI is green.", self.inbox(name)[0])
         self.assertEqual(len(self.inbox("lead")), 1)  # the asker gets the answer itself, not the fan-out too
 
+    def test_a_lead_asking_you_about_its_agents_task_gets_your_answer_to_that_tasks_owner(self):
+        # core hands loop a task the lead isn't on; the lead asks you to approve it, naming the task.
+        kept = {k: peerlinkd.config.get(k) for k in ("space_leads", "folder_spaces")}
+        self.addCleanup(peerlinkd.config.update, kept)
+        peerlinkd.config["folder_spaces"] = {"/x/lead": "acme", "/x/core": "acme", "/x/loop": "acme", "/x/other": "beta"}
+        peerlinkd.config["space_leads"] = {"acme": {"cwd": "/x/lead", "how": "set"}}
+        for r in peerlinkd.sessions.values():
+            r.pop("_space", None)
+        sub = self.send("core", to="loop", kind="task", text="Add the files endpoint")["task"]
+        asked = self.send("lead", to="user", expects_reply=True, task=sub, text="loop needs your OK to add the files endpoint")
+        self.assertEqual(asked.get("about_task"), sub)
+        peerlinkd.inboxes.clear()
+        peerlinkd.inbox_act({"kind": "question", "id": asked["id"], "action": "reply", "text": "Allow it"})
+        self.assertEqual(peerlinkd.tasks[sub]["log"][-1]["kind"], "decision")
+        self.assertIn("Allow it", self.inbox("loop")[0])
+        # An agent neither on the task nor leading its owner is told the link didn't take, not left to assume it did.
+        out = self.send("other", to="user", expects_reply=True, task=sub, text="May loop add the files endpoint?")
+        self.assertNotIn("about_task", out)
+        self.assertIn(f"not linked to {sub}", out["note"])
+        for sid in ("s-lead", "s-core", "s-loop"):  # acked, so a later restart in this suite doesn't hand them out again
+            peerlinkd.ack(sid, [m["id"] for m in peerlinkd.take_inbox(sid, track=True)])
+
     def test_a_question_goes_with_its_default_when_you_dont_answer_in_time(self):
         self.assertIn("at least 10 minutes", peerlinkd.send({"from": "s-lead", "to": "user", "text": "Rebase now?", "default": "Yes", "default_after": "2m"})[1]["error"])
         self.assertIn("one of the options", peerlinkd.send({"from": "s-lead", "to": "user", "text": "Rebase now?", "options": ["Yes", "No"], "default": "Maybe"})[1]["error"])

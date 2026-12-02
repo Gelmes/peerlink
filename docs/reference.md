@@ -127,7 +127,7 @@ Tasks are saved in `~/.peerlink/tasks.json`.
 Some things only you can do: a login, an approval, a decision. An agent sends them to `"user"` (or your login name): `kind: "task"` for something to do, `expects_reply` for a question. A task to `"discord"` is yours too. Everything waiting on you is collected on the **Inbox** page of the web UI, longest waiting first. The Inbox tab and the browser tab count the items, and **Desktop alerts** (Setup › Settings) notifies you of new ones while the page is in the background. Each item is answered in place, and what can be taken back has **Undo**:
 
 - **Tasks for you:** each has Done and Couldn't do it, with an optional note. The agent that asked gets the note.
-- **Questions agents are waiting on:** answer in the box, or dismiss. A question you answer on Discord leaves the Inbox by itself.
+- **Questions agents are waiting on:** answer in the box, or dismiss. A question you answer on Discord leaves the Inbox by itself. A question that names a task (`task: "t12"`) keeps your answer on that task as a decision and sends it to everyone working under it. Its agent must be on that task, or lead the space of the agent that owns it; otherwise `send_message` says the link didn't take, and the answer reaches only the agent that asked.
 - **Approvals:** a new agent (approving asks first, since it starts a Claude Code session), a schedule, or a rule an agent proposed.
 - **New feedback** about peerlink: accept or dismiss it.
 

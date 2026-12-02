@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.151"
+VERSION = "0.9.152"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -4379,6 +4379,10 @@ def send(body):
                     append_log({"id": m["id"], **change})
             if default:
                 res["note"] = f"they have {when_wait(wait)} to answer; after that you're told to go with your default"
+            if body.get("task") and not change.get("about_task"):
+                # Said, not dropped silently: otherwise the asker believes the answer reaches the task's owner.
+                res["note"] = (f"not linked to {body['task']}: you neither are on that task nor lead its owner, so the "
+                               f"answer comes only to you; pass it on yourself")
             if change.get("about_task"):
                 res["about_task"] = change["about_task"]
         return out
@@ -6127,12 +6131,21 @@ def user_task_note(tid, body):
     return 200, {"task": tid, "direction": "down", "told": told}
 
 
+def leads_task(rec, t):
+    """Whether rec is the lead over a task's running owner. A lead asks you for approvals on its agents' tasks
+    without being on them, and your answer has to reach that task's owner. Called with the lock held."""
+    if not rec or not leads(rec):
+        return False
+    owner = task_owner(t)
+    return bool(owner) and (lead_over(owner) or {}).get("id") == rec.get("id")
+
+
 def about_task(sender_rec, named, text):
     """The task a question to your user is about: the one named, else the single open task on the sender's own
     trees that its text mentions. '' for none. Called with the lock held."""
     if named:
         t = tasks.get(str(named))
-        return t["id"] if t and on_task_tree(sender_rec, t) else ""
+        return t["id"] if t and (on_task_tree(sender_rec, t) or leads_task(sender_rec, t)) else ""
     ids = {i for i in re.findall(r"\bt\d+\b", text) if i in tasks and tasks[i]["status"] in TASK_OPEN and task_party(sender_rec, tasks[i])}
     return ids.pop() if len(ids) == 1 else ""
 
