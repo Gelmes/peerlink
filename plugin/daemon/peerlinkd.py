@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.138"
+VERSION = "0.9.139"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -9776,6 +9776,7 @@ class Handler(BaseHTTPRequestHandler):
         status = "pending" if rec.get("pending") else "active" if rec.get("enabled", True) else "off"
         if rest == ["me"] and method == "GET":
             return self.reply(200, {"name": name, "status": status, "host": HOSTNAME, "version": VERSION, "api": API_VERSION,
+                                    "app_start_asks": bool(config.get("app_start_asks", True)),
                                     "scopes": rec["scopes"] if status == "pending" else reg.scopes_of(rec),
                                     **({"granted": reg.granted(rec), "owner_until": int(rec.get("owner_until", 0))}
                                        if status != "pending" and "owner" in reg.granted(rec) else {}),

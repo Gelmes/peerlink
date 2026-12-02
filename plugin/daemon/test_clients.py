@@ -509,7 +509,9 @@ class StartRefusedTest(StartTest):
         # Only you switch it off: not an agent's key, nor an app below owner.
         self.assertEqual(self.rig.call("POST", "/api/config", {"app_start_asks": False})[0], 403)
         self.assertEqual(self.app_main("POST", "/api/config", token, {"app_start_asks": False})[0], 403)
+        self.assertIs(self.app("GET", "/me", token)[1]["app_start_asks"], True)
         self.rig.user("POST", "/api/config", {"app_start_asks": False})
+        self.assertIs(self.app("GET", "/me", token)[1]["app_start_asks"], False)
         code, out = self.app("POST", "/agents/start", token, {"dir": folder})
         self.assertEqual((code, out.get("status")), (200, "started"), out)
 
