@@ -18,7 +18,11 @@ import test_clients  # noqa: E402
 FAKE_HC = r'''
 import json, os, sys
 d = os.environ["FAKE_HC_DIR"]
-args = sys.argv[1:]
+prog, args = sys.argv[1], sys.argv[2:]
+if prog == "herdr-app":
+    with open(os.path.join(d, "keys.log"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(["herdr-app", *args]) + "\n")
+    sys.exit(0)
 with open(os.path.join(d, "screens.json"), encoding="utf-8") as f:
     screens = json.load(f)
 if args[:1] == ["read"]:
@@ -45,14 +49,16 @@ class SessionsTest(unittest.TestCase):
         script = os.path.join(self.hc, "fake_hc.py")
         with open(script, "w", encoding="utf-8") as f:
             f.write(FAKE_HC)
-        if os.name == "nt":
-            with open(os.path.join(self.hc, "hc.cmd"), "w") as f:
-                f.write(f'@"{sys.executable}" "{script}" %*\n')
-        else:
-            exe = os.path.join(self.hc, "hc")
-            with open(exe, "w") as f:
-                f.write(f"#!{sys.executable}\n" + FAKE_HC)
-            os.chmod(exe, os.stat(exe).st_mode | stat.S_IEXEC)
+        # herdr-app too, so a focus never reaches a real herdr window: it logs its arguments as hc does.
+        for name in ("hc", "herdr-app"):
+            if os.name == "nt":
+                with open(os.path.join(self.hc, f"{name}.cmd"), "w") as f:
+                    f.write(f'@"{sys.executable}" "{script}" {name} %*\n')
+            else:
+                exe = os.path.join(self.hc, name)
+                with open(exe, "w") as f:
+                    f.write(f'#!/bin/sh\nexec "{sys.executable}" "{script}" {name} "$@"\n')
+                os.chmod(exe, os.stat(exe).st_mode | stat.S_IEXEC)
         self.screens([""])
         self.claude = tempfile.mkdtemp(prefix="peerlink-claude-dir-")
         self.rig = Rig(config={"use_herdr": False},
@@ -292,6 +298,17 @@ class SessionsTest(unittest.TestCase):
                 self.assertNotEqual(got["cursor"], first["cursor"])
                 return
         self.fail("no transcript event")
+
+    def test_an_app_with_manage_ends_an_agent_or_shows_it_in_herdr(self):
+        read, manage = self.paired("read"), self.paired("manage")
+        self.assertEqual(self.app("POST", f"/sessions/{self.sid}/stop", read, {})[0], 403)
+        code, out = self.app("POST", f"/sessions/{self.sid}/focus", manage, {})
+        self.assertEqual((code, out.get("terminal")), (200, "t9"), out)
+        self.assertEqual(self.keys(), [["herdr-app", "do", "agent.focus", "--terminal", "t9"]])
+        code, out = self.app("POST", f"/sessions/{self.sid}/stop", manage, {})
+        self.assertEqual((code, out["id"][:1]), (200, "a"), out)
+        self.assertTrue(self.app("POST", f"/sessions/{self.sid}/stop", manage, {})[1].get("already"))
+        self.assertEqual(self.app("POST", "/sessions/a999/stop", manage, {})[1].get("state"), "gone")
 
 
 if __name__ == "__main__":

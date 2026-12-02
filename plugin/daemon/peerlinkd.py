@@ -5008,6 +5008,8 @@ def client_scope(method, rest, b):
         return "manage"
     if len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("prompt", "type", "keys"):
         return "drive"
+    if len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("stop", "focus"):
+        return "manage"  # as POST /api/sessions/<id>/terminate is for an app with manage
     return None
 
 
@@ -7140,6 +7142,28 @@ def session_diff(x, q):
     except gitdiff.GitError as err:
         return err.status, {"error": str(err), "state": "no-repo" if "git repo" in str(err) else "error"}
     return 200, {"id": session_row_id(sid), **out}
+
+
+def focus_agent(x):
+    """Shows agent x's terminal in the herdr window (herdr-app do agent.focus). (code, body)."""
+    sid = live_sid(x)
+    with lock:
+        rec = sessions.get(sid) if sid else None
+        addr = herdr_sync.hc_address((rec or {}).get("terminal") or "")
+    if rec is None:
+        return 409, {"error": "that agent isn't running", "state": "gone"}
+    exe = shutil.which("herdr-app")
+    if not addr or not exe:
+        return 409, {"error": "it isn't in a herdr terminal on this machine", "state": "no-terminal"}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HC_")}
+    try:
+        r = subprocess.run([exe, "do", "agent.focus", "--terminal", addr], capture_output=True, text=True, timeout=15, env=env,
+                           encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError) as err:
+        return 502, {"error": f"herdr-app failed: {err}"}
+    if r.returncode != 0:
+        return 502, {"error": (r.stderr or r.stdout).strip()[:200] or "the herdr window isn't running"}
+    return 200, {"ok": True, "id": session_row_id(sid), "terminal": addr}
 
 
 def app_commands(x):
@@ -11051,6 +11075,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(*session_transcript(rest[1], q.get("after", [""])[0], int_arg(q, "limit", 200), client=name))
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "diff" and method == "GET":
             return self.reply(*session_diff(rest[1], q))
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "stop" and method == "POST":
+            sid = live_sid(rest[1])
+            out = terminate(sid, f"the app {name}") if sid else (409, {"error": "that agent isn't running", "state": "gone"})
+            if out[0] == 404:
+                out = (409, {"error": "that agent isn't running", "state": "gone"})
+            return wrote((out[0], {**out[1], **({"id": session_row_id(sid)} if out[0] == 200 else {})}), f"session {rest[1]} stop")
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "focus" and method == "POST":
+            return wrote(focus_agent(rest[1]), f"session {rest[1]} focus")
         if rest == ["commands"] and method == "GET":
             return self.reply(*app_commands(q.get("session", [""])[0]))
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "commands" and method == "GET":
