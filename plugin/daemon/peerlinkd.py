@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.152"
+VERSION = "0.9.153"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -90,11 +90,12 @@ import termpty  # noqa: E402
 import websock  # noqa: E402
 import gitdiff  # noqa: E402
 import slashcmds  # noqa: E402
+import usage  # noqa: E402
 
 # A fingerprint of the daemon's code: this file and the modules beside it together.
 _h = hashlib.sha256()
 CODE_FILES = ("peerlinkd.py", "chatlink.py", "discordlink.py", "telegramlink.py", "slacklink.py", "teamslink.py", "agentslink.py",
-              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py", "webpush.py", "termpty.py", "websock.py", "gitdiff.py", "slashcmds.py")
+              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py", "webpush.py", "termpty.py", "websock.py", "gitdiff.py", "slashcmds.py", "usage.py")
 for _name in CODE_FILES:
     with open(os.path.join(_here, _name), "rb") as _f:
         _h.update(_f.read())
@@ -111,6 +112,7 @@ LOG_PATH = os.path.join(HOME, "daemon.log")
 MESSAGES_PATH = os.path.join(HOME, "messages.jsonl")
 COUNTERS_PATH = os.path.join(HOME, "counters.json")  # the next message and task numbers, kept when Start clean empties their files
 ISSUES_PATH = os.path.join(HOME, "issues.jsonl")
+USAGE_CACHE_PATH = os.path.join(HOME, "usage-cache.json")  # usage.py: transcript offsets and hourly token buckets
 TASKS_PATH = os.path.join(HOME, "tasks.json")
 RULES_PATH = os.path.join(HOME, "rules.json")
 AGENTS_PATH = os.path.join(HOME, "agents.json")
@@ -4985,7 +4987,7 @@ def running_elsewhere(other, rec):
 
 def client_scope(method, rest, b):
     """The scope a paired app needs for one /api/client/* call, None for a call there is none of."""
-    if method == "GET" and rest in (["terminals"], ["commands"]):
+    if method == "GET" and rest in (["terminals"], ["commands"], ["usage"]):
         return "read"
     if method == "POST" and len(rest) == 4 and rest[0] in ("sessions", "terminals") and rest[2:] == ["term", "ticket"]:
         return "read"  # drive mode needs drive, checked where it's handled
@@ -7177,6 +7179,14 @@ def focus_agent(x):
     if r.returncode != 0:
         return 502, {"error": (r.stderr or r.stdout).strip()[:200] or "the herdr window isn't running"}
     return 200, {"ok": True, "id": session_row_id(sid), "terminal": addr}
+
+
+def app_usage():
+    """Claude Code token usage for a paired app (usage.py), with the account's usage limit while one holds."""
+    out = usage.summary(USAGE_CACHE_PATH)
+    with lock:
+        out["limit"] = limit_view()
+    return 200, out
 
 
 def app_commands(x):
@@ -11098,6 +11108,8 @@ class Handler(BaseHTTPRequestHandler):
             return wrote(focus_agent(rest[1]), f"session {rest[1]} focus")
         if rest == ["commands"] and method == "GET":
             return self.reply(*app_commands(q.get("session", [""])[0]))
+        if rest == ["usage"] and method == "GET":
+            return self.reply(*app_usage())
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "commands" and method == "GET":
             return self.reply(*app_commands(rest[1]))
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompt" and method == "POST":
