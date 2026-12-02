@@ -34,7 +34,7 @@ class ParkTest(unittest.TestCase):
         agent.quit()
 
     def test_an_idle_agent_is_parked_and_a_question_to_it_resumes_its_conversation(self):
-        self.rig.user("POST", "/api/config", {"park_idle_days": 1})
+        self.rig.user("POST", "/api/config", {"auto_park": True, "park_idle_days": 1})
         sleepy = self.rig.agent("sleepy")
         self.park(sleepy)
         other = self.rig.agent("other")
@@ -51,7 +51,7 @@ class ParkTest(unittest.TestCase):
         self.assertFalse(self.heartbeat(back).get("terminate"))  # resumed, not ended again
 
     def test_an_fyi_waits_without_resuming_and_off_means_never_resumed(self):
-        self.rig.user("POST", "/api/config", {"park_idle_days": 1})
+        self.rig.user("POST", "/api/config", {"auto_park": True, "park_idle_days": 1})
         sleepy = self.rig.agent("sleepy")
         self.park(sleepy)
         other = self.rig.agent("other")
@@ -63,7 +63,9 @@ class ParkTest(unittest.TestCase):
         self.assertEqual(self.launched(), [])
 
     def test_off_by_default_and_only_you_turn_it_on(self):
-        self.assertEqual(self.rig.call("POST", "/api/config", {"park_idle_days": 1})[0], 403)  # an agent's key
+        self.assertEqual(self.rig.call("POST", "/api/config", {"auto_park": True})[0], 403)  # an agent's key
+        self.assertEqual(self.rig.call("POST", "/api/config", {"park_idle_days": 1})[0], 403)
+        self.rig.user("POST", "/api/config", {"park_idle_days": 1})  # days alone, with the toggle off, park nothing
         sleepy = self.rig.agent("sleepy")
         end = time.time() + 14
         while time.time() < end:

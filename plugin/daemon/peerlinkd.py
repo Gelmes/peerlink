@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.141"
+VERSION = "0.9.142"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -253,9 +253,10 @@ DEFAULT_CONFIG = {
     # A paired app's agent start waits for Allow on this machine's screen; off, it starts at once. Set only from the web
     # UI, and an owner app switching it off asks on screen first.
     "app_start_asks": True,
-    # Auto-park: an agent with no turn and no message for this many days is ended (0 is off); a message that would wake
-    # it resumes its own conversation, when resume_parked is on. Set only from the web UI.
-    "park_idle_days": 0,
+    # Auto-park: with auto_park on, an agent with no turn and no message for park_idle_days is ended; a message that
+    # would wake it resumes its own conversation, when resume_parked is on. Set only from the web UI.
+    "auto_park": False,
+    "park_idle_days": 3,
     "resume_parked": True,
     "start_at_login": False,  # the daemon starts when you log in (a LaunchAgent, or a Run value on Windows); set only from the web UI
     "resume_after_reboot": True,  # after a reboot, ask you whether to resume the agents that were running; set only from the web UI
@@ -817,7 +818,7 @@ CONFIG_MIN_1 = {"poll_interval_ms", "peer_ttl_s", "max_hops", "rate_limit_per_mi
 
 
 # What no agent changes for itself: who starts agents without asking, and how many workers run when.
-BROWSER_ONLY_SETTINGS = ("app_start_asks", "park_idle_days", "resume_parked", "inbox_enabled", "auto_approve_all", "auto_approve_folders", "max_live_spawns", "night_guard", "herdr_mods_source", "rules_lead",
+BROWSER_ONLY_SETTINGS = ("app_start_asks", "auto_park", "park_idle_days", "resume_parked", "inbox_enabled", "auto_approve_all", "auto_approve_folders", "max_live_spawns", "night_guard", "herdr_mods_source", "rules_lead",
                          "start_at_login", "resume_after_reboot", "worktree_root", "lead_only_spaces", "client_remote_nets")
 
 
@@ -8926,7 +8927,7 @@ def idle_since(rec):
     return max([rec.get("busy_since") or 0, rec.get("last_msg_in") or 0] + waiting) or None
 
 
-# Auto-park (park_idle_days): a standing agent idle that long is ended, and kept as parked with the conversation to
+# Auto-park (auto_park, park_idle_days): a standing agent idle that long is ended, and kept as parked with the conversation to
 # resume; a message that would wake it resumes it (resume_parked). Workers retire by themselves and are never parked.
 PARK_RESUME_GAP_S = 120
 ACTIVE_SAVE_S = 600
@@ -8952,7 +8953,7 @@ def sweep_park(now):
             a.pop("parked")
             save_agents()
     days = int(config.get("park_idle_days") or 0)
-    if days <= 0:
+    if not config.get("auto_park") or days <= 0:
         return []
     out = []
     for rec in list(sessions.values()):
