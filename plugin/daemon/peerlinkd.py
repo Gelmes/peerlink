@@ -6733,6 +6733,16 @@ def push_set_key(b, app):
     with push_lock:
         if push_state["key"] == key:
             return 200, {"ok": True, "unchanged": True, **push_key_view_locked()}
+        first = push_state["key"] is None
+    with paired[0].mu:
+        granted = "push" in ((paired[0].data["clients"].get(app) or {}).get("grants") or [])
+    if first and granted:
+        # Its invite allowed it (Setup, Invite an app, "May send alerts to this phone"): the first key needs no ask.
+        with push_lock:
+            push_state["key"], push_state["open"] = key, None
+            save_push()
+        log("push key set by the app", app, "(its invite allowed it)")
+        return 200, {"ok": True, "preapproved": True, **push_key_view()}
     yes, why = confirm_on_screen(f"The app \"{app}\" asks to send notifications to your paired phones from this machine, "
                                  f"signed with its own push key ({subject}).\n\nAllow it?", "Allow")
     if not yes:
@@ -10880,7 +10890,7 @@ class Handler(BaseHTTPRequestHandler):
                                     **({"granted": reg.granted(rec), "owner_until": int(rec.get("owner_until", 0))}
                                        if status != "pending" and "owner" in reg.granted(rec) else {}),
                                     **({"origin": rec["origin"]} if rec.get("origin") else {}),
-                                    **({"push": push_status(name)} if status == "active" else {}),
+                                    **({"push": push_status(name), "grants": list(rec.get("grants") or [])} if status == "active" else {}),
                                     **({"code": rec["code"]} if status == "pending" else {})})
         if status == "pending":
             return self.reply(403, {"error": f"not approved yet: approve the pairing (code {rec['code']}) in the peerlink web UI's Inbox", "status": status})
@@ -12026,7 +12036,7 @@ class Handler(BaseHTTPRequestHandler):
             if rest == ["clients", "invites"] and method == "POST":
                 if not has("owner"):
                     return self.reply(403, {"error": "invites are made from the web UI"})
-                code, out = paired[0].invite(self.body().get("scopes") or ["manage"], via)
+                code, out = paired[0].invite(self.body().get("scopes") or ["manage"], via, grants=self.body().get("grants"))
                 if code == 200:
                     addrs = invite_addresses()
                     https = [config["serve_https_url"]] if config.get("serve_https_url") and proxy_ref[0] else []

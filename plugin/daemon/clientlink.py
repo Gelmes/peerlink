@@ -45,6 +45,9 @@ ORIGIN_RE = re.compile(r"^https?://(\[[0-9a-f:]+\]|[a-z0-9]([a-z0-9.-]{0,251}[a-
 #   drive     reach into an agent's terminal: answer its prompts and question boxes, type at its prompt, press keys
 #   owner     widen power or reach outside: pairing, channels, auto-approve, rules, deleting, settings, the key
 SCOPES = ("read", "converse", "manage", "drive", "owner")
+# What an invite may grant beside its scopes, each one an on-screen ask the app is spared:
+#   push      hand over the push key while this machine has none (POST /api/client/push/key)
+GRANTS = ("push",)
 # What an app paired before scopes existed could already do, and what a pairing gets unless it asks for less.
 DEFAULT_SCOPES = ("read", "converse", "manage")
 
@@ -194,9 +197,12 @@ class Clients:
         now = now or time.time()
         return [i for i in self.data.get("invites", []) if now - i["created"] < INVITE_TTL_S]
 
-    def invite(self, scopes, via):
+    def invite(self, scopes, via, grants=None):
         """(code, body): a one-use invite that pairs one app with `scopes` (read, converse, manage or drive; never owner) for
-        INVITE_TTL_S. The secret is returned once, here; only its hash is kept."""
+        INVITE_TTL_S, and `grants` (GRANTS) on top. The secret is returned once, here; only its hash is kept."""
+        if grants is not None and (not isinstance(grants, list) or any(g not in GRANTS for g in grants)):
+            return 400, {"error": f"grants are some of {', '.join(GRANTS)}"}
+        grants = sorted(set(grants or []))
         want = asked(scopes)
         if want is None:
             return 400, {"error": f"scopes are some of {', '.join(SCOPES)}"}
@@ -209,12 +215,12 @@ class Clients:
                 return 429, {"error": f"{len(live)} invites are already open; revoke one or let it run out first"}
             secret = "pli_" + secrets.token_urlsafe(24)
             n = self.data.get("next_invite", 0) + 1
-            inv = {"id": f"iv{n}", "sha256": _sha(secret), "created": time.time(), "scopes": want}
+            inv = {"id": f"iv{n}", "sha256": _sha(secret), "created": time.time(), "scopes": want, **({"grants": grants} if grants else {})}
             self.data["next_invite"], self.data["invites"] = n, live + [inv]
             self.save()
-        self.audit(admin="invite", id=inv["id"], scopes=want, via=via)
-        self.log("clients", "invite", inv["id"], "for", "+".join(want), "via", via)
-        return 200, {"invite": secret, "id": inv["id"], "scopes": want, "expires": int(inv["created"] + INVITE_TTL_S)}
+        self.audit(admin="invite", id=inv["id"], scopes=want, grants=grants, via=via)
+        self.log("clients", "invite", inv["id"], "for", "+".join(want + grants), "via", via)
+        return 200, {"invite": secret, "id": inv["id"], "scopes": want, "grants": grants, "expires": int(inv["created"] + INVITE_TTL_S)}
 
     def revoke_invite(self, iid, via):
         with self.mu:
@@ -242,12 +248,13 @@ class Clients:
             self.data["invites"] = [i for i in live if i is not inv]
             self.data["clients"][name] = {"token_sha256": _sha(token), "enabled": True, "paired": time.time(),
                                           "last_used": 0, "scopes": give, "invite": inv["id"],
+                                          **({"grants": list(inv["grants"])} if inv.get("grants") else {}),
                                           **({"ip": str(ip)} if ip and not local else {}),
                                           **({"origin": origin} if origin else {})}
             self.save()
         self.audit(admin="redeem", client=name, id=inv["id"], scopes=give, ip=ip, replaced=bool(old))
         self.log("clients", "invite", inv["id"], "paired", name, "from", ip or "local", "for", "+".join(give))
-        return 200, {"token": token, "status": "active", "name": name, "scopes": give,
+        return 200, {"token": token, "status": "active", "name": name, "scopes": give, "grants": list(inv.get("grants") or []),
                      **({"origin": origin} if origin else {})}
 
     def pinned_ip_ok(self, ip, token=None):

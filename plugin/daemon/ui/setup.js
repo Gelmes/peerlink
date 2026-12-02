@@ -568,8 +568,9 @@ const INVITE_SCOPES=['read','converse','manage','drive'];
 ACT.appinvite=()=>sheet({title:'Invite an app',saveLabel:'Make invite',
   body:field('Access',`<select name="scope">${INVITE_SCOPES.map(k=>`<option value="${k}"${k==='manage'?' selected':''}>${esc(SCOPE_WORDS[k])}</option>`).join('')}</select>`,
     'An invite never gives owner: that is asked for in the Inbox, and once more on this machine’s screen.')
+    +'<label class="check"><input type="checkbox" name="push" checked> May send alerts to this phone</label><p class="hint">It hands over its alert key at pairing without a second Allow on this machine’s screen (only while this machine has none; a different key later still asks).</p>'
     +'<p class="hint">You get a link that works once, for 10 minutes. Paste it into the app; it pairs at once, with no Inbox step. An app on another machine then calls only from the address it paired from.</p>',
-  onSave:async f=>{const r=await post('/api/clients/invites',{scopes:[f.elements.scope.value]});if(r.error)return r.error;
+  onSave:async f=>{const r=await post('/api/clients/invites',{scopes:[f.elements.scope.value],grants:f.elements.push.checked?['push']:[]});if(r.error)return r.error;
     await loadApps();inviteSheet(r)}});
 function inviteSheet(r){const link=b=>`${b}/pair?invite=${enc(r.invite)}&host=${enc(r.host)}`;
   const addrs=r.bases?.length?r.bases:(r.addresses?.length?r.addresses:['127.0.0.1']).map(a=>`http://${a}:${r.port}`);

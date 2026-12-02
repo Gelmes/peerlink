@@ -68,6 +68,28 @@ class ScreenAskTest(unittest.TestCase):
         self.assertFalse(any(i.get("step_up") for i in self.rig.user("GET", "/api/inbox")["items"]))
         self.assertEqual(self.rig.call("POST", "/api/inbox", {"kind": "approval", "id": item["id"], "action": "deny"}, user=True)[0], 409)
 
+    def test_an_invite_that_grants_alerts_spares_the_first_keys_ask(self):
+        self.assertEqual(self.rig.call("POST", "/api/clients/invites", {"scopes": ["read"], "grants": ["root"]}, user=True)[0], 400)
+        inv = self.rig.user("POST", "/api/clients/invites", {"scopes": ["read"], "grants": ["push"]})
+        self.assertEqual(inv["grants"], ["push"])
+        code, out = self.app("POST", "/register", body={"name": "phone", "invite": inv["invite"], "scopes": ["read"]})
+        self.assertEqual((code, out["grants"]), (200, ["push"]), out)
+        token = out["token"]
+        self.assertEqual(self.app("GET", "/me", token)[1]["grants"], ["push"])
+        # Read alone can't hand over a key; manage with the grant can, without an ask.
+        inv = self.rig.user("POST", "/api/clients/invites", {"scopes": ["manage"], "grants": ["push"]})
+        token = self.app("POST", "/register", body={"name": "phone2", "invite": inv["invite"], "scopes": ["manage"]})[1]["token"]
+        key = key_pair()
+        code, out = self.app("POST", "/push/key", token, key)
+        self.assertEqual((code, out.get("preapproved")), (200, True), out)
+        self.assertFalse(any(i.get("step_up") for i in self.rig.user("GET", "/api/inbox")["items"]))
+        # A different key later still asks.
+        th, got, item = self.ask_in_background(token)
+        self.rig.user("POST", "/api/inbox", {"kind": "approval", "id": item["id"], "action": "deny"})
+        th.join(10)
+        self.assertEqual(got["r"][0], 403, got)
+        self.assertEqual(self.app("GET", "/push/key", token)[1]["publicKey"], key["publicKey"])
+
     def test_deny_in_the_browser_refuses_the_call(self):
         manager = self.paired("setup", ["manage"])
         th, got, item = self.ask_in_background(manager)
