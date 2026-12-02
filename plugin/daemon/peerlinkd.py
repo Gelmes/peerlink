@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.148"
+VERSION = "0.9.149"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -3942,6 +3942,7 @@ def inbox_items():
             n = len(resume_ask["agents"])
             out.append({"kind": "approval", "id": resume_ask["id"], "who": "peerlink", "since": resume_ask["created"],
                         "title": f"Resume {n} agent{'s' if n != 1 else ''} after the restart", "text": ask_view(resume_ask)})
+        out += screen_ask_items()
         if pending_restart:
             new = disk_version()
             out.append({"kind": "approval", "id": "restart", "who": pending_restart["who"], "since": pending_restart["created"],
@@ -4012,6 +4013,12 @@ def inbox_act(body, discord_from=None, via=None, client=None, confirmed=False):
             return 400, {"error": "a pairing is approved or denied"}
         return decide_pairing(iid, action == "approve", via or (f"the app {client}" if client else "the web UI"),
                               scopes=body.get("scopes"), confirmed=confirmed)
+    if kind == "approval" and re.match(r"^su\d+$", str(iid)):
+        # An ask that gates an app's riskiest calls: answered on this machine's screen or in your browser, never by an
+        # app (it could allow its own call) or a chat channel.
+        if client or discord_from or via:
+            return 403, {"error": "that is answered on this machine's screen or in the peerlink web UI"}
+        return answer_ask(iid, action)
     if kind == "task":
         if action not in ("done", "failed"):
             return 400, {"error": "a task is done or failed"}
@@ -4130,7 +4137,7 @@ def fyi_items():
 
 def client_inbox(owner=False):
     """The Inbox as a paired app sees it: pairing requests only for an owner app, the others answer none."""
-    return [i for i in inbox_items() if owner or not i.get("pairing")]
+    return [i for i in inbox_items() if (owner or not i.get("pairing")) and not i.get("step_up")]
 
 
 def mark_message(mid, what):
@@ -6839,10 +6846,11 @@ def push_wanted():
         sid = senders.get(i["id"]) or requesters.get(i["id"]) or ""
         with lock:
             aid = agent_of.get(sid) or ((sessions.get(sid) or {}).get("agent")) or ""
-        what = {"task": "has a task for you", "question": "asks", "approval": "needs your approval"}[i["kind"]]
+        what = "needs your Allow (answer it in the peerlink web UI or on that machine)" if i.get("step_up") else \
+            {"task": "has a task for you", "question": "asks", "approval": "needs your approval"}[i["kind"]]
         out[f"pl-{i['id']}"] = {"type": "alert" if i["kind"] == "task" else "approval",
                                 "title": f"[{HOSTNAME}] {i.get('who') or 'peerlink'} {what}", "body": _clip(i.get("title"), 300),
-                                "tag": f"pl-{i['id']}", "data": {"agent": aid, "msg": i["id"], "kind": i["kind"], "host": HOSTNAME}}
+                                "tag": f"pl-{i['id']}", "data": {"agent": aid, "msg": i["id"], "kind": "step_up" if i.get("step_up") else i["kind"], "host": HOSTNAME}}
     return out
 
 
@@ -12336,53 +12344,147 @@ def version_tuple(v):
 
 _asking = threading.Lock()
 _turned_down = [0.0]
-ASK_TIMEOUT_S = 60
+ASK_TIMEOUT_S = 120  # long enough to reach a browser when you aren't at this machine
 
 
 def applescript(text):
     return '"' + str(text).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+screen_asks = {}  # id -> an ask waiting on you: on this machine's screen and in the web UI's Inbox
+_ask_seq = [0]
+
+
+def settle_ask(aid, yes, by, why=""):
+    """The first answer to an ask counts; later ones change nothing. Whether this one counted."""
+    with lock:
+        ask = screen_asks.get(aid)
+        if not ask or ask["answer"] is not None:
+            return False
+        ask.update(answer=bool(yes), by=by, why=why)
+    ask["event"].set()
+    return True
+
+
+def answer_ask(aid, action):
+    """Your browser's Allow or Deny for an ask waiting on you. (code, body)."""
+    if action not in ("approve", "deny"):
+        return 400, {"error": "allow (approve) or deny"}
+    if not settle_ask(aid, action == "approve", "the web UI", "" if action == "approve" else "denied in the web UI"):
+        return 409, {"error": "that ask isn't waiting any more"}
+    return 200, {"ok": True, "id": aid, "answer": "allowed" if action == "approve" else "denied"}
+
+
+def screen_ask_items():
+    """The asks waiting on you, as Inbox approvals: your browser answers them (never an app, never a chat channel).
+    Called with the lock held."""
+    return [{"kind": "approval", "id": a["id"], "who": "peerlink", "since": a["created"], "step_up": True,
+             "title": _clip(a["question"].split("\n")[0], 160),
+             "text": a["question"] + f"\n\nAllow or deny it here, or on {HOSTNAME}'s screen: the first answer counts. "
+                                     f"It lapses at {time.strftime('%H:%M:%S', time.localtime(a['created'] + ASK_TIMEOUT_S))}."}
+            for a in screen_asks.values() if a["answer"] is None]
+
+
+def _dialog_windows(ask, ok):
+    """A message box on top of every window, with its own timeout: (yes, why), or (None, why) on no answer."""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    caption = f"peerlink · {ask['id']}"
+    MB = 0x1 | 0x30 | 0x100 | 0x1000 | 0x10000 | 0x40000  # OK/Cancel, warning, Cancel default, system-modal, foreground, topmost
+
+    def close():
+        hwnd = user32.FindWindowW(None, caption)
+        if hwnd:
+            user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE: answers Cancel, which no longer counts
+    ask["close"] = close
+    try:
+        fn = user32.MessageBoxTimeoutW
+        fn.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT, wintypes.WORD, wintypes.DWORD]
+        r = fn(None, ask["question"], caption, MB, 0, ASK_TIMEOUT_S * 1000)
+    except AttributeError:
+        r = user32.MessageBoxW(None, ask["question"], caption, MB)
+    if r == 1:
+        return True, ""
+    if r == 32000:
+        return None, f"nobody answered within {ASK_TIMEOUT_S} s"
+    if r == 0:
+        return None, f"the dialog couldn't be shown (error {ctypes.get_last_error()})"
+    return False, "Cancel pressed on screen"
+
+
+def _dialog_mac(ask, ok):
+    script = (f"display dialog {applescript(ask['question'])} with title \"peerlink\" buttons {{\"Cancel\", {applescript(ok)}}} "
+              f"default button \"Cancel\" cancel button \"Cancel\" giving up after {ASK_TIMEOUT_S} with icon caution")
+    proc = subprocess.Popen(["osascript", "-e", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    ask["close"] = proc.kill
+    out, err = proc.communicate(timeout=ASK_TIMEOUT_S + 15)
+    if proc.returncode == 0 and f"button returned:{ok}" in out and "gave up:true" not in out:
+        return True, ""
+    if "gave up:true" in out:
+        return None, f"nobody answered within {ASK_TIMEOUT_S} s"
+    if "-128" in err:
+        return False, "Cancel pressed on screen"
+    return None, f"the dialog couldn't be shown: {err.strip()[:200]}"
+
+
+def _dialog_zenity(ask, ok):
+    proc = subprocess.Popen(["zenity", "--question", "--title=peerlink", f"--text={ask['question']}", f"--ok-label={ok}",
+                             "--default-cancel", f"--timeout={ASK_TIMEOUT_S}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ask["close"] = proc.kill
+    code = proc.wait(timeout=ASK_TIMEOUT_S + 15)
+    return (True, "") if code == 0 else (None, f"nobody answered within {ASK_TIMEOUT_S} s") if code == 5 else (False, "Cancel pressed on screen")
+
+
 def confirm_on_screen(question, ok):
-    """Ask you on this machine's screen, in a dialog no agent answers: (yes, why not). One question at a time, and
-    after a no the next one waits a little, so an agent can't bury you in them. Cancel is the default button."""
+    """Ask you, in a dialog no agent answers: (yes, why not). It shows on this machine's screen, on top of every
+    window, and at once in the web UI's Inbox, where your signed-in browser can answer it from anywhere; the first
+    answer counts and the other closes. One question at a time, and after a no the next one waits a little, so an
+    agent can't bury you in them. Cancel is the default button; no answer within ASK_TIMEOUT_S is a no."""
     if not _asking.acquire(blocking=False):
         return False, "a question is already on screen"
     try:
         if time.time() < _turned_down[0]:
             return False, "turned down on screen a moment ago: try again in a minute"
+        with lock:
+            _ask_seq[0] += 1
+            ask = {"id": f"su{_ask_seq[0]}", "question": question, "created": time.time(), "answer": None, "by": "", "why": "",
+                   "event": threading.Event(), "close": None}
+            screen_asks[ask["id"]] = ask
         canned = os.environ.get("PEERLINK_TEST_ANSWER") if SCRATCH_HOME else None
-        try:
-            if canned in ("yes", "no"):  # a test's daemon: nobody is at the screen
-                yes = canned == "yes"
-            elif sys.platform == "darwin":
-                script = (f"display dialog {applescript(question)} with title \"peerlink\" buttons {{\"Cancel\", {applescript(ok)}}} "
-                          f"default button \"Cancel\" cancel button \"Cancel\" giving up after {ASK_TIMEOUT_S} with icon caution")
-                r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=ASK_TIMEOUT_S + 15)
-                yes = r.returncode == 0 and f"button returned:{ok}" in r.stdout and "gave up:true" not in r.stdout
-                if not yes:
-                    # Say which no it was in the log: nobody answered, Cancel, or the dialog couldn't be shown.
-                    why = ("nobody answered within a minute" if "gave up:true" in r.stdout
-                           else "Cancel pressed" if "-128" in r.stderr
-                           else f"the dialog couldn't be shown: {r.stderr.strip()[:200]}")
-                    _turned_down[0] = time.time() + 30
-                    return False, why
-            elif os.name == "nt":
-                ps = ("Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show("
-                      + "'" + question.replace("'", "''") + "', 'peerlink', 'OKCancel', 'Warning', 'Cancel')")
-                r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=ASK_TIMEOUT_S * 5)
-                yes = r.stdout.strip() == "OK"
-            elif shutil.which("zenity"):
-                r = subprocess.run(["zenity", "--question", "--title=peerlink", f"--text={question}", f"--ok-label={ok}",
-                                    "--default-cancel", f"--timeout={ASK_TIMEOUT_S}"], capture_output=True, timeout=ASK_TIMEOUT_S + 15)
-                yes = r.returncode == 0
-            else:
-                return False, "there's no screen here to ask you on: do it from the web UI"
-        except (OSError, subprocess.SubprocessError) as err:
-            return False, f"couldn't ask on screen: {err}"
+        dialog = None if canned else (_dialog_mac if sys.platform == "darwin" else _dialog_windows if os.name == "nt"
+                                      else _dialog_zenity if shutil.which("zenity") else None)
+        log("asking", ask["id"], "on screen" if dialog else "in the web UI (no screen here)" if not canned else "(a test's canned answer)",
+            "and in the web UI:", question.split("\n")[0][:200])
+        if canned in ("yes", "no"):  # a test's daemon: nobody is at the screen
+            settle_ask(ask["id"], canned == "yes", "a test", "" if canned == "yes" else "turned down on screen")
+        elif dialog:
+            def run():
+                try:
+                    yes, why = dialog(ask, ok)
+                except (OSError, subprocess.SubprocessError, ValueError) as err:
+                    yes, why = None, f"the dialog couldn't be shown: {err}"
+                if yes is not None:
+                    settle_ask(ask["id"], yes, "this machine's screen", why)
+                elif why and "couldn't be shown" in why:
+                    log("ask", ask["id"], why, "- still waiting in the web UI")
+            threading.Thread(target=run, name="screen-ask", daemon=True).start()
+        ask["event"].wait(ASK_TIMEOUT_S + 2)
+        with lock:
+            screen_asks.pop(ask["id"], None)
+        if ask["answer"] is None:
+            settle_ask(ask["id"], False, "", f"nobody answered within {ASK_TIMEOUT_S} s")
+            ask.update(answer=False, why=f"nobody answered within {ASK_TIMEOUT_S} s")
+        if ask.get("close") and ask["by"] != "this machine's screen":
+            try:
+                ask["close"]()  # answered in the web UI, or lapsed: take the dialog off the screen
+            except OSError:
+                pass
+        yes = ask["answer"]
+        log("ask", ask["id"], "allowed" if yes else "not allowed", f"by {ask['by']}" if ask["by"] else "", ask["why"])
         if not yes:
             _turned_down[0] = time.time() + 30
-        return yes, "" if yes else "turned down on screen"
+        return yes, "" if yes else (ask["why"] or "turned down")
     finally:
         _asking.release()
 
