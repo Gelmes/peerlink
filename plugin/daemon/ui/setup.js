@@ -78,9 +78,9 @@ function overview(st){const sp=spaceInfo(st),c=S.ch,set=C();
     value:(rPend?PL.badge('warn',rPend+' to approve')+' ':'')+esc(plural(rAct,'rule')+(rOff?` · ${rOff} off`:''))}));
   const chans=card('Channels',c.d?PLATS.map(p=>row({href:'#setup/channels',tile:logoTile(p),title:PNAME[p],sub:esc(platSub(p)),value:platBadge(p)})).join('')
     :row({href:'#setup/channels',icon:'channels',title:'Channels',sub:'Discord, Telegram, Slack, Teams and outside agents',value:'<span class="mut">Loading…</span>'}));
-  const sets=card('Settings',togRow({tog:'cfg',arg:'auto_wake_idle',on:set.auto_wake_idle,title:'Wake idle agents when a message arrives'})
-    +togRow({tog:'cfg',arg:'clear_between_tasks',on:set.clear_between_tasks,title:'Clear context after each task'})
-    +togRow({tog:'cfg',arg:'auto_approve_all',on:set.auto_approve_all,title:'Agents start agents and schedules without asking'})
+  const sets=card('Settings',togRow({tog:'cfg',arg:'auto_wake_idle',on:set.auto_wake_idle,title:esc(SETK.auto_wake_idle.t),sub:esc(SETK.auto_wake_idle.sub||'')})
+    +togRow({tog:'cfg',arg:'clear_between_tasks',on:set.clear_between_tasks,title:esc(SETK.clear_between_tasks.t),sub:esc(SETK.clear_between_tasks.sub||'')})
+    +togRow({tog:'cfg',arg:'auto_approve_all',on:set.auto_approve_all,title:esc(SETK.auto_approve_all.t),sub:esc(SETK.auto_approve_all.sub||'')})
     +alertsRow()
     +row({href:'#setup/settings',icon:'settings',title:'All settings',sub:esc(`Wake for ${set.wake_for==='all'?'every message':'questions, tasks and answers'} · ${set.wake_delay_s??0} s wait · context nudge ${set.clear_nudge_tokens?fmtNum(set.clear_nudge_tokens)+' tokens':'off'}`)}));
   const fb=card('Feedback',row({href:'#setup/feedback',icon:'feedback',title:'Feedback',sub:esc(fbAcc?`${fbAcc} accepted, with the peerlink agent`:'Bugs and ideas agents report about peerlink'),value:fbNew?PL.badge('warn',fbNew+' new'):'<span class="mut">None new</span>'}));
@@ -430,46 +430,48 @@ window.addEventListener('focus',()=>{if(PL.route.page==='setup'&&S.sec==='channe
 // ---- Settings ----------------------------------------------------------------------------------------------------
 // Switches apply at once, with Undo; every other value opens a sheet of its own. There's no Save for the page.
 const SETS=[
-  ['Waking and delivery',[{k:'auto_wake_idle',t:'Wake idle agents when a message arrives',type:'bool'},{k:'inject_while_busy',t:'Deliver into a running turn',type:'bool'},
-    {k:'wake_for',t:'Wake an idle agent for',type:'choice',opts:[['needed','Questions, tasks, your messages and answers','Saves tokens: other messages wait for its next turn','What needs it'],['all','Every message','Each wake-up is a full turn that re-reads its context','Every message']]},
-    {k:'wake_delay_s',t:'Wait before waking for another agent’s message',type:'num',unit:'s',min:0,max:120,hint:'Messages that arrive together then share one turn. Your own messages never wait.'}]],
-  ['Context and usage',[{k:'clear_between_tasks',t:'Clear context after each task',sub:'Agents save notes to memory first',type:'bool'},
-    {k:'task_nudge_h',t:'Ask a task’s owner where it stands after',type:'num',unit:'h',zero:'Never',min:0,step:12,hint:'Hours without an update. 0 for never.'},
-    {k:'clear_nudge_tokens',t:'Ask an agent to save and clear past',type:'num',unit:'tokens',zero:'Never',min:0,step:50000,hint:'A large context is re-read on every turn and drains the usage limit fast. The ask arrives with its next prompt, so it clears at a stopping point. 0 for never.'}]],
-  ['Inbox and approvals',[{k:'inbox_enabled',t:'Collect agents’ tasks and questions for me in the Inbox',short:'Inbox',type:'bool',
-      sub:'Off, they come to you on the agent’s chat channel (or its space lead’s), and an agent with no channel asks you in its own terminal. The Inbox then shows only what needs your yes, as Approvals: nothing is approved without you.'},
-    {k:'auto_approve_all',t:'Agents start agents and schedules without asking',sub:'You’re still told on Discord. To allow only some agents, leave this off and turn it on on an agent’s page.',type:'bool'},
-    {k:'max_live_spawns',t:'Workers running at once',type:'num',zero:'No cap',min:0,hint:'A worker is an agent another agent hires for one piece of work; it retires itself when done. Past the cap, new hires wait in a queue and start as others retire. 0 for no cap. Only you change this, here.'},
-    {k:'night_guard',t:'No workers start in these hours',type:'text',ph:'22-8',empty:'Never',hint:'Two hours on this computer’s clock, like 22-8. Empty for never. Only you change this, here.'},
-    {k:'worktree_root',t:'New worktrees for hires go in',type:'text',ph:'~/Repos/worktrees',hint:'A folder: each worktree goes in it as <repo>/<branch>. Only you change this, here.'},
-    {k:'lead_only_spaces',t:'Spaces only their own lead hires into',type:'text',ph:'ops',empty:'None',hint:'Comma separated. A lead above one of these spaces can’t start agents in it without asking you; the space’s own lead still can. Only you change this, here.'},
-    {k:'ask_defaults',t:'A question may name a default',sub:'What the agent goes with when you don’t answer in time; a later answer still wins',type:'bool'},
-    {k:'ask_default_min_m',t:'Shortest wait an agent may give you',type:'num',unit:'min',min:0,step:5},
+  ['Waking and delivery',[{k:'auto_wake_idle',t:'Wake idle agents',sub:'An idle agent gets a turn when a message arrives',type:'bool'},
+    {k:'inject_while_busy',t:'Deliver mid-turn',sub:'A message reaches a busy agent in its running turn, not after it',type:'bool'},
+    {k:'wake_for',t:'Wake for',type:'choice',opts:[['needed','Questions, tasks, your messages and answers','Saves tokens: other messages wait for its next turn','What needs it'],['all','Every message','Each wake-up is a full turn that re-reads its context','Every message']]},
+    {k:'wake_delay_s',t:'Wake delay',sub:'Wait before waking for another agent’s message',type:'num',unit:'s',min:0,max:120,hint:'Messages that arrive together then share one turn. Your own messages never wait.'}]],
+  ['Context and usage',[{k:'clear_between_tasks',t:'Clear after each task',sub:'Agents save notes to memory first',type:'bool'},
+    {k:'task_nudge_h',t:'Task check-in',sub:'Ask a task’s owner where it stands after this long',type:'num',unit:'h',zero:'Never',min:0,step:12,hint:'Hours without an update. 0 for never.'},
+    {k:'clear_nudge_tokens',t:'Clear nudge',sub:'Ask an agent to save and clear past this much context',type:'num',unit:'tokens',zero:'Never',min:0,step:50000,hint:'A large context is re-read on every turn and drains the usage limit fast. The ask arrives with its next prompt, so it clears at a stopping point. 0 for never.'}]],
+  ['Inbox and approvals',[{k:'inbox_enabled',t:'Inbox',type:'bool',
+      sub:'Agents’ tasks and questions collect here. Off, they come on the agent’s chat channel (or its space lead’s), or in its terminal; the Inbox then shows only Approvals.'},
+    {k:'auto_approve_all',t:'Auto-approve everything',sub:'Agents start agents and schedules without asking. You’re still told on Discord. To allow only some agents, leave this off and turn it on on an agent’s page.',type:'bool'},
+    {k:'max_live_spawns',t:'Worker cap',sub:'Workers running at once; more wait in a queue',type:'num',zero:'No cap',min:0,hint:'A worker is an agent another agent hires for one piece of work; it retires itself when done. Past the cap, new hires wait in a queue and start as others retire. 0 for no cap. Only you change this, here.'},
+    {k:'night_guard',t:'Night guard',sub:'No workers start in these hours',type:'text',ph:'22-8',empty:'Never',hint:'Two hours on this computer’s clock, like 22-8. Empty for never. Only you change this, here.'},
+    {k:'worktree_root',t:'Worktree folder',sub:'Where new worktrees for hires go',type:'text',ph:'~/Repos/worktrees',hint:'A folder: each worktree goes in it as <repo>/<branch>. Only you change this, here.'},
+    {k:'lead_only_spaces',t:'Lead-only spaces',sub:'Spaces only their own lead hires into',type:'text',ph:'ops',empty:'None',hint:'Comma separated. A lead above one of these spaces can’t start agents in it without asking you; the space’s own lead still can. Only you change this, here.'},
+    {k:'ask_defaults',t:'Question defaults',sub:'A question may name what the agent goes with when you don’t answer in time; a later answer still wins',type:'bool'},
+    {k:'ask_default_min_m',t:'Shortest default wait',sub:'The least time an agent may give you before its default applies',type:'num',unit:'min',min:0,step:5},
     {k:'rules_lead',t:'Rules lead',type:'text',ph:'an agent’s name',empty:'None',sub:'The one agent that may add, change and remove any standing rule',
       hint:'Its name as the Agents page shows it; empty for none. Each change it asks for comes to you as a Yes/No question in that agent’s own terminal, with the rule’s words, and after your Yes there once more in a dialog on this computer’s screen; nothing changes until you allow it in that dialog, which no agent can answer. Every other agent’s rule still waits for you here or on Discord.'},
-    {k:'resume_after_reboot',t:'After a restart, ask me whether to resume the agents that were running',short:'Ask to resume agents after a restart',type:'bool',
-      sub:'Asked once, in the Inbox (or Approvals) and on your chat channel, with each agent’s name, folder and session id. Nothing starts until you say yes; no answer within a day is a no. An agent you ended isn’t on the list.'},
-    {k:'start_at_login',t:'Start peerlink when I log in',short:'Start peerlink at login',sub:'So that question comes without opening an agent first',type:'bool'},
-    {k:'app_start_asks',t:'Ask me on this computer’s screen before a paired app starts an agent',short:'Apps ask before starting agents',type:'bool',
-      sub:'Off, an app with manage access (your phone, say) starts agents at once. Only you change this, here.'},
-    {k:'serve_ui',t:'Serve this web UI',short:'Serve the web UI',sub:'Off, peerlink serves only its API, for a GUI you paired as an owner app; this page signs out. Back on with: peerlink config serve_ui true',type:'bool'}]],
-  ['Jira',[{k:'jira_base_url',t:'Jira address',type:'text',hint:'Like https://acme.atlassian.net. A task’s ticket keys link to <this>/browse/<KEY>. Empty shows them plain. peerlink never posts to Jira.'},
-    {k:'jira_notify',t:'When a linked task changes status, remind',type:'choice',opts:[['lead','The space’s lead','It posts on the ticket if it matters','The lead'],['asker','Whoever asked for the task','','Whoever asked'],['off','Nobody','','Nobody']]}]],
-  ['Integrations',[{k:'use_herdr',t:'Start agents in the herdr app when herdr is installed',short:'Start agents in herdr',sub:'Otherwise tmux, or a Terminal window',type:'bool'},
-    {k:'herdr_sync',t:'Keep the herdr app’s spaces in step with peerlink',short:'herdr sync',type:'bool',
+    {k:'resume_after_reboot',t:'Resume after restart',type:'bool',
+      sub:'After a restart, ask whether to resume the agents that were running: once, in the Inbox and on your chat channel. Nothing starts until you say yes; no answer within a day is a no.'},
+    {k:'start_at_login',t:'Start at login',sub:'Start peerlink when you log in, so that question comes without opening an agent first',type:'bool'},
+    {k:'app_start_asks',t:'Ask before app starts an agent',type:'bool',
+      sub:'A paired app’s agent start waits for Allow on this computer’s screen. Off, an app with manage access (your phone, say) starts agents at once. Only you change this, here.'},
+    {k:'serve_ui',t:'Serve web UI',sub:'Off, peerlink serves only its API, for a GUI you paired as an owner app; this page signs out. Back on with: peerlink config serve_ui true',type:'bool'}]],
+  ['Jira',[{k:'jira_base_url',t:'Jira address',sub:'Ticket keys on tasks link here',type:'text',hint:'Like https://acme.atlassian.net. A task’s ticket keys link to <this>/browse/<KEY>. Empty shows them plain. peerlink never posts to Jira.'},
+    {k:'jira_notify',t:'Status reminders',sub:'Who is reminded when a linked task changes status',type:'choice',opts:[['lead','The space’s lead','It posts on the ticket if it matters','The lead'],['asker','Whoever asked for the task','','Whoever asked'],['off','Nobody','','Nobody']]}]],
+  ['Integrations',[{k:'use_herdr',t:'Start in herdr',sub:'Start agents in the herdr app when it’s installed; otherwise tmux, or a Terminal window',type:'bool'},
+    {k:'herdr_sync',t:'herdr sync',type:'bool',
       sub:'One herdr space per peerlink space, one tab per agent. peerlink decides; herdr follows: moving a tab in herdr doesn’t change an agent’s space, the next pass puts it back.'},
-    {k:'herdr_mods_source',t:'herdr mods folder',type:'text',ph:'~/Repos/herdr-mods',hint:'A clone of your mods repo, which Install herdr mods copies from.'}],
+    {k:'herdr_mods_source',t:'herdr mods folder',sub:'What Install herdr mods copies from',type:'text',ph:'~/Repos/herdr-mods',hint:'A clone of your mods repo, which Install herdr mods copies from.'}],
     ()=>row({act:'herdrprev',icon:'search',title:'Preview herdr sync',sub:'What the next pass would change in herdr',chev:false})
       +row({act:'herdrmods',icon:'file',title:'Install herdr mods',sub:'Copy your mods folder into the herdr app, never secrets'})],
-  ['What agents see',[{k:'roster_in_prompt',t:'Show each agent the live agent list when it changes',type:'bool'},{k:'auto_summary',t:'Keep agent summaries current',type:'bool'},
+  ['What agents see',[{k:'roster_in_prompt',t:'Live agent list',sub:'Show each agent the agent list when it changes',type:'bool'},
+    {k:'auto_summary',t:'Auto summaries',sub:'Keep agent summaries current',type:'bool'},
     {k:'summary_model',t:'Summary model',type:'text'},
-    {k:'feedback',t:'Agents report bugs and ideas about peerlink',sub:'For people developing peerlink. Agents started after a change get the report_issue tool, or lose it.',type:'bool'}]],
-  ['Guidance',[{k:'guidance',t:'What every agent is told about working with its peers',type:'long'}]],
+    {k:'feedback',t:'Feedback tool',sub:'Agents report bugs and ideas about peerlink. For people developing peerlink; agents started after a change get the report_issue tool, or lose it.',type:'bool'}]],
+  ['Guidance',[{k:'guidance',t:'Peer guidance',type:'long'}]],
   ['Limits and timing',[{k:'poll_interval_ms',t:'Poll interval',unit:'ms',type:'num',min:500},{k:'peer_ttl_s',t:'Agent timeout',unit:'s',type:'num',min:5},
-    {k:'max_hops',t:'Max reply hops',type:'num',min:1},{k:'rate_limit_per_min',t:'Messages per minute per agent',type:'num',min:1}]],
-  ['Other machines',[{k:'remotes',t:'Their daemons',type:'list',hint:'One URL per line.'},{k:'listen_host',t:'Listen host',type:'text',hint:'0.0.0.0 accepts other machines. Needs a restart.'},
-    {k:'token',t:'Shared token',type:'secret'},{k:'local_name',t:'This machine’s web UI name',type:'text',hint:'Like peerlink.local; empty is off. Needs a restart.'},
-    {k:'client_remote_nets',t:'Paired apps may connect from',type:'text',ph:'100.64.0.0/10',empty:'This machine only',hint:'Networks, comma separated, like 100.64.0.0/10 for Tailscale. A paired app there reaches this daemon with its own token; it pairs here first, and you approve it in the Inbox. Traffic is plain HTTP, so list only an encrypted network. Needs a listen host other than 127.0.0.1. Only you change this, here.'}]]];
+    {k:'max_hops',t:'Max reply hops',type:'num',min:1},{k:'rate_limit_per_min',t:'Message rate limit',sub:'Messages per minute per agent',type:'num',min:1}]],
+  ['Other machines',[{k:'remotes',t:'Their daemons',type:'list',hint:'One URL per line.'},{k:'listen_host',t:'Listen host',sub:'0.0.0.0 accepts other machines',type:'text',hint:'Needs a restart.'},
+    {k:'token',t:'Shared token',type:'secret'},{k:'local_name',t:'Web UI name',sub:'Like peerlink.local',type:'text',hint:'Empty is off. Needs a restart.'},
+    {k:'client_remote_nets',t:'App networks',sub:'Networks paired apps may connect from',type:'text',ph:'100.64.0.0/10',empty:'This machine only',hint:'Networks, comma separated, like 100.64.0.0/10 for Tailscale. A paired app there reaches this daemon with its own token; it pairs here first, and you approve it in the Inbox. Traffic is plain HTTP, so list only an encrypted network. Needs a listen host other than 127.0.0.1. Only you change this, here.'}]]];
 const SETK=Object.fromEntries(SETS.flatMap(([,l])=>l.map(s=>[s.k,s])));
 function setVal(s,v){if(s.type==='choice'){const o=s.opts.find(o=>o[0]===v);return esc(o?o[3]||o[1]:v)}
   if(s.type==='num')return v===0&&s.zero?s.zero:esc(fmtNum(v??0)+(s.unit?' '+s.unit:''));
