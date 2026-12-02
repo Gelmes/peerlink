@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.149"
+VERSION = "0.9.150"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -7074,6 +7074,50 @@ def term_bridge(ws, backend, addr, mode, cols, rows, client, still_ok):
         done.set()
 
 
+# Images a paired app attaches to a chat (step 5 of the app API): saved here for the agent to read by path, and
+# nothing else: only images, only this folder, kept 30 days.
+UPLOADS = os.path.join(HOME, "uploads")
+UPLOAD_MAX = 15 << 20
+UPLOAD_KEEP_S = 30 * 86400
+UPLOAD_TYPES = {"image/jpeg": ("jpg", (b"\xff\xd8\xff",)), "image/png": ("png", (b"\x89PNG\r\n\x1a\n",)),
+                "image/gif": ("gif", (b"GIF87a", b"GIF89a")), "image/webp": ("webp", (b"RIFF",))}
+UPLOAD_NAME = re.compile(r"^pc-\d{10,14}-[a-z0-9]{8}\.(jpg|png|gif|webp)$")
+
+
+def prune_uploads(now=None):
+    now = now or time.time()
+    try:
+        for f in os.listdir(UPLOADS):
+            path = os.path.join(UPLOADS, f)
+            if UPLOAD_NAME.match(f) and now - os.path.getmtime(path) > UPLOAD_KEEP_S:
+                os.remove(path)
+    except OSError:
+        pass
+
+
+def save_upload(x, ctype, data, who):
+    """An image for agent x (its agent id or session id): {path, name, bytes}, the file an agent reads. (code, body)."""
+    sid = live_sid(x)
+    if not sid:
+        return 409, {"error": "that agent isn't running", "state": "gone"}
+    kind = UPLOAD_TYPES.get(ctype)
+    if not kind:
+        return 415, {"error": "an image: Content-Type image/jpeg, image/png, image/webp or image/gif"}
+    ext, magic = kind
+    if not any(data.startswith(m) for m in magic) or (ext == "webp" and data[8:12] != b"WEBP"):
+        return 415, {"error": f"that isn't a {ext.upper()} image"}
+    os.makedirs(UPLOADS, exist_ok=True)
+    prune_uploads()
+    name = f"pc-{int(time.time() * 1000)}-{secrets.token_hex(4)}.{ext}"
+    path = os.path.join(UPLOADS, name)
+    with open(path, "xb") as f:
+        f.write(data)
+    with lock:
+        agent = display_name(sessions.get(sid) or {})
+    log("upload", name, f"({len(data)} bytes) for", agent, "by", who)
+    return 200, {"path": os.path.abspath(path), "name": name, "bytes": len(data)}
+
+
 def user_answered(asked, answer, who):
     """Your answer to an agent's question about a task is kept on the task as a decision, and goes straight to
     everyone working under it: the agent that asked doesn't have to pass it down. Called with the lock held."""
@@ -10905,6 +10949,45 @@ class Handler(BaseHTTPRequestHandler):
 
         # Each call needs its scope (docs/design-client-scopes.md); an answer to an approval waiting in the Inbox runs
         # your agents, so it needs manage, more than answering a question.
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "upload" and method == "POST":
+            if not has("drive"):
+                reg.audit(client=name, call=f"session {rest[1]} upload", code=403)
+                return self.reply(403, {"error": "attaching an image takes the drive scope"})
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = 0
+            if n > UPLOAD_MAX:
+                # Read it away (up to the daemon's cap) so the app gets this answer, not a dropped connection.
+                if n <= BODY_MAX:
+                    left = n
+                    while left > 0:
+                        got = self.rfile.read(min(left, 1 << 20))
+                        if not got:
+                            break
+                        left -= len(got)
+                else:
+                    self.close_connection = True
+                return wrote((413, {"error": f"images are up to {UPLOAD_MAX >> 20} MB"}), f"session {rest[1]} upload")
+            if n <= 0:
+                return self.reply(400, {"error": "send the image as the request body"})
+            data = self.rfile.read(n)
+            ctype = str(self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            return wrote(save_upload(rest[1], ctype, data, f"the app {name}"), f"session {rest[1]} upload")
+        if len(rest) == 2 and rest[0] == "uploads" and method == "GET":
+            if not has("read"):
+                return self.reply(403, {"error": "this app needs the read scope for that"})
+            if not UPLOAD_NAME.match(rest[1]):
+                return self.reply(404, {"error": "no such upload"})
+            path = os.path.join(UPLOADS, rest[1])
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+            except OSError:
+                return self.reply(404, {"error": "no such upload (they're kept 30 days)"})
+            ext = rest[1].rsplit(".", 1)[1]
+            ctype = next(t for t, (e, _) in UPLOAD_TYPES.items() if e == ext)
+            return self.reply(200, data, ctype, {"X-Content-Type-Options": "nosniff"})
         b = self.body() if method in ("POST", "PUT") else {}
         need = client_scope(method, rest, b)
         if need is None:
