@@ -20,6 +20,7 @@
 body[data-page="inbox"] .ib-help-p{margin:0;color:var(--fg2);line-height:1.55}
 /* FYI and Earlier */
 #page-inbox .ib-bar{display:flex;justify-content:flex-end}
+#page-inbox .ib-fyi-h{display:flex;align-items:center;gap:8px;margin:18px 0 0;font-size:var(--fs);font-weight:600;color:var(--fg2)}
 #page-inbox .ib-old .icard-body{max-height:9em;overflow:hidden}
 #page-inbox .ib-old{opacity:.92}
 #page-inbox #iboff .callout{margin-bottom:12px}

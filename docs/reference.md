@@ -338,7 +338,7 @@ What's open is kept in `push.json`, so a restart neither pushes it again nor mis
 | Scope | Routes |
 |---|---|
 | `read` | `GET /api/agents/folders`, `/api/snapshot`, `/api/stream` (the web UI's server-sent events: a snapshot whenever it changes), `/api/status`, `/api/roster`, `/api/peers`, `/api/inbox` (no pairing requests below owner), `/api/feed`, `/api/decide`, `/api/tasks`, `/api/tasks/<id>`, `/api/jira`, `/api/schedules`, `/api/spawns`, `/api/rules`, `/api/conversation`, `/api/messages`, `/api/issues`, `/api/approvals/<id>`, `/api/sessions/<sid>/threads` |
-| `converse` | `POST /api/web/send` (as *you (app name)*), `POST /api/inbox` (except approvals), `/api/feed/read`, `/api/tasks/<id>`, `/api/tasks/<id>/note`, `/api/approvals/<id>/revoke` |
+| `converse` | `POST /api/web/send` (as *you (app name)*), `POST /api/inbox` (except approvals), `/api/feed/read`, `/api/feed/dismiss`, `/api/tasks/<id>`, `/api/tasks/<id>/note`, `/api/approvals/<id>/revoke` |
 | `drive` | `POST /api/sessions/<id>/prompt`, `.../type`, `.../keys`: keys into an agent's terminal |
 | `manage` | `POST /api/inbox` and `/api/decide` for an approval (a pairing needs owner), `POST /api/schedules` and `/api/schedules/<id>` (without a `gate`: a gate is a command run as you, so it's owner's), `/api/schedules/<id>/enable`, `/run`, `/cancel`, `/api/limit/resume`, `/api/agents/reload`, `/api/agents/start`, `/api/folders/space`, `/api/sessions/<sid>/clear`, `/terminate`, `/config` (auto-approve is owner's), `/api/spaces/<name>/lead` |
 

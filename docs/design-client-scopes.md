@@ -23,7 +23,7 @@ Every caller is a **client** with a set of **scopes**. The agent key stays separ
 | Scope | Covers (today's routes) |
 |---|---|
 | `read` | peers, roster, agents, tasks, messages, feed, schedules, spaces, snapshot, stream |
-| `converse` | `web/send`, Inbox answers (`POST inbox`), `feed/read`, task notes, `limit/resume` |
+| `converse` | `web/send`, Inbox answers (`POST inbox`), `feed/read`, `feed/dismiss`, task notes, `limit/resume` |
 | `manage` | session `clear`, `terminate`, `agents/reload`, agent config (nickname, role, muted), an agent's space and a folder's (`folders/space`), a space's lead, schedules (create, change, gate, enable, run, cancel), approvals waiting in the Inbox (`decide`, Inbox `approval` answers), `limit/resume`, close a duplicate |
 | `owner` | everything that widens power or reaches outside: pairing approval and scope grants, `clients` on/off, a space's parent and deleting one, `agents/<id>/delete`, `links`, `members`, rules, `herdr/install-mods`, `clean`, Discord/Telegram/Slack/Teams setup, `agentchannel` and delegation, auto-approve, `BROWSER_ONLY_SETTINGS`, key rotation, restart and shutdown |
 

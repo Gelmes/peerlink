@@ -82,7 +82,7 @@ class JiraTest(unittest.TestCase):
         lead.poll()
         self.assertFalse(any(tid in m["text"] for m in lead.seen))
 
-    def test_the_inbox_lists_fyis_until_you_mark_them_read(self):
+    def test_the_inbox_lists_fyis_until_you_dismiss_them(self):
         a = self.rig.agent("builder")
         fyi = a.send(to="user", text="Build finished.")["id"]
         ask = a.send(to="user", text="Ship it?", expects_reply=True)["id"]
@@ -92,9 +92,15 @@ class JiraTest(unittest.TestCase):
         # An agent can't mark your messages read.
         self.assertEqual(self.rig.call("POST", "/api/feed/read", {"ids": [fyi]})[0], 403)
         self.assertEqual(self.rig.user("POST", "/api/feed/read", {"ids": [fyi]})["read"], [fyi])
+        # Read (an app showed it) isn't dismissed: it stays in the Inbox until you dismiss it.
+        [left] = self.rig.user("GET", "/api/snapshot")["inbox"]["fyi"]
+        self.assertEqual((left["id"], left["read"]), (fyi, True))
+        self.assertEqual(self.rig.call("POST", "/api/feed/dismiss", {"ids": [fyi]})[0], 403)
+        # Dismiss takes FYIs only: a question is answered or dismissed in its own card.
+        self.assertEqual(self.rig.user("POST", "/api/feed/dismiss", {"ids": [fyi, ask]})["dismissed"], [fyi])
         self.assertEqual(self.rig.user("GET", "/api/snapshot")["inbox"]["fyi"], [])
         feed = {m["id"]: m for m in self.rig.user("GET", "/api/feed")["messages"]}
-        self.assertEqual((feed[fyi]["state"], feed[ask]["state"]), ("read", "open"))
+        self.assertEqual((feed[fyi]["state"], feed[ask]["state"]), ("dismissed", "open"))
 
 
 if __name__ == "__main__":

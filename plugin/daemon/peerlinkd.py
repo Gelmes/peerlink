@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.156"
+VERSION = "0.9.157"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -4148,14 +4148,15 @@ FYI_DAYS = 7
 
 
 def fyi_items():
-    """Messages to you that need no answer and you haven't read or dismissed, from the last week, oldest first: the
-    Inbox's FYI list. Replies to what you sent count too."""
+    """Messages to you that need no answer and you haven't dismissed, from the last week, oldest first: the Inbox's
+    FYIs. Reading one elsewhere (an app) keeps it here; Dismiss is what says you've seen it. Replies to what you sent
+    count too."""
     cutoff = time.time() - FYI_DAYS * 86400
     with lock:
         return [{"kind": "info", "id": m["id"], "who": m.get("from_name", ""), "since": m["ts"], "text": m.get("text", ""),
-                 "to": m.get("to", ""), "reply_to": m.get("reply_to")}
+                 "to": m.get("to", ""), "reply_to": m.get("reply_to"), "read": bool(m.get("read"))}
                 for m in messages if to_you(m) and m["ts"] > cutoff and not m.get("expects_reply") and not m.get("task")
-                and not m.get("read") and not m.get("inbox_done")][-100:]
+                and not m.get("inbox_done")][-100:]
 
 
 def client_inbox(owner=False):
@@ -5059,7 +5060,7 @@ def app_scope(method, rest, b):
             # An answer to what waits on you runs your agents; a pairing says who acts for you.
             return "owner" if re.match(r"^pc\d+$", str(b.get("id") or "")) else "manage"
         return "converse"
-    if rest in (["web", "send"], ["feed", "read"]) or (one and rest[0] == "tasks") \
+    if rest in (["web", "send"], ["feed", "read"], ["feed", "dismiss"]) or (one and rest[0] == "tasks") \
             or (len(rest) == 3 and rest[0] == "tasks" and rest[2] == "note") \
             or (len(rest) == 3 and rest[0] == "approvals" and rest[2] == "revoke"):
         return "converse"
@@ -12352,6 +12353,15 @@ class Handler(BaseHTTPRequestHandler):
             ids = [str(i) for i in self.body().get("ids") or []][:500]
             done = [i for i in ids if mark_message(i, "read")[0] == 200]
             return self.reply(200, {"read": done})
+        if rest == ["feed", "dismiss"] and method == "POST":
+            # The Inbox's Dismiss on an FYI: you've seen it, it leaves the Inbox (Earlier keeps it). Only you, in the browser.
+            if not has("converse"):
+                return self.reply(403, {"error": "messages are dismissed from the web UI"})
+            ids = [str(i) for i in self.body().get("ids") or []][:500]
+            with lock:
+                info = {m["id"] for m in messages if m["id"] in ids and not m.get("expects_reply") and not m.get("task")}
+            done = [i for i in ids if i in info and mark_message(i, "dismiss")[0] == 200]
+            return self.reply(200, {"dismissed": done})
         if rest == ["decide"] and method == "GET":
             # What waits for your yes (starts, schedules, rules, resuming after a reboot), for /peerlink approvals.
             return self.reply(200, {"items": [i for i in inbox_items() if i["kind"] == "approval"], "inbox": inbox_on()})
