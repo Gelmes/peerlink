@@ -149,3 +149,17 @@ class ResumeCommand(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WindowsProcessTableTest(unittest.TestCase):
+    """On Windows the process table is read in-process (no PowerShell, no WMI): it finds this process, its parent and
+    its command line."""
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_it_lists_this_process_with_its_parent_and_command_line(self):
+        import peerlinkd
+        table = peerlinkd.win_process_table()
+        me = [row for row in table if row[0] == os.getpid()]
+        self.assertEqual(len(me), 1, me)
+        self.assertEqual(me[0][1], os.getppid())
+        self.assertIn("unittest", me[0][2])

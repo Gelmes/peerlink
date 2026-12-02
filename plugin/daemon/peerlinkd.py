@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.137"
+VERSION = "0.9.138"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -7658,18 +7658,76 @@ def resume_in_terminal(a):
     return f"in its herdr terminal {addr}", ""
 
 
+def win_process_table():
+    """[(pid, parent pid, command line)] of this machine's processes on Windows, read in this process through the
+    Windows API: no PowerShell or WMI process is started (each start costs kernel time and an antivirus scan, and apps
+    poll the roster every few seconds). A process whose command line can't be read (another user's, a protected one)
+    has its program's name instead. None when the API isn't there."""
+    try:
+        import ctypes
+        from ctypes import wintypes as wt
+    except ImportError:
+        return None
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+                    ("th32ParentProcessID", wt.DWORD), ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
+                    ("szExeFile", wt.WCHAR * 260)]
+
+    class UString(ctypes.Structure):
+        _fields_ = [("Length", wt.USHORT), ("MaximumLength", wt.USHORT), ("Buffer", ctypes.c_void_p)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    nt = ctypes.WinDLL("ntdll")
+    k32.CreateToolhelp32Snapshot.restype, k32.CreateToolhelp32Snapshot.argtypes = wt.HANDLE, [wt.DWORD, wt.DWORD]
+    k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(Entry)]
+    k32.OpenProcess.restype, k32.OpenProcess.argtypes = wt.HANDLE, [wt.DWORD, wt.BOOL, wt.DWORD]
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    nt.NtQueryInformationProcess.restype = ctypes.c_long
+    nt.NtQueryInformationProcess.argtypes = [wt.HANDLE, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
+    snap = k32.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return None
+    procs = []
+    try:
+        e = Entry()
+        e.dwSize = ctypes.sizeof(Entry)
+        ok = k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            procs.append((int(e.th32ProcessID), int(e.th32ParentProcessID), e.szExeFile))
+            ok = k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+
+    def cmdline(pid):
+        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        try:
+            size = ctypes.c_ulong(0)
+            buf = ctypes.create_string_buffer(2048)
+            for _ in range(2):
+                st = nt.NtQueryInformationProcess(h, 60, buf, len(buf), ctypes.byref(size))  # ProcessCommandLineInformation
+                if st == 0:
+                    us = UString.from_buffer(buf)
+                    return ctypes.wstring_at(us.Buffer, us.Length // 2) if us.Buffer and us.Length else ""
+                if size.value <= len(buf):
+                    return None
+                buf = ctypes.create_string_buffer(size.value)
+            return None
+        finally:
+            k32.CloseHandle(h)
+
+    return [(pid, ppid, (cmdline(pid) if pid else None) or exe) for pid, ppid, exe in procs]
+
+
 def claude_cmdlines():
     """The command lines of the Claude Code processes running now, [] when they can't be listed."""
+    if os.name == "nt":
+        return [cmd for _, _, cmd in process_table() if is_claude_cmd(cmd)]
     try:
-        if os.name == "nt":
-            ps = shutil.which("pwsh") or shutil.which("powershell")
-            if not ps:
-                return []
-            r = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command",
-                                "Get-CimInstance Win32_Process -Filter \"Name like 'claude%' or Name like 'node%'\" "
-                                "| ForEach-Object { $_.CommandLine }"], timeout=30, capture_output=True, text=True, errors="replace")
-        else:
-            r = subprocess.run(["ps", "-axww", "-o", "command="], timeout=10, capture_output=True, text=True, errors="replace")
+        r = subprocess.run(["ps", "-axww", "-o", "command="], timeout=10, capture_output=True, text=True, errors="replace")
     except (OSError, subprocess.SubprocessError):
         return []
     return [line for line in r.stdout.splitlines() if "claude" in line.lower()]
@@ -7677,6 +7735,14 @@ def claude_cmdlines():
 
 def process_table():
     """[(pid, parent pid, command line)] of this machine's processes, [] when they can't be listed."""
+    if os.name == "nt":
+        try:
+            table = win_process_table()
+        except (OSError, ValueError, AttributeError, TypeError) as err:
+            log("process table:", err)
+            table = None
+        if table is not None:
+            return table
     try:
         if os.name == "nt":
             ps = shutil.which("pwsh") or shutil.which("powershell")
@@ -7702,6 +7768,10 @@ def process_table():
 # `hc attach <terminal>` as a command line: a pane that only shows another terminal.
 HC_ATTACH = re.compile(r'(?:^|[\\/\s"])hc(?:\.exe)?"?\s+attach\s+"?([\w.@-]+)', re.I)
 roster_cache = {"at": 0.0, "out": None}
+# What hc said about each placed pane (its process and foreground), for finding viewers: one `hc get` per pane per
+# roster would start a process for every pane every few seconds while an app polls.
+viewer_cache = {}
+VIEWER_CACHE_S = 30
 
 
 def is_claude_cmd(cmd):
@@ -7741,7 +7811,12 @@ def roster(max_age_s=5):
     for t in terms:
         if not t.get("where"):
             continue
-        info = hc_terminal(t["address"])
+        seen = viewer_cache.get(t["address"])
+        if seen and now - seen[0] < VIEWER_CACHE_S:
+            info = seen[1]
+        else:
+            info = hc_terminal(t["address"])
+            viewer_cache[t["address"]] = (now, info)
         fg = " ".join((info.get("foreground") or {}).get("argv") or [])
         for cmd in [fg, *kids.get(int(info.get("pid") or 0), [])]:
             m = HC_ATTACH.search(cmd or "")
