@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.140"
+VERSION = "0.9.141"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -253,6 +253,10 @@ DEFAULT_CONFIG = {
     # A paired app's agent start waits for Allow on this machine's screen; off, it starts at once. Set only from the web
     # UI, and an owner app switching it off asks on screen first.
     "app_start_asks": True,
+    # Auto-park: an agent with no turn and no message for this many days is ended (0 is off); a message that would wake
+    # it resumes its own conversation, when resume_parked is on. Set only from the web UI.
+    "park_idle_days": 0,
+    "resume_parked": True,
     "start_at_login": False,  # the daemon starts when you log in (a LaunchAgent, or a Run value on Windows); set only from the web UI
     "resume_after_reboot": True,  # after a reboot, ask you whether to resume the agents that were running; set only from the web UI
     "lead_only_spaces": "ops",  # spaces whose hires only their own lead's auto-approve covers, never a lead above, comma separated; set only from the web UI
@@ -813,7 +817,7 @@ CONFIG_MIN_1 = {"poll_interval_ms", "peer_ttl_s", "max_hops", "rate_limit_per_mi
 
 
 # What no agent changes for itself: who starts agents without asking, and how many workers run when.
-BROWSER_ONLY_SETTINGS = ("app_start_asks", "inbox_enabled", "auto_approve_all", "auto_approve_folders", "max_live_spawns", "night_guard", "herdr_mods_source", "rules_lead",
+BROWSER_ONLY_SETTINGS = ("app_start_asks", "park_idle_days", "resume_parked", "inbox_enabled", "auto_approve_all", "auto_approve_folders", "max_live_spawns", "night_guard", "herdr_mods_source", "rules_lead",
                          "start_at_login", "resume_after_reboot", "worktree_root", "lead_only_spaces", "client_remote_nets")
 
 
@@ -1821,6 +1825,8 @@ def set_busy(rec, busy):
     busy = bool(busy)
     if rec.get("busy") != busy or "busy_since" not in rec:
         rec["busy_since"] = time.time()
+    if busy or rec.get("busy"):
+        touch_active(rec)  # a turn running, or one just ended
     rec["busy"] = busy
 
 
@@ -4337,6 +4343,8 @@ def send(body):
             target, err = lead_target(sender_rec, word, spaces)
         if target is None and err is None:
             target, err = resolve(to, spaces, sender_rec)
+        if target is None and err is None and to:
+            target = parked_target(to, spaces, sender_rec)
         if err:
             return 409, {"error": err}
 
@@ -4397,7 +4405,13 @@ def send(body):
         record(msg)
     log("msg", msg["id"], msg["from_name"], "->", msg["to_name"])
     out = {"id": msg["id"], "to": msg["to_name"], "status": "queued", "task": msg.get("task")}
-    if target.get("held"):
+    parked = target.get("parked") or (agent_of.get(target["id"]) if target.get("held") else "")
+    with lock:
+        parked = parked if parked and (agents.get(parked) or {}).get("parked") else ""
+    if parked and msg.get("wake") and config.get("resume_parked", True):
+        threading.Thread(target=wake_parked, args=(parked,), daemon=True).start()
+        out["note"] = f"{msg['to_name']} was parked (idle): it's being resumed, and your message waits for it"
+    elif target.get("held"):
         out["note"] = f"{msg['to_name']} isn't running right now: it waits up to an hour for it"
     if last_word:
         out["note"] = f"delivered as this thread's last reply: it reached its {limit}-reply limit, so neither of you can reply to it"
@@ -4439,6 +4453,8 @@ def web_send(body, via="web UI"):
             target, err = lead_target(None, word, None)
         else:
             target, err = resolve(to)
+            if target is None and err is None:
+                target = parked_target(to)
         if err or target is None:
             return 404, {"error": err or f"no live agent '{to}'"}
         msg = {"id": f"m{next_msg[0]}", "ts": time.time(), "from": "user", "from_name": f"{USER_NAME} ({via})", "from_host": HOSTNAME,
@@ -4452,6 +4468,10 @@ def web_send(body, via="web UI"):
         inboxes.setdefault(target["id"], []).append(msg)
         record(msg)
     log("web" if via == "web UI" else via, msg["id"], "->", msg["to_name"], kind)
+    if target.get("parked") and config.get("resume_parked", True):
+        threading.Thread(target=wake_parked, args=(target["parked"],), daemon=True).start()
+        return 200, {"id": msg["id"], "to": msg["to_name"], "task": msg.get("task"),
+                     "note": f"{msg['to_name']} was parked (idle): it's being resumed"}
     return 200, {"id": msg["id"], "to": msg["to_name"], "task": msg.get("task")}
 
 
@@ -8906,6 +8926,101 @@ def idle_since(rec):
     return max([rec.get("busy_since") or 0, rec.get("last_msg_in") or 0] + waiting) or None
 
 
+# Auto-park (park_idle_days): a standing agent idle that long is ended, and kept as parked with the conversation to
+# resume; a message that would wake it resumes it (resume_parked). Workers retire by themselves and are never parked.
+PARK_RESUME_GAP_S = 120
+ACTIVE_SAVE_S = 600
+# A day, for park_idle_days; a test's daemon may make it seconds.
+PARK_DAY_S = float(os.environ.get("PEERLINK_TEST_PARK_DAY_S") or 86400) if SCRATCH_HOME else 86400.0
+
+
+def touch_active(rec, now=None):
+    """Note that this agent is doing something now: kept in agents.json (at most every ACTIVE_SAVE_S), since its
+    session's own idle clock starts over when the daemon restarts. Called with the lock held."""
+    a = agents.get(rec.get("agent") or "")
+    now = now or time.time()
+    if a is not None and now - a.get("active", 0) > min(ACTIVE_SAVE_S, PARK_DAY_S / 2):
+        a["active"] = now
+        save_agents()
+
+
+def sweep_park(now):
+    """The agents to park now: live, idle, standing (not workers), with a conversation to resume, and nothing done or
+    sent to them for park_idle_days. Clears parked from agents that are back. Called with the lock held."""
+    for a in agents.values():
+        if a.get("parked") and agent_session(a["id"]):
+            a.pop("parked")
+            save_agents()
+    days = int(config.get("park_idle_days") or 0)
+    if days <= 0:
+        return []
+    out = []
+    for rec in list(sessions.values()):
+        if (not is_live(rec, now) or rec.get("busy") or rec.get("terminate") or rec.get("remote") or is_client(rec)
+                or worker_spawn(rec) or not resumable({"sid": rec["id"]}) or not rec.get("cwd")):
+            continue
+        a = agents.get(rec.get("agent") or "")
+        if a is None:
+            continue
+        if not a.get("active"):
+            a["active"] = now  # its clock starts now: nothing older is known
+            save_agents()
+            continue
+        waiting = [m["ts"] for m in inboxes.get(rec["id"], [])] + [m["ts"] for m, _ in handed.get(rec["id"], {}).values()]
+        if now - max([a["active"], rec.get("last_msg_in") or 0] + waiting) >= days * PARK_DAY_S:
+            out.append(rec)
+    return out
+
+
+def park(rec, days):
+    """End an idle agent and keep it as parked, with the conversation a message resumes."""
+    with lock:
+        aid, name, cwd, sid = rec.get("agent") or "", display_name(rec), rec.get("cwd") or "", rec["id"]
+    code, _ = terminate(sid, f"auto-park (idle {days}+ days)")
+    if code != 200:
+        return
+    with lock:
+        if aid in agents:
+            agents[aid]["parked"] = {"ts": time.time(), "sid": sid, "cwd": cwd, "name": name}
+            save_agents()
+    log("park", name, "idle", days, "days:", tilde_path(cwd))
+
+
+def parked_target(to, spaces=None, sender=None):
+    """A parked agent by name or agent id, as a target its message waits for (agent:<name>, which it takes when it
+    registers again), or None. Only one in `spaces` when given, or linked with `sender`. Called with the lock held."""
+    want = str(to or "").strip().lower()
+    for a in agents.values():
+        p = a.get("parked")
+        if not p or not want or want not in (str(p.get("name") or "").lower(), a["id"].lower()) or agent_session(a["id"]):
+            continue
+        rec = {"id": p["sid"], "agent": a["id"], "cwd": p["cwd"], "name": p["name"]}
+        if spaces is not None and not (reach(rec) & spaces or a["id"] in links_of(sender)):
+            continue
+        return {"id": f"agent:{str(p['name']).lower()}", "cwd": p["cwd"], "name": p["name"], "held": True, "parked": a["id"]}
+    return None
+
+
+def wake_parked(aid):
+    """Resume a parked agent's own conversation, in its folder, for a message that would wake it (resume_parked)."""
+    if not config.get("resume_parked", True):
+        return
+    with lock:
+        p = (agents.get(aid) or {}).get("parked")
+        if not p or agent_session(aid) or time.time() - p.get("resuming", 0) < PARK_RESUME_GAP_S:
+            return
+        p["resuming"] = time.time()
+        target = {"sid": p["sid"], "cwd": p["cwd"], "name": p["name"], "agent": aid}
+    if already_running(target):
+        return
+    if not os.path.isdir(p["cwd"]):
+        log("park", p["name"], "not resumed: its folder is gone:", p["cwd"])
+        return
+    how, err = launch({"dir": p["cwd"], "id": f"park-{aid}", "name": p["name"], "resume": p["sid"],
+                       "requester": {"name": "peerlink", "cwd": p["cwd"]}})
+    log("park", p["name"], "resumed for a message" if not err else "couldn't be resumed:", how or err)
+
+
 def sweep_idle_workers(now):
     """Nudge the lead of a worker idle IDLE_NUDGE_S, once per stretch of idling; return the workers idle
     IDLE_RETIRE_S, each with its spawn, for the caller to retire outside the lock. Standing agents are never
@@ -9356,6 +9471,7 @@ def reap():
         apply_defaults(now)
         nudge_stale_tasks(now)
         idle = sweep_idle_workers(now)
+        to_park = sweep_park(now)
         queued = any(x["status"] == "queued" for x in spawns.values())
         lapsed = usage_limit and now >= (usage_limit.get("resets_at") or usage_limit["since"] + LIMIT_FALLBACK_S)
         # While the limit holds, a due schedule waits: it runs once the limit lifts.
@@ -9383,6 +9499,8 @@ def reap():
         start_for_schedule(c)
     for rec, sp in idle:
         retire_idle(rec, sp)
+    for rec in to_park:
+        park(rec, int(config.get("park_idle_days") or 0))
     if queued:
         start_queued()
     save_running(now)
@@ -10249,6 +10367,8 @@ class Handler(BaseHTTPRequestHandler):
                                             "duplicate": {"name": display_name(had), "where": where_of(had), "pid": had.get("pid")}})
                 fresh = sid not in sessions and not b.get("succeeds")
                 rec = sessions.get(sid, {"id": sid, "started": time.time()})
+                if rec.get("terminate") and b.get("pid") and str(b.get("pid")) != str(rec.get("pid")):
+                    rec.pop("terminate")  # resumed in a new process (a parked agent woken, say): it isn't being ended
                 moved = not b.get("succeeds") and moved_folder(rec, b.get("cwd") or "")
                 # One a spawn started, in a folder that may already have its agent: it takes the name and role it
                 # was asked for, never the folder's, which belong to the agent already there.
