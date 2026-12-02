@@ -14,6 +14,7 @@ key (HMAC-SHA256, valid 60 s, usable once), which sets a session cookie.
 
 import fnmatch
 import hashlib
+import queue
 import re
 import hmac
 import ipaddress
@@ -49,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.146"
+VERSION = "0.9.147"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -84,11 +85,12 @@ import herdr_sync  # noqa: E402
 import herdr_mod  # noqa: E402
 import reboot  # noqa: E402
 import transcripts  # noqa: E402
+import webpush  # noqa: E402
 
 # A fingerprint of the daemon's code: this file and the modules beside it together.
 _h = hashlib.sha256()
 CODE_FILES = ("peerlinkd.py", "chatlink.py", "discordlink.py", "telegramlink.py", "slacklink.py", "teamslink.py", "agentslink.py",
-              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py")
+              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py", "webpush.py")
 for _name in CODE_FILES:
     with open(os.path.join(_here, _name), "rb") as _f:
         _h.update(_f.read())
@@ -4967,6 +4969,10 @@ def running_elsewhere(other, rec):
 
 def client_scope(method, rest, b):
     """The scope a paired app needs for one /api/client/* call, None for a call there is none of."""
+    if rest[:1] == ["push"]:
+        # Its own phone's subscription is read's; the key every daemon signs with is manage's, allowed on screen.
+        return {("GET", "key"): "read", ("POST", "key"): "manage", ("POST", "subscribe"): "read",
+                ("DELETE", "subscribe"): "read", ("POST", "test"): "read"}.get((method, "/".join(rest[1:])))
     if method == "GET":
         return "read" if rest in (["inbox"], ["messages"], ["peers"], ["roster"], ["spaces"], ["tasks"], ["snapshot"], ["stream"],
                                   ["agents", "folders"], ["sessions"]) \
@@ -6657,6 +6663,222 @@ def transcript_updates(client, pos, got):
             out.append({"id": aid, "session": aid, **page})
         pos[aid] = page["cursor"]
     return out
+
+
+# Web Push to paired apps (webpush.py, step 2c of the app API). The app hands over its VAPID key pair (you allow it on
+# this machine's screen) and each app its phone's subscription; a watcher pushes what starts waiting on you (an
+# agent's prompt, an Inbox task, question or approval) and closes it once it's answered anywhere. push.json holds the
+# key, the subscriptions and what's open, readable by you alone.
+PUSH_PATH = os.path.join(HOME, "push.json")
+push_state = {"key": None, "subs": {}, "open": None}
+push_lock = threading.Lock()
+push_queue = queue.Queue()
+if SCRATCH_HOME and os.environ.get("PEERLINK_TEST_PUSH_HOSTS"):  # a test's daemon: a fake push service
+    webpush.TEST_HOSTS[:] = os.environ["PEERLINK_TEST_PUSH_HOSTS"].split(",")
+
+
+def load_push():
+    d = read_json(PUSH_PATH, None) or {}
+    with push_lock:
+        push_state.update({"key": d.get("key") if isinstance(d.get("key"), dict) else None,
+                           "subs": d.get("subs") if isinstance(d.get("subs"), dict) else {},
+                           "open": d.get("open") if isinstance(d.get("open"), dict) else None})
+
+
+def save_push():
+    """Called with push_lock held. No .bak: it would be one more copy of the private key."""
+    write_json(PUSH_PATH, push_state, indent=1, backup=False)
+    try:
+        os.chmod(PUSH_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def push_status(name):
+    """For GET /api/client/me: whether this app gets pushes from this daemon. `sends` true means it does, so the app
+    can stop pushing that machine's alerts itself."""
+    with push_lock:
+        key, subscribed = push_state["key"], name in push_state["subs"]
+    return {"subscribed": subscribed, "key_ok": bool(key), "sends": bool(key and subscribed and webpush.available()),
+            **({} if webpush.available() else {"why": "this machine's Python lacks the cryptography package"})}
+
+
+def push_key_view():
+    with push_lock:
+        return push_key_view_locked()
+
+
+def push_set_key(b, app):
+    """{publicKey, privateKey, subject}: the VAPID key pair every daemon signs with. The same pair again changes nothing;
+    a new one is allowed on this machine's screen. (code, body)."""
+    pub, priv, subject = str(b.get("publicKey") or ""), str(b.get("privateKey") or ""), str(b.get("subject") or "")
+    bad = webpush.check_key(pub, priv, subject)
+    if bad:
+        return 400, {"error": bad}
+    key = {"publicKey": webpush.b64e(webpush.b64d(pub)), "privateKey": webpush.b64e(webpush.b64d(priv)), "subject": subject}
+    with push_lock:
+        if push_state["key"] == key:
+            return 200, {"ok": True, "unchanged": True, **push_key_view_locked()}
+    yes, why = confirm_on_screen(f"The app \"{app}\" asks to send notifications to your paired phones from this machine, "
+                                 f"signed with its own push key ({subject}).\n\nAllow it?", "Allow")
+    if not yes:
+        return 403, {"error": f"not allowed on this machine's screen ({why})", "step_up": True}
+    with push_lock:
+        push_state["key"], push_state["open"] = key, None
+        save_push()
+    log("push key set by the app", app)
+    return 200, {"ok": True, **push_key_view()}
+
+
+def push_key_view_locked():
+    key = push_state["key"]
+    return {"publicKey": key["publicKey"] if key else None, "subject": key["subject"] if key else None,
+            "can_send": webpush.available()}
+
+
+def push_subscribe(name, b):
+    sub, bad = webpush.check_subscription(b.get("subscription"))
+    if bad:
+        return 400, {"error": bad}
+    with push_lock:
+        push_state["subs"][name] = {"subscription": sub, "at": time.time()}
+        push_state["open"] = None  # what's waiting now isn't pushed to a phone that just subscribed; what comes next is
+        save_push()
+    log("push subscription from the app", name)
+    return 200, {"ok": True, **push_status(name)}
+
+
+def push_unsubscribe(name):
+    with push_lock:
+        had = push_state["subs"].pop(name, None)
+        if had:
+            save_push()
+    return 200, {"ok": True, "removed": bool(had)}
+
+
+def push_targets():
+    """[(app name, subscription)] for apps still paired and switched on; the others' subscriptions are dropped."""
+    reg = paired[0]
+    clients = reg.data["clients"] if reg else {}
+    with push_lock:
+        gone = [n for n in push_state["subs"] if n not in clients]
+        for n in gone:
+            push_state["subs"].pop(n)
+        if gone:
+            save_push()
+        return [(n, x["subscription"]) for n, x in push_state["subs"].items() if clients[n].get("enabled", True)]
+
+
+def push_deliver(payload, urgency="high", only=None):
+    """Push one payload to every subscribed app (or only one), dropping subscriptions the push service says are gone.
+    {app: status}. Called from the push worker, never with a lock held."""
+    with push_lock:
+        key = push_state["key"]
+    if not key or not webpush.available():
+        return {}
+    out = {}
+    for name, sub in push_targets():
+        if only and name != only:
+            continue
+        try:
+            code = webpush.send(sub, payload, key, ttl=600, urgency=urgency, topic=webpush.topic_of(payload.get("tag")))
+        except (ValueError, TypeError) as err:
+            log("push to", name, "failed:", err)
+            code = -1
+        out[name] = code
+        if code in (404, 410):
+            with push_lock:
+                if (push_state["subs"].get(name) or {}).get("subscription") == sub:
+                    push_state["subs"].pop(name)
+                    save_push()
+            log("push subscription of", name, "dropped: the push service says it's gone")
+        elif not 200 <= code < 300:
+            log("push to", name, "failed with", code)
+    return out
+
+
+def push_worker():
+    while True:
+        payload, urgency = push_queue.get()
+        try:
+            push_deliver(payload, urgency)
+        except Exception as err:  # noqa: BLE001 - the worker must outlive one bad push
+            log("push worker:", err)
+
+
+def push_wanted():
+    """{tag: payload} for everything waiting on you now: each agent's prompt (prompt-<agent id>) and each Inbox task,
+    question and approval (pl-<id>). An agent's question box shows as its prompt, not again as its Inbox copy."""
+    now = time.time()
+    out, boxes = {}, set()
+    with lock:
+        for rec in sessions.values():
+            p = rec.get("prompt")
+            if not p or rec.get("remote") or not is_live(rec, now):
+                continue
+            if rec.get("asking"):
+                boxes.add(rec["asking"])
+            aid = rec.get("agent") or agent_of.get(rec["id"]) or rec["id"]
+            name = display_name(rec)
+            what = ("has a plan to approve" if p["kind"] == "plan" else "asks" if p["kind"] == "question"
+                    else f"wants to use {p['tool']}" if p.get("tool") else "needs your permission")
+            out[f"prompt-{aid}"] = {"type": "approval", "title": f"[{HOSTNAME}] {name} {what}", "body": _clip(p.get("summary"), 300),
+                                    "tag": f"prompt-{aid}", "data": {"agent": aid, "prompt": p["id"], "kind": p["kind"], "host": HOSTNAME}}
+        senders = {m["id"]: m.get("from", "") for m in messages[-500:] if m.get("expects_reply")}
+        requesters = {t["id"]: (t.get("requester") or {}).get("id", "") for t in tasks.values()}
+    for i in inbox_items():
+        if i["kind"] not in ("task", "question", "approval") or i["id"] in boxes or i.get("pairing"):
+            continue
+        sid = senders.get(i["id"]) or requesters.get(i["id"]) or ""
+        with lock:
+            aid = agent_of.get(sid) or ((sessions.get(sid) or {}).get("agent")) or ""
+        what = {"task": "has a task for you", "question": "asks", "approval": "needs your approval"}[i["kind"]]
+        out[f"pl-{i['id']}"] = {"type": "alert" if i["kind"] == "task" else "approval",
+                                "title": f"[{HOSTNAME}] {i.get('who') or 'peerlink'} {what}", "body": _clip(i.get("title"), 300),
+                                "tag": f"pl-{i['id']}", "data": {"agent": aid, "msg": i["id"], "kind": i["kind"], "host": HOSTNAME}}
+    return out
+
+
+def push_tick():
+    """One look at what's waiting: push what's new, close what's gone. The first look after a key or a subscription
+    changes only notes what's open."""
+    with push_lock:
+        ready = bool(push_state["key"] and push_state["subs"]) and webpush.available()
+        opened = push_state["open"]
+    if not ready:
+        return
+    want = push_wanted()
+    if opened is None:
+        with push_lock:
+            push_state["open"] = {t: 1 for t in want}
+            save_push()
+        return
+    new = [t for t in want if t not in opened]
+    gone = [t for t in opened if t not in want]
+    for t in new:
+        push_queue.put((want[t], "high"))
+    for t in gone:
+        push_queue.put(({"type": "close", "tag": t}, "normal"))
+    if new or gone:
+        with push_lock:
+            push_state["open"] = {t: 1 for t in want}
+            save_push()
+        log("push:", f"{len(new)} new, {len(gone)} closed")
+
+
+def push_loop():
+    while True:
+        try:
+            push_tick()
+        except Exception as err:  # noqa: BLE001 - keep watching
+            log("push watcher:", err)
+        time.sleep(2)
+
+
+def start_push():
+    load_push()
+    threading.Thread(target=push_worker, name="push-worker", daemon=True).start()
+    threading.Thread(target=push_loop, name="push-watch", daemon=True).start()
 
 
 def user_answered(asked, answer, who):
@@ -10473,6 +10695,7 @@ class Handler(BaseHTTPRequestHandler):
                                     **({"granted": reg.granted(rec), "owner_until": int(rec.get("owner_until", 0))}
                                        if status != "pending" and "owner" in reg.granted(rec) else {}),
                                     **({"origin": rec["origin"]} if rec.get("origin") else {}),
+                                    **({"push": push_status(name)} if status == "active" else {}),
                                     **({"code": rec["code"]} if status == "pending" else {})})
         if status == "pending":
             return self.reply(403, {"error": f"not approved yet: approve the pairing (code {rec['code']}) in the peerlink web UI's Inbox", "status": status})
@@ -10518,6 +10741,22 @@ class Handler(BaseHTTPRequestHandler):
             return wrote(type_into(rest[1], b, f"the app {name}"), f"session {rest[1]} typed")
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "keys" and method == "POST":
             return wrote(press_keys(rest[1], b, f"the app {name}"), f"session {rest[1]} keys")
+        if rest == ["push", "key"] and method == "GET":
+            return self.reply(200, push_key_view())
+        if rest == ["push", "key"] and method == "POST":
+            return wrote(push_set_key(b, name), "push key")
+        if rest == ["push", "subscribe"] and method == "POST":
+            return wrote(push_subscribe(name, b), "push subscribe")
+        if rest == ["push", "subscribe"] and method == "DELETE":
+            return wrote(push_unsubscribe(name), "push unsubscribe")
+        if rest == ["push", "test"] and method == "POST":
+            st = push_status(name)
+            if not st["sends"]:
+                return self.reply(409, {"error": "this daemon doesn't push to this app yet", **st})
+            out = push_deliver({"type": "alert", "title": f"[{HOSTNAME}] peerlink", "body": "Push works. ✓", "tag": "pl-test",
+                                "data": {"host": HOSTNAME}}, only=name)
+            code = out.get(name, 0)
+            return self.reply(200 if 200 <= code < 300 else 502, {"ok": 200 <= code < 300, "status": code})
         if rest == ["spaces"] and method == "GET":
             return self.reply(200, spaces_view())
         # Editing an agent as the web UI's Agents page does: rename, role, mute, space, lead, clear. <id> is its
@@ -11785,6 +12024,7 @@ def serve():
     start_slack()
     start_teams()
     start_agents()
+    start_push()
     try:
         write_launcher()
     except OSError as err:
