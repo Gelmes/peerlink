@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.147"
+VERSION = "0.9.148"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -86,11 +86,13 @@ import herdr_mod  # noqa: E402
 import reboot  # noqa: E402
 import transcripts  # noqa: E402
 import webpush  # noqa: E402
+import termpty  # noqa: E402
+import websock  # noqa: E402
 
 # A fingerprint of the daemon's code: this file and the modules beside it together.
 _h = hashlib.sha256()
 CODE_FILES = ("peerlinkd.py", "chatlink.py", "discordlink.py", "telegramlink.py", "slacklink.py", "teamslink.py", "agentslink.py",
-              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py", "webpush.py")
+              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py", "webpush.py", "termpty.py", "websock.py")
 for _name in CODE_FILES:
     with open(os.path.join(_here, _name), "rb") as _f:
         _h.update(_f.read())
@@ -256,6 +258,7 @@ DEFAULT_CONFIG = {
     # A paired app's agent start waits for Allow on this machine's screen; off, it starts at once. Set only from the web
     # UI, and an owner app switching it off asks on screen first.
     "app_start_asks": True,
+    "app_terminals": False,
     # Auto-park: with auto_park on, an agent with no turn and no message for park_idle_days is ended; a message that
     # would wake it resumes its own conversation, when resume_parked is on. Set only from the web UI.
     "auto_park": False,
@@ -902,7 +905,7 @@ CONFIG_MIN_1 = {"poll_interval_ms", "peer_ttl_s", "max_hops", "rate_limit_per_mi
 
 
 # What no agent changes for itself: who starts agents without asking, and how many workers run when.
-BROWSER_ONLY_SETTINGS = ("proxy_port", "serve_https_url", "app_start_asks", "auto_park", "park_idle_days", "resume_parked", "inbox_enabled", "auto_approve_all", "auto_approve_folders", "max_live_spawns", "night_guard", "herdr_mods_source", "rules_lead",
+BROWSER_ONLY_SETTINGS = ("proxy_port", "serve_https_url", "app_start_asks", "app_terminals", "auto_park", "park_idle_days", "resume_parked", "inbox_enabled", "auto_approve_all", "auto_approve_folders", "max_live_spawns", "night_guard", "herdr_mods_source", "rules_lead",
                          "start_at_login", "resume_after_reboot", "worktree_root", "lead_only_spaces", "client_remote_nets")
 
 
@@ -4969,6 +4972,10 @@ def running_elsewhere(other, rec):
 
 def client_scope(method, rest, b):
     """The scope a paired app needs for one /api/client/* call, None for a call there is none of."""
+    if method == "GET" and rest == ["terminals"]:
+        return "read"
+    if method == "POST" and len(rest) == 4 and rest[0] in ("sessions", "terminals") and rest[2:] == ["term", "ticket"]:
+        return "read"  # drive mode needs drive, checked where it's handled
     if rest[:1] == ["push"]:
         # Its own phone's subscription is read's; the key every daemon signs with is manage's, allowed on screen.
         return {("GET", "key"): "read", ("POST", "key"): "manage", ("POST", "subscribe"): "read",
@@ -6879,6 +6886,174 @@ def start_push():
     load_push()
     threading.Thread(target=push_worker, name="push-worker", daemon=True).start()
     threading.Thread(target=push_loop, name="push-watch", daemon=True).start()
+
+
+# Live terminals for paired apps (step 4 of the app API): a WebSocket per open terminal, bridged to `hc attach` (or
+# `tmux attach`) in a pseudo-terminal (termpty.py). Off unless you turn on app_terminals in Settings: drive types
+# into a terminal as you, and a shell terminal runs anything. A browser can't put a bearer token on a WebSocket, so
+# the app first trades its token for a ticket: one use, 30 seconds, from the same address.
+TERM_HISTORY = 3000
+TERM_MAX_OPEN = 8
+TERM_TICKET_S = 30
+term_tickets = {}  # ticket -> {client, kind, id, mode, ip, exp}
+term_open = {}     # id(websocket) -> {client, kind, id, mode, since}
+TERM_OFF = {"error": "live terminals for paired apps are off: turn on Live terminals for apps in this machine's peerlink "
+                     "web UI (Settings)", "setting": "app_terminals"}
+
+
+def hc_terminals():
+    """[{address, agent, cwd, status, where, ...}] from hc ls, or [] without hc."""
+    hc = find_hc()
+    if not hc:
+        return []
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HC_")}
+    try:
+        r = subprocess.run([hc, "ls", "--json"], capture_output=True, text=True, timeout=8, env=env, encoding="utf-8", errors="replace")
+        return [t for t in json.loads(r.stdout or "{}").get("terminals", []) if isinstance(t, dict) and t.get("address")]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+
+
+def terminals_view():
+    """{terminals: [{id, name, kind, cwd, status, agent}]}: every live terminal hc runs here, a Claude agent's or a
+    shell; `agent` is the peerlink agent id running in it, if any."""
+    with lock:
+        by_addr = {}
+        for rec in sessions.values():
+            a = herdr_sync.hc_address(rec.get("terminal") or "")
+            if a and is_live(rec):
+                by_addr[a] = rec.get("agent") or agent_of.get(rec["id"]) or rec["id"]
+    out = [{"id": t["address"], "name": str(t.get("where") or t.get("name") or t["address"]),
+            "kind": "claude" if t.get("agent") == "claude-code" else str(t.get("agent") or "shell"),
+            "cwd": str(t.get("cwd") or ""), "status": str(t.get("status") or ""), "agent": by_addr.get(t["address"], "")}
+           for t in hc_terminals() if t.get("state", "live") == "live"]
+    return {"terminals": out, "host": HOSTNAME}
+
+
+def term_target(kind, x):
+    """(backend, address, None) for what a terminal call names, or (None, None, (code, body))."""
+    if kind == "session":
+        sid = live_sid(x)
+        with lock:
+            rec = sessions.get(sid) if sid else None
+            term = (rec or {}).get("terminal") or ""
+        if rec is None:
+            return None, None, (409, {"error": "that agent isn't running", "state": "gone"})
+        addr = herdr_sync.hc_address(term)
+        if addr:
+            return ("hc", addr, None) if find_hc() else (None, None, (409, {"error": "herdr's hc isn't installed here", "state": "no-terminal"}))
+        m = re.match(r"tmux:(%\d+)", term)
+        if m and tmux_bin():
+            return "tmux", m.group(1), None
+        return None, None, (409, {"error": "its terminal isn't one peerlink can reach (herdr or tmux)", "state": "no-terminal"})
+    if not re.match(r"^[A-Za-z0-9_-]{1,40}$", x or "") or not any(t["address"] == x for t in hc_terminals()):
+        return None, None, (409, {"error": "no live terminal by that id here", "state": "gone"})
+    return "hc", x, None
+
+
+def term_ticket(client, kind, x, b, ip):
+    """{mode: drive|observe} -> {ticket, expires_in, url}: one use, 30 s, from this address. (code, body)."""
+    if not config.get("app_terminals", False):
+        return 403, TERM_OFF
+    mode = b.get("mode", "drive")
+    if mode not in ("drive", "observe"):
+        return 400, {"error": "mode: drive or observe"}
+    backend, addr, refused = term_target(kind, x)
+    if refused:
+        return refused
+    t = secrets.token_urlsafe(24)
+    now = time.time()
+    with lock:
+        for k in [k for k, v in term_tickets.items() if v["exp"] < now]:
+            term_tickets.pop(k)
+        term_tickets[t] = {"client": client, "kind": kind, "id": x, "mode": mode, "ip": ip, "exp": now + TERM_TICKET_S}
+    path = f"/api/client/{'sessions' if kind == 'session' else 'terminals'}/{x}/term"
+    return 200, {"ticket": t, "expires_in": TERM_TICKET_S, "mode": mode, "path": path}
+
+
+def term_argv(backend, addr, observe):
+    if backend == "hc":
+        return [find_hc(), "attach", "--history", str(TERM_HISTORY), *(["--observe"] if observe else []), addr]
+    return [tmux_bin(), "attach-session", *(["-r"] if observe else []), "-t", addr]
+
+
+def term_bridge(ws, backend, addr, mode, cols, rows, client, still_ok):
+    """Runs one live terminal until either side ends. Output goes out as binary frames, batched; text frames carry
+    JSON control: {t: "ready"|"exit"|"error"} out, {t: "in", d} and {t: "resize", cols, rows} in (drive only)."""
+    observe = mode == "observe"
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HC_")}
+    env["TERM"] = "xterm-256color"
+    try:
+        pty_ = termpty.Pty(term_argv(backend, addr, observe), cols, rows, env=env, cwd=os.path.expanduser("~"))
+    except OSError as err:
+        try:
+            ws.send_text(json.dumps({"t": "error", "message": f"couldn't open the terminal: {err}"}))
+        finally:
+            ws.close(1011)
+        return
+    done = threading.Event()
+
+    def pump():
+        try:
+            while True:
+                data = pty_.read()
+                if not data:
+                    break
+                ws.send_binary(data)
+        except websock.Closed:
+            pass
+        finally:
+            done.set()
+            try:
+                ws.send_text(json.dumps({"t": "exit", "code": pty_.exit_code}))
+            except websock.Closed:
+                pass
+            ws.close(1000)
+
+    def watch():
+        # Keepalive, and an end the moment you switch terminals off or unpair the app.
+        n = 0
+        while not done.wait(5):
+            n += 1
+            if not still_ok():
+                try:
+                    ws.send_text(json.dumps({"t": "error", "message": "live terminals were switched off, or this app was unpaired"}))
+                except websock.Closed:
+                    pass
+                ws.close(1008, "not allowed any more")
+                pty_.close()
+                return
+            if n % 4 == 0:
+                try:
+                    ws.ping()
+                except websock.Closed:
+                    pty_.close()
+                    return
+
+    threading.Thread(target=pump, name="term-out", daemon=True).start()
+    threading.Thread(target=watch, name="term-watch", daemon=True).start()
+    ws.send_text(json.dumps({"t": "ready", "id": addr, "backend": backend, "mode": mode, "cols": pty_.cols, "rows": pty_.rows}))
+    try:
+        while not done.is_set():
+            kind, data = ws.recv()
+            if kind != websock.TEXT or observe:
+                continue
+            try:
+                msg = json.loads(data)
+            except ValueError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("t") == "in" and isinstance(msg.get("d"), str):
+                pty_.write(msg["d"].encode("utf-8"))
+            elif msg.get("t") == "resize":
+                pty_.resize(msg.get("cols"), msg.get("rows"))
+    except websock.Closed:
+        pass
+    finally:
+        # Detaching gives the desk its size back (hc and tmux do that themselves).
+        pty_.close()
+        done.set()
 
 
 def user_answered(asked, answer, who):
@@ -10678,6 +10853,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(*reg.register(b.get("name"), ip, scopes=b.get("scopes"),
                                             local=not getattr(self, "via_remote", False), origin=b.get("origin"),
                                             invite=b.get("invite")))
+        if method == "GET" and len(rest) == 3 and rest[0] in ("sessions", "terminals") and rest[2] == "term":
+            return self.client_term(reg, rest, q, ip)
         auth = self.headers.get("Authorization", "")
         token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
         if not listed and not reg.pinned_ip_ok(ip, token):
@@ -10741,6 +10918,18 @@ class Handler(BaseHTTPRequestHandler):
             return wrote(type_into(rest[1], b, f"the app {name}"), f"session {rest[1]} typed")
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "keys" and method == "POST":
             return wrote(press_keys(rest[1], b, f"the app {name}"), f"session {rest[1]} keys")
+        if len(rest) == 4 and rest[0] in ("sessions", "terminals") and rest[2:] == ["term", "ticket"] and method == "POST":
+            mode = b.get("mode", "drive")
+            if not has("drive" if mode != "observe" else "read"):
+                return self.reply(403, {"error": f"a live terminal in {mode} mode needs the {'drive' if mode != 'observe' else 'read'} scope"})
+            kind = "session" if rest[0] == "sessions" else "terminal"
+            if kind == "terminal" and mode != "observe" and not has("drive"):
+                return self.reply(403, {"error": "a shell terminal in drive mode needs the drive scope"})
+            return wrote(term_ticket(name, kind, rest[1], b, ip), f"{rest[0]} {rest[1]} term ticket {mode}")
+        if rest == ["terminals"] and method == "GET":
+            if not config.get("app_terminals", False):
+                return self.reply(403, TERM_OFF)
+            return self.reply(200, terminals_view())
         if rest == ["push", "key"] and method == "GET":
             return self.reply(200, push_key_view())
         if rest == ["push", "key"] and method == "POST":
@@ -10825,6 +11014,75 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(403, {"error": f"owner not given back on this machine's screen ({why})", "step_up": True})
             code, out = reg.refresh(token, confirmed=True)
         return self.reply(code, out)
+
+    def client_term(self, reg, rest, q, ip):
+        """GET /api/client/{sessions|terminals}/<id>/term?ticket=...&cols=&rows= (WebSocket): a live terminal. The
+        ticket (POST .../term/ticket) names the app, the terminal and the mode; a non-browser client may send its
+        bearer token instead, with ?mode=. A browser's Origin must be the one the app paired with."""
+        def refuse(code, body):
+            return self.reply(code, body)
+        if not websock.is_upgrade(self.headers):
+            return refuse(400, {"error": "this is a WebSocket: get a ticket with POST .../term/ticket, then connect"})
+        if not config.get("app_terminals", False):
+            return refuse(403, TERM_OFF)
+        kind = "session" if rest[0] == "sessions" else "terminal"
+        tk = q.get("ticket", [""])[0]
+        if tk:
+            with lock:
+                t = term_tickets.pop(tk, None)
+            if not t or t["exp"] < time.time() or t["kind"] != kind or t["id"] != rest[1]:
+                return refuse(401, {"error": "that ticket is used, expired or for another terminal: get a new one"})
+            if t["ip"] != ip:
+                return refuse(403, {"error": "that ticket was made from another address"})
+            name, mode = t["client"], t["mode"]
+            with reg.mu:
+                rec = dict(reg.data["clients"].get(name) or {}) or None
+        else:
+            auth = self.headers.get("Authorization", "")
+            token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+            name, rec = reg.who(token)
+            mode = q.get("mode", ["drive"])[0]
+            if rec is not None and getattr(self, "via_remote", False) and not client_remote_ok(ip) and not reg.pinned_ip_ok(ip, token):
+                return refuse(403, {"error": "this app paired from another address"})
+        if rec is None or rec.get("pending") or not rec.get("enabled", True):
+            return refuse(401, {"error": "unknown, pending or switched-off app"})
+        has = clientlink.grant(reg.scopes_of(rec)).__contains__
+        if mode not in ("drive", "observe") or not has("drive" if mode == "drive" else "read"):
+            return refuse(403, {"error": f"a live terminal in {mode} mode needs the {'drive' if mode == 'drive' else 'read'} scope"})
+        origin = str(self.headers.get("Origin") or "")
+        if origin and origin != rec.get("origin") and not host_allowed(urlparse(origin).netloc):
+            return refuse(403, {"error": "this page's origin isn't the one this app paired with"})
+        backend, addr, refused = term_target(kind, rest[1])
+        if refused:
+            return refuse(*refused)
+        with lock:
+            if len(term_open) >= TERM_MAX_OPEN:
+                return refuse(429, {"error": f"{TERM_MAX_OPEN} live terminals are open already"})
+        ws = websock.accept(self)
+        if ws is None:
+            return
+        reg.audit(client=name, call=f"{rest[0]} {rest[1]} term {mode}", code=101)
+        log("app", name, "opened a live terminal on", addr, f"({mode})")
+        with lock:
+            term_open[id(ws)] = {"client": name, "kind": kind, "id": rest[1], "mode": mode, "since": time.time()}
+
+        def still_ok():
+            with reg.mu:
+                c = dict(reg.data["clients"].get(name) or {}) or None
+            return bool(config.get("app_terminals", False) and c and c.get("enabled", True)
+                        and (mode == "observe" or "drive" in clientlink.grant(reg.scopes_of(c))))
+
+        def size(k, d):
+            try:
+                return int(q.get(k, [d])[0])
+            except ValueError:
+                return d
+        try:
+            term_bridge(ws, backend, addr, mode, size("cols", 80), size("rows", 24), name, still_ok)
+        finally:
+            with lock:
+                term_open.pop(id(ws), None)
+            log("app", name, "closed its live terminal on", addr)
 
     def client_stream(self, token, q):
         """Server-sent events for a paired app, checked each second: `message` for each new message to you (its id is

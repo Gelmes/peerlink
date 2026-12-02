@@ -457,6 +457,8 @@ const SETS=[
     {k:'start_at_login',t:'Start at login',sub:'Start peerlink when you log in, so that question comes without opening an agent first',type:'bool'},
     {k:'app_start_asks',t:'Ask before app starts an agent',type:'bool',
       sub:'A paired app’s agent start waits for Allow on this computer’s screen. Off, an app with manage access (your phone, say) starts agents at once. Only you change this, here.'},
+    {k:'app_terminals',t:'Live terminals for apps',type:'bool',
+      sub:'Let paired apps open your agents’ terminals, and your herdr shells, live: watching needs read access, typing needs drive. A terminal you type into runs anything as you. Off by default; only you change this, here.'},
     {k:'serve_ui',t:'Serve web UI',sub:'Off, peerlink serves only its API, for a GUI you paired as an owner app; this page signs out. Back on with: peerlink config serve_ui true',type:'bool'}]],
   ['Jira',[{k:'jira_base_url',t:'Jira address',sub:'Ticket keys on tasks link here',type:'text',hint:'Like https://acme.atlassian.net. A task’s ticket keys link to <this>/browse/<KEY>. Empty shows them plain. peerlink never posts to Jira.'},
     {k:'jira_notify',t:'Status reminders',sub:'Who is reminded when a linked task changes status',type:'choice',opts:[['lead','The space’s lead','It posts on the ticket if it matters','The lead'],['asker','Whoever asked for the task','','Whoever asked'],['off','Nobody','','Nobody']]}]],
