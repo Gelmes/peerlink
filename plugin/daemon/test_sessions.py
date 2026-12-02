@@ -119,6 +119,29 @@ class SessionsTest(unittest.TestCase):
         # The agent id names it in the URL as well as its session id.
         self.assertEqual(self.app("GET", "/sessions", token)[1]["host"], self.rig.call("GET", "/api/health")[1]["host"])
 
+    def test_a_turn_that_ended_with_an_answer_is_your_turn_with_its_last_words(self):
+        token = self.paired("read")
+        self.rig.call("POST", f"/api/sessions/{self.sid}/heartbeat", {"busy": True})
+        working = self.row(token)
+        self.assertGreater(working["last_activity"], time.time() - 5)  # a running turn is active now, not when it began
+        long = "First part. " * 40 + "Done: PR #12 is open,\n\nwaiting on review."
+        code, out = self.rig.call("POST", f"/api/sessions/{self.sid}/turn", {"answer": long, "reason": "answer"})
+        self.assertEqual(code, 200, out)
+        row = self.row(token)
+        self.assertEqual(row["state"], "your_turn")
+        self.assertTrue(row["last_message"].endswith("Done: PR #12 is open, waiting on review."), row["last_message"])
+        self.assertLessEqual(len(row["last_message"]), 300)
+        self.assertTrue(row["last_message"].startswith("…"))
+        self.assertGreater(row["last_activity"], time.time() - 5)
+        # Its next turn ends that; one interrupted, or with nothing to say, leaves it idle and keeps the last words.
+        self.rig.call("POST", f"/api/sessions/{self.sid}/heartbeat", {"busy": True})
+        self.assertEqual(self.row(token)["state"], "working")
+        self.rig.call("POST", f"/api/sessions/{self.sid}/turn", {"answer": "", "reason": "aborted"})
+        row = self.row(token)
+        self.assertEqual(row["state"], "idle")
+        self.assertTrue(row["last_message"].endswith("waiting on review."))
+        self.assertEqual(self.rig.call("POST", "/api/sessions/nobody/turn", {"answer": "x", "reason": "answer"})[0], 404)
+
     def test_the_stream_sends_a_session_event_when_a_prompt_opens(self):
         token = self.paired("read")
         conn = http.client.HTTPConnection("127.0.0.1", self.rig.port, timeout=10)

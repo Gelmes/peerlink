@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.154"
+VERSION = "0.9.155"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -1924,6 +1924,8 @@ def set_busy(rec, busy):
         rec["busy_since"] = time.time()
     if busy or rec.get("busy"):
         touch_active(rec)  # a turn running, or one just ended
+    if busy:
+        rec.pop("your_turn", None)  # a new turn: what it said last is no longer waiting on you
     rec["busy"] = busy
 
 
@@ -6336,16 +6338,43 @@ def agent_prompting(sid, b):
         return 200, {"prompt": public_prompt(rec["prompt"])}
 
 
+LAST_MESSAGE_CHARS = 300
+
+
+def agent_turn_ended(sid, b):
+    """The plugin says the agent's turn ended: {answer, reason} (turn.complete's). An app's card shows the tail of the
+    answer, and a turn that ended with one is the agent waiting on you ("your_turn") until its next turn. (code, body)."""
+    answer = b.get("answer") if isinstance(b.get("answer"), str) else ""
+    answer = re.sub(r"\s+", " ", answer).strip()
+    with lock:
+        rec = sessions.get(sid)
+        if rec is None:
+            return 404, {"error": "unknown agent; register again"}
+        set_busy(rec, False)
+        rec["turn_ended_at"] = time.time()
+        if answer:
+            rec["last_message"] = answer if len(answer) <= LAST_MESSAGE_CHARS else "…" + answer[-(LAST_MESSAGE_CHARS - 1):]
+        if b.get("reason") == "answer" and answer:
+            rec["your_turn"] = True
+        else:
+            rec.pop("your_turn", None)
+    return 200, {"ok": True}
+
+
 def session_row(rec, places):
     """One running agent, as an app's Sessions tab shows it. Called with the lock held."""
     p = rec.get("prompt")
     addr = herdr_sync.hc_address(rec.get("terminal") or "")
+    busy = bool(rec.get("busy"))
+    # While a turn runs it's active now (its last heartbeat); else its last event: a turn's end, a prompt, going idle.
+    last = rec.get("last_seen") if busy else max(rec.get("turn_ended_at") or 0, rec.get("busy_since") or 0, (p or {}).get("at") or 0)
     return {"id": rec.get("agent") or agent_of.get(rec["id"]) or rec["id"], "sid": rec["id"], "name": display_name(rec),
             "space": space_of(rec)[0], "cwd": rec.get("cwd", ""), "branch": rec.get("branch", ""),
             "terminal": addr or rec.get("terminal") or "", "place": places.get(addr, "") if addr else "",
-            "state": "waiting" if p else "working" if rec.get("busy") else "idle",
+            "state": "waiting" if p else "working" if busy else "your_turn" if rec.get("your_turn") else "idle",
             "title": _clip(rec.get("headline") or rec.get("summary") or "", 120),
-            "last_activity": max(rec.get("busy_since") or 0, (p or {}).get("at") or 0) or None,
+            "last_message": rec.get("last_message", ""),
+            "last_activity": last or None,
             "prompt": public_prompt(p)}
 
 
@@ -11842,6 +11871,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(*terminal_question(rest[1], self.body().get("questions")))
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompting" and method == "POST":
             return self.reply(*agent_prompting(rest[1], self.body()))
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "turn" and method == "POST":
+            return self.reply(*agent_turn_ended(rest[1], self.body()))
         if rest == ["sessions"] and method == "GET":
             if not has("read"):
                 return self.reply(403, {"error": "the sessions list is for you and your paired apps"})

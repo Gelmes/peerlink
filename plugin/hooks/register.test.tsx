@@ -22,7 +22,7 @@ function fakeDaemon(on: any, peerCount = 1, previous: unknown = null, inbox: unk
     const body = e.init?.body ? JSON.parse(e.init.body) : undefined
     posted.push({ path, body, search: new URL(e.url).search })
     const ok = (data: unknown) => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify(data) } })
-    if (path === '/api/health') return ok({ ok: true, version: '0.9.154', code: posted.some(p => p.path === '/api/shutdown') ? 'new' : code })
+    if (path === '/api/health') return ok({ ok: true, version: '0.9.155', code: posted.some(p => p.path === '/api/shutdown') ? 'new' : code })
     if (state.forget && path.endsWith('/heartbeat') && 'busy' in body) {
       state.forget = false
       return { value: { status: 404, ok: false, headers: {}, text: JSON.stringify({ error: 'unknown agent; register again' }) } }
@@ -285,6 +285,19 @@ test('past the context size the user set, the agent is asked to save and clear o
   for (let i = 0; i < 5; i++) await settle()
   const later: any = await $.prompt.submit({ text: 'and later' })
   expect(later.context.join('\n')).toContain('Your context is at 222k tokens, past the 100k your user set')
+})
+
+test('a turn that ends tells the daemon its last words and why it ended, for an app card', async ($, on) => {
+  engine(on)
+  const daemon = fakeDaemon(on)
+  await $.session.start(START)
+  await settle()
+  await $.turn.complete({ ...TURN, answer: 'x'.repeat(3000) + ' PR is open.', reason: 'answer' })
+  await settle()
+  const turn = daemon.posted.filter(p => p.path === '/api/sessions/me-session/turn').pop()!
+  expect(turn.body.reason).toBe('answer')
+  expect(turn.body.answer.length).toBe(2000)
+  expect(turn.body.answer.endsWith(' PR is open.')).toBe(true)
 })
 
 test('below the context size, or with it off, nobody is asked to clear', async ($, on) => {
@@ -1482,7 +1495,7 @@ test('a session says which plugin and daemon versions it runs', async ($, on) =>
   on('ui.log', (_: any, e: any) => { logged.push(e.text); return { value: undefined } })
   fakeDaemon(on)
   await $.session.start(START)
-  expect(logged.some(l => l.startsWith('peerlink 0.9.154 · daemon 0.9.154 · web'))).toBe(true)
+  expect(logged.some(l => l.startsWith('peerlink 0.9.155 · daemon 0.9.155 · web'))).toBe(true)
 })
 
 test('two sessions in a lead folder both sit with the parent; the space is listed once', async ($, on) => {
@@ -1523,7 +1536,7 @@ test('an agent is known by its project root, not the folder its shell moved to',
   const reg = daemon.posted.find(p => p.path === '/api/sessions')!.body
   expect(reg.cwd).toBe('/Users/x/r/web')
   expect(reg.name).toBe('web')
-  expect(reg.plugin).toBe('0.9.154')
+  expect(reg.plugin).toBe('0.9.155')
 })
 
 test('an agent registers again under the folder it started in, wherever the host has moved its root since', async ($, on) => {
@@ -1709,7 +1722,7 @@ for (const reason of ['prompt_input_exit', 'other'])
     expect(gone[0].search).toBe(`?reason=${reason}`)
   })
 
-for (const [installed, reloads] of [['0.9.155', true], ['0.9.154', false]] as const)
+for (const [installed, reloads] of [['0.9.156', true], ['0.9.155', false]] as const)
   test(`with ${installed} installed, an agent ${reloads ? 'queues a reload of itself' : 'stays as it is'}`, async ($, on) => {
     const { clock } = engine(on, { installed })
     const daemon = fakeDaemon(on)
@@ -1731,7 +1744,7 @@ for (const [installed, reloads] of [['0.9.155', true], ['0.9.154', false]] as co
 
 test('a plugin loaded from a folder you work in reloads when that folder has a newer version, whatever the install record says', async ($, on) => {
   // A directory marketplace or a clone: Claude Code's record keeps the version it first installed.
-  const { clock } = engine(on, { installed: '0.9.55', onDisk: '0.9.154' })
+  const { clock } = engine(on, { installed: '0.9.55', onDisk: '0.9.155' })
   fakeDaemon(on)
   const ran: string[] = []
   on('command.run', { command: 'reload-plugins' }, () => {

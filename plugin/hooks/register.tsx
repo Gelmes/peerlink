@@ -6,7 +6,7 @@ const REPLY_HINT = '(Reply with send_message, reply_to the id, only if a reply i
 
 const DAEMON = 'http://127.0.0.1:7899'
 // The daemon this plugin ships; an older one running is replaced.
-const DAEMON_VERSION = '0.9.154'
+const DAEMON_VERSION = '0.9.155'
 // Recent work in this folder (Claude Code's own titles, commits) counts this far back.
 const HISTORY_DAYS = 14
 
@@ -2203,6 +2203,9 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined && promptTool) promptClosed($)
     if (e.agentId === undefined) {
       busy = false
+      // What it said last, for an app's card, and that it now waits on you (a session row's "your_turn").
+      if (sessionId && !duplicateOf)
+        void call($, 'POST', `/api/sessions/${sessionId}/turn`, { answer: String((e as any).answer ?? '').slice(-2000), reason: e.reason }).catch(() => undefined)
       turnStarted($, undefined)
       turnsSinceSummary++
       turnsSinceLoad++
