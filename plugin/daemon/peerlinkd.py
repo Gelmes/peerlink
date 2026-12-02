@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.150"
+VERSION = "0.9.151"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -88,11 +88,12 @@ import transcripts  # noqa: E402
 import webpush  # noqa: E402
 import termpty  # noqa: E402
 import websock  # noqa: E402
+import gitdiff  # noqa: E402
 
 # A fingerprint of the daemon's code: this file and the modules beside it together.
 _h = hashlib.sha256()
 CODE_FILES = ("peerlinkd.py", "chatlink.py", "discordlink.py", "telegramlink.py", "slacklink.py", "teamslink.py", "agentslink.py",
-              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py", "webpush.py", "termpty.py", "websock.py")
+              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py", "webpush.py", "termpty.py", "websock.py", "gitdiff.py")
 for _name in CODE_FILES:
     with open(os.path.join(_here, _name), "rb") as _f:
         _h.update(_f.read())
@@ -4991,7 +4992,7 @@ def client_scope(method, rest, b):
         return "read" if rest in (["inbox"], ["messages"], ["peers"], ["roster"], ["spaces"], ["tasks"], ["snapshot"], ["stream"],
                                   ["agents", "folders"], ["sessions"]) \
             or (len(rest) == 2 and rest[0] == "tasks") \
-            or (len(rest) == 3 and rest[0] == "sessions" and rest[2] == "transcript") else None
+            or (len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("transcript", "diff")) else None
     if method != "POST":
         return None
     if rest == ["inbox"]:
@@ -7116,6 +7117,28 @@ def save_upload(x, ctype, data, who):
         agent = display_name(sessions.get(sid) or {})
     log("upload", name, f"({len(data)} bytes) for", agent, "by", who)
     return 200, {"path": os.path.abspath(path), "name": name, "bytes": len(data)}
+
+
+def session_diff(x, q):
+    """An agent's repo for a paired app's diff view (gitdiff.py): the working tree, ?view=commits, or ?sha=<commit>.
+    (code, body)."""
+    sid = live_sid(x)
+    with lock:
+        rec = sessions.get(sid) if sid else None
+        cwd = (rec or {}).get("cwd", "")
+    if rec is None:
+        return 409, {"error": "that agent isn't running", "state": "gone"}
+    try:
+        sha = q.get("sha", [""])[0]
+        if sha:
+            out = gitdiff.commit(cwd, sha)
+        elif q.get("view", [""])[0] == "commits":
+            out = gitdiff.commits(cwd, int_arg(q, "n", 15))
+        else:
+            out = gitdiff.working_tree(cwd)
+    except gitdiff.GitError as err:
+        return err.status, {"error": str(err), "state": "no-repo" if "git repo" in str(err) else "error"}
+    return 200, {"id": session_row_id(sid), **out}
 
 
 def user_answered(asked, answer, who):
@@ -11013,6 +11036,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, sessions_view())
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "transcript" and method == "GET":
             return self.reply(*session_transcript(rest[1], q.get("after", [""])[0], int_arg(q, "limit", 200), client=name))
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "diff" and method == "GET":
+            return self.reply(*session_diff(rest[1], q))
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompt" and method == "POST":
             return wrote(answer_prompt(rest[1], b, f"the app {name}"), f"session {rest[1]} prompt {b.get('prompt_id', '')} {b.get('decision', 'answers')}")
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "type" and method == "POST":
