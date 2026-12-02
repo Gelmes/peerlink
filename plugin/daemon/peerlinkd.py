@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.153"
+VERSION = "0.9.154"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -91,11 +91,12 @@ import websock  # noqa: E402
 import gitdiff  # noqa: E402
 import slashcmds  # noqa: E402
 import usage  # noqa: E402
+import appfiles  # noqa: E402
 
 # A fingerprint of the daemon's code: this file and the modules beside it together.
 _h = hashlib.sha256()
 CODE_FILES = ("peerlinkd.py", "chatlink.py", "discordlink.py", "telegramlink.py", "slacklink.py", "teamslink.py", "agentslink.py",
-              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py", "webpush.py", "termpty.py", "websock.py", "gitdiff.py", "slashcmds.py", "usage.py")
+              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py", "webpush.py", "termpty.py", "websock.py", "gitdiff.py", "slashcmds.py", "usage.py", "appfiles.py")
 for _name in CODE_FILES:
     with open(os.path.join(_here, _name), "rb") as _f:
         _h.update(_f.read())
@@ -263,6 +264,10 @@ DEFAULT_CONFIG = {
     # UI, and an owner app switching it off asks on screen first.
     "app_start_asks": True,
     "app_terminals": False,
+    # Paired apps with read access may open files: only inside app_file_roots (comma separated; empty means the folders
+    # your agents run in), never a secret (appfiles.py's deny-list). Both set only from the web UI.
+    "app_files": True,
+    "app_file_roots": "",
     # Auto-park: with auto_park on, an agent with no turn and no message for park_idle_days is ended; a message that
     # would wake it resumes its own conversation, when resume_parked is on. Set only from the web UI.
     "auto_park": False,
@@ -909,7 +914,7 @@ CONFIG_MIN_1 = {"poll_interval_ms", "peer_ttl_s", "max_hops", "rate_limit_per_mi
 
 
 # What no agent changes for itself: who starts agents without asking, and how many workers run when.
-BROWSER_ONLY_SETTINGS = ("proxy_port", "serve_https_url", "app_start_asks", "app_terminals", "auto_park", "park_idle_days", "resume_parked", "inbox_enabled", "auto_approve_all", "auto_approve_folders", "max_live_spawns", "night_guard", "herdr_mods_source", "rules_lead",
+BROWSER_ONLY_SETTINGS = ("proxy_port", "serve_https_url", "app_start_asks", "app_terminals", "app_files", "app_file_roots", "auto_park", "park_idle_days", "resume_parked", "inbox_enabled", "auto_approve_all", "auto_approve_folders", "max_live_spawns", "night_guard", "herdr_mods_source", "rules_lead",
                          "start_at_login", "resume_after_reboot", "worktree_root", "lead_only_spaces", "client_remote_nets")
 
 
@@ -4987,7 +4992,7 @@ def running_elsewhere(other, rec):
 
 def client_scope(method, rest, b):
     """The scope a paired app needs for one /api/client/* call, None for a call there is none of."""
-    if method == "GET" and rest in (["terminals"], ["commands"], ["usage"]):
+    if method == "GET" and rest in (["terminals"], ["commands"], ["usage"], ["files"], ["files", "raw"]):
         return "read"
     if method == "POST" and len(rest) == 4 and rest[0] in ("sessions", "terminals") and rest[2:] == ["term", "ticket"]:
         return "read"  # drive mode needs drive, checked where it's handled
@@ -7179,6 +7184,43 @@ def focus_agent(x):
     if r.returncode != 0:
         return 502, {"error": (r.stderr or r.stdout).strip()[:200] or "the herdr window isn't running"}
     return 200, {"ok": True, "id": session_row_id(sid), "terminal": addr}
+
+
+def app_file_roots():
+    """The folders paired apps may read files in: the ones you listed in app_file_roots, else your agents' folders."""
+    listed = [os.path.expanduser(x.strip()) for x in str(config.get("app_file_roots") or "").split(",") if x.strip()]
+    if listed:
+        return listed
+    with lock:
+        cwds = {a.get("cwd") for a in agents.values()} | {r.get("cwd") for r in sessions.values()}
+    # An agent once opened in your home folder (or above it) doesn't open all of it: list it to allow that.
+    home = os.path.normcase(os.path.realpath(os.path.expanduser("~")))
+
+    def too_wide(c):
+        c = os.path.normcase(os.path.realpath(c))
+        return c == home or home.startswith(c.rstrip(os.sep) + os.sep)
+    return sorted(c for c in cwds if c and not too_wide(c))
+
+
+def app_file(path, x, raw=False):
+    """A file or folder for a paired app (appfiles.py): ?path=, relative to agent x's folder when given."""
+    if not config.get("app_files", True):
+        return 403, {"error": "files for apps are off on this machine (Settings › Files for apps)", "setting": "app_files"}
+    base = ""
+    if x:
+        sid = live_sid(x)
+        with lock:
+            base = (sessions.get(sid) or {}).get("cwd", "") if sid else ""
+    home = os.path.expanduser("~")
+    deny = [HOME, os.path.join(home, ".claude", ".credentials.json"), os.path.join(home, "AppData", "Roaming", "Microsoft", "Credentials"),
+            os.path.join(home, "AppData", "Local", "Microsoft", "Credentials")]
+    try:
+        out = (appfiles.raw if raw else appfiles.view)(path, base, app_file_roots(), home, deny)
+    except appfiles.FileError as err:
+        return err.status, {"error": str(err)}
+    except OSError:
+        return 500, {"error": "could not read that file"}
+    return 200, out
 
 
 def app_usage():
@@ -11110,6 +11152,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(*app_commands(q.get("session", [""])[0]))
         if rest == ["usage"] and method == "GET":
             return self.reply(*app_usage())
+        if rest in (["files"], ["files", "raw"]) and method == "GET":
+            out = app_file(q.get("path", [""])[0], q.get("session", [""])[0], raw=len(rest) == 2)
+            if out[0] == 200 and len(rest) == 2:
+                return self.reply(200, out[1][0], out[1][1], out[1][2])
+            return self.reply(*out)
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "commands" and method == "GET":
             return self.reply(*app_commands(rest[1]))
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompt" and method == "POST":
