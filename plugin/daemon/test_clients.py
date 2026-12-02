@@ -401,6 +401,113 @@ class InviteTest(unittest.TestCase):
         self.assertEqual(self.remote("GET", "/api/client/me", ref["token"])[0], 403)
 
 
+class StartTest(unittest.TestCase):
+    """You start an agent yourself, from the web UI or an app with manage: it starts at once, in the space you name.
+    An app's start waits for Allow on this machine's screen (yes here, standing in for you)."""
+    answer = "yes"
+
+    def setUp(self):
+        self.rig = Rig(env={"PEERLINK_TEST_ANSWER": self.answer})
+        self.rig.__enter__()
+        self.addCleanup(self.rig.__exit__, None, None, None)
+
+    app = ClientTest.app
+    remote = InviteTest.remote
+
+    def paired(self, scopes):
+        inv = self.rig.user("POST", "/api/clients/invites", {"scopes": scopes})
+        return self.app("POST", "/register", body={"name": f"app-{scopes[0]}", "invite": inv["invite"]})[1]["token"]
+
+    def launched(self):
+        path = os.path.join(self.rig.home, "launched.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(x) for x in f if x.strip()]
+
+    def test_an_app_with_manage_starts_an_agent_in_a_space_and_its_first_prompt_comes_from_you(self):
+        from rig import Agent
+        token = self.paired(["manage"])
+        folder = self.rig.folder("lab")
+        code, out = self.app("POST", "/agents/start", token, {"dir": folder, "name": "lab", "space": "bench", "role": "Bench work",
+                                                             "first_prompt": "Check the bench.", "model": "sonnet"})
+        self.assertEqual((code, out.get("status")), (200, "started"), out)
+        self.assertEqual([(x["dir"], x["args"]) for x in self.launched()], [(folder, ["--model", "sonnet"])])
+        # A second tap while it hasn't joined yet starts nothing more.
+        self.assertEqual(self.app("POST", "/agents/start", token, {"dir": folder})[0], 409)
+        agent = Agent(self.rig, "lab", folder)
+        agent.register()
+        self.rig.agents.append(agent)
+        msg = agent.expect("Check the bench.")
+        self.assertEqual(msg["from"], "user")
+        peers = self.rig.call("GET", "/api/peers", user=True)[1]["peers"]
+        mine = next(p for p in peers if p["id"] == agent.sid)
+        self.assertEqual((mine.get("space"), mine.get("name")), ("bench", "lab"))
+
+    def test_without_a_first_prompt_it_just_starts_and_the_main_route_does_the_same(self):
+        folder = self.rig.folder("quiet")
+        out = self.rig.user("POST", "/api/agents/start", {"dir": folder})
+        self.assertEqual(out["status"], "started", out)
+        self.assertEqual(len(self.launched()), 1)
+
+    def test_only_you_and_apps_with_manage_start_one(self):
+        folder = self.rig.folder("lab")
+        # An agent holding the key asks with request_spawn instead.
+        self.assertEqual(self.rig.call("POST", "/api/agents/start", {"dir": folder})[0], 403)
+        reader = self.paired(["converse"])
+        self.assertEqual(self.app("POST", "/agents/start", reader, {"dir": folder})[0], 403)
+        self.assertEqual(self.app("POST", "/agents/start", self.paired(["manage"]), {"dir": folder + "-missing"})[0], 400)
+        self.assertEqual(self.app("POST", "/agents/start", self.paired(["read"]), {"dir": folder})[0], 403)
+        self.assertEqual(self.launched(), [])
+
+    def test_the_folder_list_names_where_agents_ran_and_the_projects_beside_them(self):
+        a = self.rig.agent("alpha")
+        beside = self.rig.folder("beta")
+        token = self.paired(["read"])
+        code, out = self.app("GET", "/agents/folders", token)
+        self.assertEqual(code, 200, out)
+        dirs = {f["dir"]: f for f in out["folders"]}
+        self.assertEqual(dirs[a.cwd]["running"], 1)
+        self.assertIn(beside, dirs)
+        self.assertEqual(self.rig.user("GET", "/api/agents/folders")["folders"][0]["dir"], a.cwd)
+
+    def test_an_app_on_another_machine_starts_one_through_its_client_routes(self):
+        inv = self.rig.user("POST", "/api/clients/invites", {"scopes": ["manage"]})
+        code, out = self.remote("POST", "/api/client/register", body={"name": "laptop", "invite": inv["invite"]})
+        self.assertEqual(code, 200, out)
+        folder = self.rig.folder("remote-lab")
+        code, out = self.remote("POST", "/api/client/agents/start", out["token"], {"dir": folder})
+        self.assertEqual((code, out.get("status")), (200, "started"), out)
+
+
+class StartRefusedTest(StartTest):
+    """No on screen: an app starts nothing, and your browser, never asked, still does."""
+    answer = "no"
+
+    def test_an_app_starts_nothing_without_allow_on_screen(self):
+        folder = self.rig.folder("lab")
+        token = self.paired(["manage"])
+        for code, out in (self.app("POST", "/agents/start", token, {"dir": folder}),
+                          self.app_main("POST", "/api/agents/start", token, {"dir": folder})):
+            self.assertEqual((code, out.get("step_up")), (403, True), out)
+        self.assertEqual(self.launched(), [])
+        self.assertEqual(self.rig.user("POST", "/api/agents/start", {"dir": folder})["status"], "started")
+
+    def app_main(self, method, path, token, body):
+        conn = http.client.HTTPConnection("127.0.0.1", self.rig.port, timeout=10)
+        conn.request(method, path, body=json.dumps(body), headers={"Host": f"127.0.0.1:{self.rig.port}", "Content-Type": "application/json",
+                                                                   "Authorization": f"Bearer {token}"})
+        r = conn.getresponse()
+        try:
+            return r.status, json.loads(r.read() or b"{}")
+        finally:
+            conn.close()
+
+    # The yes-only cases of StartTest don't hold here.
+    test_an_app_with_manage_starts_an_agent_in_a_space_and_its_first_prompt_comes_from_you = None
+    test_an_app_on_another_machine_starts_one_through_its_client_routes = None
+
+
 class OwnerRig(unittest.TestCase):
     """A rig whose on-screen questions get a canned answer, standing in for you."""
 

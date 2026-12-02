@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.135"
+VERSION = "0.9.136"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -4862,7 +4862,8 @@ def running_elsewhere(other, rec):
 def client_scope(method, rest, b):
     """The scope a paired app needs for one /api/client/* call, None for a call there is none of."""
     if method == "GET":
-        return "read" if rest in (["inbox"], ["messages"], ["peers"], ["roster"], ["spaces"], ["tasks"], ["snapshot"], ["stream"]) \
+        return "read" if rest in (["inbox"], ["messages"], ["peers"], ["roster"], ["spaces"], ["tasks"], ["snapshot"], ["stream"],
+                                  ["agents", "folders"]) \
             or (len(rest) == 2 and rest[0] == "tasks") else None
     if method != "POST":
         return None
@@ -4873,7 +4874,7 @@ def client_scope(method, rest, b):
     if rest == ["send"] or (len(rest) == 3 and rest[0] == "messages" and rest[2] in ("read", "dismiss")) \
             or (len(rest) == 3 and rest[0] == "tasks" and rest[2] == "note"):
         return "converse"
-    if (len(rest) == 3 and rest[0] == "agents" and rest[2] in ("config", "space", "clear")) \
+    if rest == ["agents", "start"] or (len(rest) == 3 and rest[0] == "agents" and rest[2] in ("config", "space", "clear")) \
             or (len(rest) == 3 and rest[0] == "spaces" and rest[2] == "lead"):
         return "manage"
     return None
@@ -4886,7 +4887,8 @@ def app_scope(method, rest, b):
     one = len(rest) == 2
     if method == "GET":
         if rest in (["snapshot"], ["stream"], ["status"], ["roster"], ["peers"], ["inbox"], ["feed"], ["decide"],
-                    ["tasks"], ["jira"], ["schedules"], ["spawns"], ["rules"], ["conversation"], ["messages"], ["issues"]) \
+                    ["tasks"], ["jira"], ["schedules"], ["spawns"], ["rules"], ["conversation"], ["messages"], ["issues"],
+                    ["agents", "folders"]) \
                 or (one and rest[0] in ("tasks", "approvals")) \
                 or (len(rest) == 3 and rest[0] == "sessions" and rest[2] == "threads"):
             return "read"
@@ -4905,7 +4907,7 @@ def app_scope(method, rest, b):
     # A schedule's gate is a command run as you, so setting one is an owner's.
     if (rest[:1] == ["schedules"] and b.get("gate")) or (len(rest) == 3 and rest[0] == "schedules" and rest[2] == "gate"):
         return None
-    if rest in (["schedules"], ["limit", "resume"], ["agents", "reload"], ["folders", "space"]) \
+    if rest in (["schedules"], ["limit", "resume"], ["agents", "reload"], ["agents", "start"], ["folders", "space"]) \
             or (one and rest[0] == "schedules") \
             or (len(rest) == 3 and rest[0] == "schedules" and rest[2] in ("enable", "run", "cancel")) \
             or (len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("clear", "terminate", "config")) \
@@ -6776,6 +6778,87 @@ def request_spawn(body):
     return 200, {"id": sp["id"], "status": "pending", "note": note, **launch_opts(sp)}
 
 
+def user_start(body, via):
+    """You start an agent: from your browser, or an app you paired with manage. Nothing waits for approval, since you
+    are the one asking: it starts at once, the way an approved spawn does (herdr, else tmux, else a Terminal window), in
+    `space` when given. Never a worker, so the workers' cap and the night guard don't hold it back."""
+    if str(body.get("kind") or "claude") != "claude":
+        return 400, {"error": "only Claude Code agents start here (kind claude)"}
+    folder = os.path.abspath(os.path.expanduser(str(body.get("dir") or ""))) if body.get("dir") else ""
+    if not folder or not os.path.isdir(folder):
+        return 400, {"error": f"{folder or 'dir'} isn't a folder on this machine"}
+    prompt = str(body.get("first_prompt") or "").strip()
+    model, effort = str(body.get("model") or "").strip(), str(body.get("effort") or "").strip().lower()
+    if model and not re.fullmatch(r"[A-Za-z0-9._\[\]-]{1,60}", model):
+        return 400, {"error": f"model '{model}' isn't a model name, like opus, sonnet or claude-opus-5-5"}
+    if effort and effort not in EFFORTS:
+        return 400, {"error": f"effort is one of {', '.join(EFFORTS)}"}
+    if role_too_long(body.get("role")):
+        return 400, {"error": role_too_long(body.get("role"))}
+    with lock:
+        # One started a moment ago that hasn't joined yet: a second tap would start a second agent.
+        starting = [x for x in spawns.values() if x["dir"] == folder and x["status"] == "started" and not spawn_agent(x)
+                    and time.time() - x["updated"] < 60]
+        if starting:
+            return 409, {"error": f"an agent is already starting in {tilde_path(folder)} ({starting[0]['id']}); give it a minute to join"}
+        n = max([int(i[1:]) for i in spawns] or [0]) + 1
+        sp = {"id": f"s{n}", "dir": folder, "purpose": f"started by {via}", "prompt": prompt[:8000],
+              "name": re.sub(r"[^A-Za-z0-9_.-]", "-", str(body.get("name") or "").strip())[:40].strip("-"),
+              "role": str(body.get("role") or "").strip()[:ROLE_MAX], "space": clean_space(body.get("space") or ""),
+              "requester": {"id": "", "agent": "", "name": via, "cwd": ""}, "by_user": True,
+              "status": "approved", "created": time.time(), "updated": time.time(), "note": ""}
+        if model:
+            sp["model"] = model
+        if effort:
+            sp["effort"] = effort
+        spawns[sp["id"]] = sp
+        save_spawns()
+    log("spawn", sp["id"], "started by", via, "in", folder)
+    start_spawn(sp, "you")
+    with lock:
+        out = {"id": sp["id"], "status": sp["status"], "note": sp["note"], "dir": folder, "space": sp["space"],
+               **({"terminal": sp["hc"]} if sp.get("hc") else {}), **({"tmux": sp["tmux"]} if sp.get("tmux") else {})}
+    if sp["status"] == "failed":
+        return 502, {**out, "error": sp["note"] or "it didn't start"}
+    return 200, out
+
+
+def start_folders():
+    """Folders to start an agent in, for a picker: every folder an agent ran in or was started in (newest first), with
+    how many agents run there now, then the other folders beside them (a projects folder's other projects)."""
+    used = {}
+    with lock:
+        for a in agents.values():
+            if a.get("cwd"):
+                used[a["cwd"]] = max(used.get(a["cwd"], 0), a.get("seen") or a.get("created") or 0)
+        for x in spawns.values():
+            used[x["dir"]] = max(used.get(x["dir"], 0), x.get("updated", 0))
+        running = {}
+        for r in sessions.values():
+            if is_live(r) and r.get("cwd"):
+                running[r["cwd"]] = running.get(r["cwd"], 0) + 1
+                used[r["cwd"]] = max(used.get(r["cwd"], 0), r.get("last_seen", 0))
+    home = os.path.expanduser("~")
+    known = [d for d in sorted(used, key=lambda d: -used[d]) if os.path.isdir(d) and "worktrees" not in d.replace("\\", "/").split("/")]
+    out = [{"dir": d, "name": os.path.basename(d) or d, "last_used": int(used[d]), "running": running.get(d, 0)} for d in known[:200]]
+    seen = set(known)
+    for parent in dict.fromkeys(os.path.dirname(d) for d in known):
+        if not parent or os.path.normcase(parent) == os.path.normcase(home) or os.path.dirname(parent) == parent:
+            continue  # the home folder and a drive's root hold far more than projects
+        try:
+            names = sorted(os.listdir(parent), key=str.lower)
+        except OSError:
+            continue
+        for name in names:
+            d = os.path.join(parent, name)
+            if d not in seen and not name.startswith(".") and os.path.isdir(d):
+                seen.add(d)
+                out.append({"dir": d, "name": name, "last_used": 0, "running": 0})
+            if len(out) >= 400:
+                break
+    return {"folders": out[:400], "home": home}
+
+
 def tilde_path(p):
     home = os.path.expanduser("~")
     return "~" + p[len(home):] if p.startswith(home) else p
@@ -7864,6 +7947,17 @@ def start_spawn(sp, via):
             # Stamped now: a worker that sat in the queue longer than the grace window would otherwise take no slot
             # until it registers, and every queued one would start at once.
             sp["status"], sp["note"], sp["updated"] = "started", how, time.time()
+        if not err and sp.get("by_user"):
+            # You started it: your first prompt, if you gave one, comes from you, as one sent from the web UI does.
+            if sp["prompt"]:
+                msg = {"id": f"m{next_msg[0]}", "ts": time.time(), "from": "user", "from_name": f"{USER_NAME} ({sp['requester']['name']})",
+                       "from_host": HOSTNAME, "from_cwd": "", "to_cwd": sp["dir"], "from_space": sp["space"], "to_space": sp["space"],
+                       "text": sp["prompt"], "expects_reply": False, "reply_to": None, "hops": 0, "status": "queued", "v": 2,
+                       "to": f"spawn:{sid}", "to_name": f"the agent starting for {sid}"}
+                next_msg[0] += 1
+                inboxes.setdefault(msg["to"], []).append(msg)
+                record(msg)
+        elif not err:
             # The first prompt waits for the new agent's folder, as a message from whoever asked, so replies go back.
             req = sessions.get(sp["requester"]["id"]) or successor(sp["requester"]["cwd"])
             msg = {"id": f"m{next_msg[0]}", "ts": time.time(), "from": req["id"] if req else "peerlink",
@@ -9647,6 +9741,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, spaces_view())
         # Editing an agent as the web UI's Agents page does: rename, role, mute, space, lead, clear. <id> is its
         # session id (a peer's "id") or its agent id. Auto-approve, terminate and delete stay in your browser.
+        if rest == ["agents", "start"] and method == "POST":
+            if not b.get("dir") or not os.path.isdir(os.path.abspath(os.path.expanduser(str(b["dir"])))):
+                return self.reply(*user_start(b, f"the app {name}"))  # refused before anyone is asked
+            yes, why = confirm_on_screen(step_up_question("POST", rest, b, name), "Allow")
+            reg.audit(client=name, call="agent start", step_up="yes" if yes else "no")
+            if not yes:
+                return self.reply(403, {"error": f"not allowed on this machine's screen ({why})", "step_up": True})
+            return wrote(user_start(b, f"the app {name}"), f"agent start in {b.get('dir', '')}")
+        if rest == ["agents", "folders"] and method == "GET":
+            return self.reply(200, start_folders())
         if len(rest) == 3 and rest[0] == "agents" and rest[2] in ("config", "space", "clear") and method == "POST":
             sid = live_sid(rest[1])
             if not sid:
@@ -10380,6 +10484,14 @@ class Handler(BaseHTTPRequestHandler):
             b = self.body()
             code, out = set_lead(rest[1], str(b.get("cwd") or ""), str(b.get("id") or ""))
             return self.reply(code, out)
+        if rest == ["agents", "start"] and method == "POST":
+            if not has("manage"):
+                return self.reply(403, {"error": "this starts an agent as your user; an agent asks with request_spawn"})
+            return self.reply(*user_start(self.body(), "the web UI" if browser else f"the app {app}"))
+        if rest == ["agents", "folders"] and method == "GET":
+            if not has("read"):
+                return self.reply(403, {"error": "the folder list is for your user and your apps"})
+            return self.reply(200, start_folders())
         if rest == ["agents", "reload"] and method == "POST":
             # It types into agents' terminals, so only you start it, from the web UI.
             if not has("manage"):
@@ -10949,6 +11061,13 @@ def step_up_question(method, rest, b, app):
             rec = sessions.get(rest[1]) or {}
         return f"{who} asks to auto-approve the requests of {display_name(rec) if rec else rest[1]}" \
                f"{' in ' + rec['cwd'] if rec.get('cwd') else ''}.\n\nAllow it?"
+    if rest == ["agents", "start"] and method == "POST":
+        # An agent started runs as you with no one watching it start: you allow each one an app asks for (decided
+        # 2026-12-01). Your browser starts one without asking.
+        space, prompt = clean_space(b.get("space") or ""), str(b.get("first_prompt") or "").strip()
+        return (f"{who} asks to start a Claude Code agent in {tilde_path(os.path.abspath(os.path.expanduser(str(b.get('dir') or ''))))}"
+                f"{' (space ' + space + ')' if space else ''}"
+                f"{chr(10) + chr(10) + 'Its first prompt: ' + prompt[:300] if prompt else ''}\n\nAllow it?")
     if rest and rest[0] in CHANNEL_ROUTES and method in ("POST", "PUT"):
         return f"{who} asks to change your {rest[0]} chat channel setup ({'/'.join(rest[1:]) or rest[0]}).\n\nAllow it?"
     return None
