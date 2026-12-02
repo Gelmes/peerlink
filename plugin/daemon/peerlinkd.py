@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.143"
+VERSION = "0.9.144"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -4953,7 +4953,7 @@ def client_scope(method, rest, b):
     """The scope a paired app needs for one /api/client/* call, None for a call there is none of."""
     if method == "GET":
         return "read" if rest in (["inbox"], ["messages"], ["peers"], ["roster"], ["spaces"], ["tasks"], ["snapshot"], ["stream"],
-                                  ["agents", "folders"]) \
+                                  ["agents", "folders"], ["sessions"]) \
             or (len(rest) == 2 and rest[0] == "tasks") else None
     if method != "POST":
         return None
@@ -4967,6 +4967,8 @@ def client_scope(method, rest, b):
     if rest == ["agents", "start"] or (len(rest) == 3 and rest[0] == "agents" and rest[2] in ("config", "space", "clear")) \
             or (len(rest) == 3 and rest[0] == "spaces" and rest[2] == "lead"):
         return "manage"
+    if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompt":
+        return "drive"
     return None
 
 
@@ -4978,7 +4980,7 @@ def app_scope(method, rest, b):
     if method == "GET":
         if rest in (["snapshot"], ["stream"], ["status"], ["roster"], ["peers"], ["inbox"], ["feed"], ["decide"],
                     ["tasks"], ["jira"], ["schedules"], ["spawns"], ["rules"], ["conversation"], ["messages"], ["issues"],
-                    ["agents", "folders"]) \
+                    ["agents", "folders"], ["sessions"]) \
                 or (one and rest[0] in ("tasks", "approvals")) \
                 or (len(rest) == 3 and rest[0] == "sessions" and rest[2] == "threads"):
             return "read"
@@ -5003,6 +5005,8 @@ def app_scope(method, rest, b):
             or (len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("clear", "terminate", "config")) \
             or (len(rest) == 3 and rest[0] == "spaces" and rest[2] == "lead"):
         return "manage"
+    if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompt":
+        return "drive"
     return None
 
 
@@ -6106,11 +6110,21 @@ def terminal_question(sid, questions):
             m["inbox_done"] = True
             append_log({"id": old, "inbox_done": True})
             close_buttons(m)
+        if (rec.get("prompt") or {}).get("kind") == "question":
+            rec.pop("prompt", None)
     if not questions:
         return 200, {"ok": True}
     qs = [q for q in questions if isinstance(q, dict) and q.get("question")][:4]
     if not qs:
         return 400, {"error": "questions: [{question, options: [{label, description}]}]"}
+    with lock:
+        # The box is also the agent's prompt, which a paired app with drive answers by keys (answer_prompt).
+        rec["prompt"] = new_prompt("question", tool="AskUserQuestion", summary=tool_summary("AskUserQuestion", {"questions": qs}),
+                                   detail=_clip("\n\n".join("\n".join([q["question"] + (" (pick any)" if q.get("multiSelect") else "")]
+                                                         + [f"  {i + 1}. {o.get('label')}" + (f" — {o['description']}" if o.get("description") else "")
+                                                            for i, o in enumerate(o for o in (q.get("options") or []) if isinstance(o, dict))])
+                                                         for q in qs), 6000),
+                                   questions=prompt_questions(questions))
     labels = lambda q: [str(o.get("label") if isinstance(o, dict) else o)[:80] for o in (q.get("options") or [])][:6]
     where = rec.get("terminal") or ""
     lines = [f"Asked in its terminal{f' ({where})' if where else ''}; it waits there until answered:"]
@@ -6139,6 +6153,8 @@ def close_terminal_question(asked):
     if not rec or rec.get("asking") != asked["id"]:
         return
     rec.pop("asking", None)
+    if (rec.get("prompt") or {}).get("kind") == "question":
+        rec.pop("prompt", None)
     addr = herdr_sync.hc_address(rec.get("terminal") or "")
     hc = find_hc() if addr else ""
     if not hc:
@@ -6152,6 +6168,324 @@ def close_terminal_question(asked):
         except (OSError, subprocess.SubprocessError) as err:
             log("agent", display_name(rec), "couldn't close its question box:", err)
     threading.Thread(target=esc, daemon=True).start()
+
+
+# Sessions for paired apps (phone-companion's docs/peerlink-app-api.md, steps 2a and 2b): each running agent's state
+# (working, idle, or waiting on a prompt in its terminal), and an answer to that prompt sent as keystrokes, so the
+# desk keyboard can still answer it first. The plugin reports prompts (POST /api/sessions/<sid>/prompting) and never
+# blocks Claude on them.
+prompt_seq = [0]
+# The prompt on screen: Claude Code's permission dialog, and AskUserQuestion's box.
+PERMISSION_ON_SCREEN = re.compile(r"Do you want to|Would you like to|1\.\s*Yes")
+QUESTION_ON_SCREEN = "Enter to select"
+
+
+def _clip(text, n):
+    text = str(text or "")
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def tool_summary(tool, inp):
+    """One line about a tool call, for a prompt's row."""
+    inp = inp if isinstance(inp, dict) else {}
+    if tool == "AskUserQuestion":
+        qs = inp.get("questions") or [{}]
+        return _clip((qs[0] if isinstance(qs[0], dict) else {}).get("question") or "Claude has a question", 200)
+    if tool == "ExitPlanMode":
+        return "Claude has a plan ready for approval"
+    if tool in ("Bash", "PowerShell"):
+        return _clip(inp.get("command"), 200)
+    if tool in ("Edit", "Write", "Read", "NotebookEdit"):
+        return str(inp.get("file_path") or inp.get("notebook_path") or "")
+    if tool == "WebFetch":
+        return str(inp.get("url") or "")
+    if tool == "WebSearch":
+        return str(inp.get("query") or "")
+    s = json.dumps(inp)
+    return _clip("" if s == "{}" else s, 200)
+
+
+def tool_detail(tool, inp):
+    """Everything needed to decide on a tool call, capped at 6000 characters."""
+    inp = inp if isinstance(inp, dict) else {}
+    if tool in ("Bash", "PowerShell"):
+        text = "\n".join(x for x in (f"# {inp['description']}" if inp.get("description") else "", str(inp.get("command") or "")) if x)
+    elif tool == "Edit":
+        text = f"{inp.get('file_path')}\n\n− replace:\n{_clip(inp.get('old_string'), 2500)}\n\n+ with:\n{_clip(inp.get('new_string'), 2500)}"
+    elif tool == "Write":
+        text = f"{inp.get('file_path')}\n\n{_clip(inp.get('content'), 4000)}"
+    elif tool == "ExitPlanMode":
+        text = str(inp.get("plan") or "")
+    else:
+        text = json.dumps(inp, indent=2)
+        text = "" if text == "{}" else text
+    return _clip(text, 6000)
+
+
+def prompt_questions(questions):
+    """AskUserQuestion's questions, as an app draws and answers them; None when they can't be answered by keys."""
+    qs = questions if isinstance(questions, list) else []
+    out = [{"question": str(q.get("question") or ""), "header": str(q.get("header") or ""), "multiSelect": bool(q.get("multiSelect")),
+            "options": [{"label": str(o.get("label") or ""), "description": str(o.get("description") or "")}
+                        for o in (q.get("options") or []) if isinstance(o, dict)]}
+           for q in qs if isinstance(q, dict)]
+    out = [q for q in out if q["question"] and 0 < len(q["options"]) <= 8]
+    return out if out and len(out) == len(qs) else None
+
+
+def new_prompt(kind, **fields):
+    """Called with the lock held."""
+    prompt_seq[0] += 1
+    return {"id": f"p{prompt_seq[0]}", "kind": kind, "at": time.time(), **fields}
+
+
+def public_prompt(p):
+    return {k: v for k, v in p.items() if not k.startswith("_")} if p else None
+
+
+def agent_prompting(sid, b):
+    """The plugin says a prompt opened in this agent's terminal ({kind: "permission", tool, input}, or from a
+    Notification {kind: "permission", message, source: "notification"}), or closed ({clear: true}, with the tool it
+    was for when known: a different tool's run leaves it open). (code, body)."""
+    with lock:
+        rec = sessions.get(sid)
+        if rec is None:
+            return 404, {"error": "unknown agent; register again"}
+        cur = rec.get("prompt")
+        if b.get("clear"):
+            tool = str(b.get("tool") or "")
+            if cur and cur["kind"] != "question" and (not tool or not cur.get("tool") or cur.get("tool") == tool):
+                rec.pop("prompt", None)
+            return 200, {"prompt": public_prompt(rec.get("prompt"))}
+        if b.get("kind") != "permission":
+            return 400, {"error": "kind: permission (questions come through /asking), or clear: true"}
+        if b.get("source") == "notification":
+            # A Notification right after its PermissionRequest is the same prompt.
+            if not cur:
+                rec["prompt"] = new_prompt("permission", tool="", summary=_clip(b.get("message"), 200), detail="")
+            return 200, {"prompt": public_prompt(rec.get("prompt"))}
+        tool = str(b.get("tool") or "")[:120]
+        if tool == "AskUserQuestion" and cur and cur["kind"] == "question":
+            return 200, {"prompt": public_prompt(cur)}
+        inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+        kind = "plan" if tool == "ExitPlanMode" else "question" if tool == "AskUserQuestion" else "permission"
+        extra = {"questions": prompt_questions(inp.get("questions"))} if kind == "question" else {}
+        rec["prompt"] = new_prompt(kind, tool=tool, summary=tool_summary(tool, inp), detail=tool_detail(tool, inp), **extra)
+        log("agent", display_name(rec), "prompt", rec["prompt"]["id"], kind, tool)
+        return 200, {"prompt": public_prompt(rec["prompt"])}
+
+
+def session_row(rec, places):
+    """One running agent, as an app's Sessions tab shows it. Called with the lock held."""
+    p = rec.get("prompt")
+    addr = herdr_sync.hc_address(rec.get("terminal") or "")
+    return {"id": rec.get("agent") or agent_of.get(rec["id"]) or rec["id"], "sid": rec["id"], "name": display_name(rec),
+            "space": space_of(rec)[0], "cwd": rec.get("cwd", ""), "branch": rec.get("branch", ""),
+            "terminal": addr or rec.get("terminal") or "", "place": places.get(addr, "") if addr else "",
+            "state": "waiting" if p else "working" if rec.get("busy") else "idle",
+            "title": _clip(rec.get("headline") or rec.get("summary") or "", 120),
+            "last_activity": max(rec.get("busy_since") or 0, (p or {}).get("at") or 0) or None,
+            "prompt": public_prompt(p)}
+
+
+def sessions_view():
+    """{"sessions": [...], "host"}: every agent running on this machine, keyed on its agent id. Where it shows in the
+    herdr app comes from the last roster, so this starts no process."""
+    places = {r["terminal"]: r["place"] for r in (roster_cache["out"] or {}).get("agents", []) if r.get("terminal")}
+    now = time.time()
+    with lock:
+        rows = [session_row(r, places) for r in sessions.values() if is_live(r, now) and not r.get("remote")]
+    return {"sessions": sorted(rows, key=lambda x: (x["space"].lower(), x["name"].lower())), "host": HOSTNAME, "at": now}
+
+
+# A terminal backend: what reaches into an agent's terminal, by the kind of terminal it runs in. herdr's hc where
+# the agent runs in a herdr terminal, tmux in a tmux pane, else none (then prompts are answered at the desk only).
+def tmux_bin():
+    return shutil.which("tmux") or next((p for p in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux") if os.access(p, os.X_OK)), "")
+
+
+TMUX_KEYS = {"esc": "Escape", "enter": "Enter", "right": "Right", "left": "Left", "up": "Up", "down": "Down",
+             "space": "Space", "tab": "Tab", "backspace": "BSpace"}
+
+
+class TermBackend:
+    """read() → the screen's text; keys(*names) presses keys (digits, esc, enter, arrows); type(text) types text and
+    Enter into an open dialog. Each raises OSError with why on failure."""
+
+    def __init__(self, kind, target, exe):
+        self.kind, self.target, self.exe = kind, target, exe
+
+    def _run(self, argv, timeout=10):
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HC_")}
+        try:
+            r = subprocess.run(argv, timeout=timeout, capture_output=True, text=True, env=env, encoding="utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
+            if argv[1:3] == ["send", "--force"]:
+                return ""  # hc send waits for the turn to start, which can be slow after a dialog: not a failure
+            raise OSError(f"{self.kind} timed out")
+        except (OSError, subprocess.SubprocessError) as err:
+            raise OSError(str(err))
+        if r.returncode != 0:
+            raise OSError((r.stderr or r.stdout).strip()[:200] or f"{self.kind} exited with {r.returncode}")
+        return r.stdout
+
+    def read(self):
+        if self.kind == "hc":
+            return self._run([self.exe, "read", self.target])
+        return self._run([self.exe, "capture-pane", "-p", "-t", self.target])
+
+    def keys(self, *names):
+        if self.kind == "hc":
+            return self._run([self.exe, "keys", self.target, *names])
+        return self._run([self.exe, "send-keys", "-t", self.target, *[TMUX_KEYS.get(k, k) for k in names]])
+
+    def type(self, text):
+        if self.kind == "hc":
+            return self._run([self.exe, "send", "--force", self.target, text], timeout=15)
+        self._run([self.exe, "send-keys", "-t", self.target, "-l", text])
+        return self._run([self.exe, "send-keys", "-t", self.target, "Enter"])
+
+
+def term_backend(term):
+    """(TermBackend, "") for an agent's terminal, or (None, why there's none)."""
+    addr = herdr_sync.hc_address(term or "")
+    if addr:
+        hc = find_hc()
+        return (TermBackend("hc", addr, hc), "") if hc else (None, "herdr's hc isn't installed here")
+    m = re.match(r"tmux:(%\d+)", term or "")
+    if m:
+        tmux = tmux_bin()
+        return (TermBackend("tmux", m.group(1), tmux), "") if tmux else (None, "tmux isn't installed here")
+    return None, "its terminal isn't one peerlink can reach (herdr or tmux): answer it at the desk"
+
+
+def _flat(s):
+    return re.sub(r"\s+", " ", str(s)).strip()
+
+
+def screen_tail(term, n=45):
+    try:
+        return _flat("\n".join(term.read().split("\n")[-n:]))
+    except OSError:
+        return ""
+
+
+def wait_screen(term, test, tries=8):
+    for _ in range(tries):
+        s = screen_tail(term)
+        if test(s):
+            return s
+        time.sleep(0.25)
+    return None
+
+
+def check_answers(qs, answers):
+    """Why a question box's answers don't fit its questions, or "": one per question, {pick: [option index...]} or {text}."""
+    if not isinstance(answers, list) or len(answers) != len(qs):
+        return "one answer per question"
+    for i, q in enumerate(qs):
+        a = answers[i] if isinstance(answers[i], dict) else {}
+        pick = a.get("pick") if isinstance(a.get("pick"), list) else []
+        text = _flat(a["text"]) if isinstance(a.get("text"), str) else ""
+        if any(not isinstance(p, int) or isinstance(p, bool) or p < 0 or p >= len(q["options"]) for p in pick) or len(set(pick)) != len(pick):
+            return f"question {i + 1}: bad option"
+        if q["multiSelect"] and (not pick or text):
+            return f"question {i + 1}: pick at least one option"
+        if not q["multiSelect"] and len(pick) + (1 if text else 0) != 1:
+            return f"question {i + 1}: pick one option or type an answer"
+        if len(text) > 2000:
+            return f"question {i + 1}: answer too long"
+    return ""
+
+
+def answer_prompt(x, b, who):
+    """Answer the prompt an agent shows in its terminal, by keys, as if at the desk: {prompt_id, decision: allow|deny}
+    for a permission prompt, {prompt_id, answers} for a question box. Refused with 409 when the desk answered first
+    (the prompt isn't on screen any more). x is its agent id or session id. (code, body)."""
+    sid = live_sid(x)
+    if not sid:
+        return 404, {"error": "that agent isn't running"}
+    with lock:
+        rec = sessions.get(sid)
+        if rec is None:
+            return 404, {"error": "that agent isn't running"}
+        p = rec.get("prompt")
+        if not p or p["id"] != str(b.get("prompt_id") or ""):
+            return 409, {"error": "that prompt isn't waiting any more", "prompt": public_prompt(p)}
+        if p.get("_claimed"):
+            return 409, {"error": "that prompt is being answered already"}
+        term, why = term_backend(rec.get("terminal") or "")
+        if term is None:
+            return 409, {"error": why}
+        if p["kind"] == "permission":
+            if b.get("decision") not in ("allow", "deny"):
+                return 400, {"error": "decision: allow or deny"}
+        elif p["kind"] == "question":
+            if not p.get("questions"):
+                return 409, {"error": "this question box can't be answered from an app: answer it at the desk"}
+            bad = check_answers(p["questions"], b.get("answers"))
+            if bad:
+                return 400, {"error": bad}
+        else:
+            return 409, {"error": f"a {p['kind']} prompt is answered at the desk"}
+        p["_claimed"] = True  # before any key goes out, so a second tap can't answer twice
+        name = display_name(rec)
+
+    def gone():
+        with lock:
+            if rec.get("prompt") is p:
+                rec.pop("prompt", None)
+        return 409, {"error": "the prompt isn't on screen any more: it was answered at the desk", "state": "answered-elsewhere"}
+
+    def failed(err, where=""):
+        with lock:
+            p.pop("_claimed", None)
+        log("agent", name, "prompt", p["id"], "answer failed", where, err)
+        return 502, {"error": f"{where}{'; ' if where else ''}finish it at the desk", "detail": str(err)[:200]}
+
+    if p["kind"] == "permission":
+        if not PERMISSION_ON_SCREEN.search(screen_tail(term, 40)):
+            return gone()
+        try:
+            term.keys("1" if b["decision"] == "allow" else "esc")
+        except OSError as err:
+            return failed(err)
+        out = b["decision"]
+    else:
+        qs = p["questions"]
+        showing = lambda q: lambda s: QUESTION_ON_SCREEN in s and _flat(q["question"])[:60] in s
+        if not wait_screen(term, showing(qs[0]), 2):
+            return gone()
+        for i, q in enumerate(qs):
+            if i and not wait_screen(term, showing(q)):
+                return failed("question not on screen", f"stopped at question {i + 1}")
+            a = b["answers"][i]
+            text = _flat(a["text"]) if isinstance(a.get("text"), str) else ""
+            try:
+                if q["multiSelect"]:
+                    term.keys(*[str(n + 1) for n in a["pick"]], "right")
+                elif text:
+                    term.keys(str(len(q["options"]) + 1))
+                    time.sleep(0.15)
+                    term.type(text)
+                else:
+                    term.keys(str(a["pick"][0] + 1))
+            except OSError as err:
+                return failed(err, f"stopped at question {i + 1}")
+            time.sleep(0.2)
+        review = wait_screen(term, lambda s: "Review your answers" in s or QUESTION_ON_SCREEN not in s, 6)
+        if review and "Review your answers" in review:
+            try:
+                term.keys("1")
+            except OSError as err:
+                return failed(err, "stopped at the review")
+        out = "answered"
+        terminal_question(sid, None)  # its Inbox copy is answered too
+    with lock:
+        if rec.get("prompt") is p:
+            rec.pop("prompt", None)
+    log("agent", name, "prompt", p["id"], out, "by", who)
+    return 200, {"ok": True, "prompt": p["id"], "answer": out}
 
 
 def user_answered(asked, answer, who):
@@ -10003,6 +10337,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"peers": local_peers()})
         if rest == ["roster"] and method == "GET":
             return self.reply(200, roster())
+        if rest == ["sessions"] and method == "GET":
+            return self.reply(200, sessions_view())
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompt" and method == "POST":
+            return wrote(answer_prompt(rest[1], b, f"the app {name}"), f"session {rest[1]} prompt {b.get('prompt_id', '')} {b.get('decision', 'answers')}")
         if rest == ["spaces"] and method == "GET":
             return self.reply(200, spaces_view())
         # Editing an agent as the web UI's Agents page does: rename, role, mute, space, lead, clear. <id> is its
@@ -10075,8 +10413,9 @@ class Handler(BaseHTTPRequestHandler):
     def client_stream(self, token, q):
         """Server-sent events for a paired app, checked each second: `message` for each new message to you (its id is
         the event id, so a reconnect with Last-Event-ID, or ?after=<id>, catches up), `update` when one's state
-        changes (answered, dismissed, read, done), `inbox` with every Inbox item whenever that list changes, and a
-        comment every 15 s. Ends when the app is unpaired or switched off."""
+        changes (answered, dismissed, read, done), `inbox` with every Inbox item whenever that list changes, `session`
+        with an agent's row (sessions_view) when it changes, or {id, gone: true} when it stops, and a comment every 15 s.
+        Ends when the app is unpaired or switched off."""
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -10086,6 +10425,7 @@ class Handler(BaseHTTPRequestHandler):
         if after and not after.startswith("m"):
             after = "m" + after
         seen, last_inbox, quiet, first = {}, None, 0, True
+        rows = {}
 
         def emit(event, data, eid=None):
             self.wfile.write(((f"id: {eid}\n" if eid else "") + f"event: {event}\ndata: {json.dumps(data)}\n\n").encode())
@@ -10115,6 +10455,16 @@ class Handler(BaseHTTPRequestHandler):
                 if shape != last_inbox:
                     emit("inbox", {"items": items})
                     last_inbox, sent = shape, True
+                now_rows = {r["id"]: r for r in sessions_view()["sessions"]}
+                for rid, r in now_rows.items():
+                    key = json.dumps({k: v for k, v in r.items() if k != "last_activity"}, sort_keys=True)
+                    if rows.get(rid) != key:
+                        emit("session", r)
+                        rows[rid], sent = key, True
+                for rid in [x for x in rows if x not in now_rows]:
+                    emit("session", {"id": rid, "gone": True})
+                    rows.pop(rid)
+                    sent = True
                 if sent:
                     quiet = 0
                 elif quiet >= 15:
@@ -10565,6 +10915,17 @@ class Handler(BaseHTTPRequestHandler):
 
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "asking" and method == "POST":
             return self.reply(*terminal_question(rest[1], self.body().get("questions")))
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompting" and method == "POST":
+            return self.reply(*agent_prompting(rest[1], self.body()))
+        if rest == ["sessions"] and method == "GET":
+            if not has("read"):
+                return self.reply(403, {"error": "the sessions list is for you and your paired apps"})
+            return self.reply(200, sessions_view())
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompt" and method == "POST":
+            # It types into an agent's terminal, as you at the keyboard: never an agent's call.
+            if not has("drive"):
+                return self.reply(403, {"error": "answering an agent's prompt takes the drive scope"})
+            return self.reply(*answer_prompt(rest[1], self.body(), app or "you"))
 
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "heartbeat" and method == "POST":
             sid = rest[1]
@@ -10582,6 +10943,9 @@ class Handler(BaseHTTPRequestHandler):
                 if "busy" in b:
                     if rec.get("busy") and not b["busy"]:
                         discord_turn_done(rec)
+                        # No permission dialog outlives its turn, should the plugin's clear have been lost.
+                        if (rec.get("prompt") or {}).get("kind") in ("permission", "plan"):
+                            rec.pop("prompt", None)
                     set_busy(rec, b["busy"])
                 if b.get("activity"):
                     discord_activity(rec, b["activity"])

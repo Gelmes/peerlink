@@ -1,0 +1,206 @@
+"""Sessions for paired apps (steps 2a and 2b of the app API): each running agent's state, the prompt waiting in its
+terminal, and an answer to that prompt sent as keys, through a fake hc that plays the screens and logs the keys.
+Run: python3 -m unittest discover -s plugin/daemon -p test_sessions.py"""
+import http.client
+import json
+import os
+import stat
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from rig import Rig  # noqa: E402
+import test_clients  # noqa: E402
+
+FAKE_HC = r'''
+import json, os, sys
+d = os.environ["FAKE_HC_DIR"]
+args = sys.argv[1:]
+with open(os.path.join(d, "screens.json"), encoding="utf-8") as f:
+    screens = json.load(f)
+if args[:1] == ["read"]:
+    sys.stdout.buffer.write((screens[0] if screens else "").encode("utf-8"))
+    sys.exit(0)
+if args[:1] in (["keys"], ["send"]):
+    with open(os.path.join(d, "keys.log"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(args) + "\n")
+    if len(screens) > 1:
+        with open(os.path.join(d, "screens.json"), "w", encoding="utf-8") as f:
+            json.dump(screens[1:], f)
+    sys.exit(0)
+sys.exit(1)
+'''
+
+PERMISSION = "Bash command\n  rm -rf build\nDo you want to proceed?\n❯ 1. Yes\n  2. No, and tell Claude what to do differently (esc)"
+
+
+class SessionsTest(unittest.TestCase):
+    app = test_clients.ClientTest.app
+
+    def setUp(self):
+        self.hc = tempfile.mkdtemp(prefix="peerlink-fake-hc-")
+        script = os.path.join(self.hc, "fake_hc.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(FAKE_HC)
+        if os.name == "nt":
+            with open(os.path.join(self.hc, "hc.cmd"), "w") as f:
+                f.write(f'@"{sys.executable}" "{script}" %*\n')
+        else:
+            exe = os.path.join(self.hc, "hc")
+            with open(exe, "w") as f:
+                f.write(f"#!{sys.executable}\n" + FAKE_HC)
+            os.chmod(exe, os.stat(exe).st_mode | stat.S_IEXEC)
+        self.screens([""])
+        self.rig = Rig(config={"use_herdr": False},
+                       env={"PATH": self.hc + os.pathsep + os.environ.get("PATH", ""), "FAKE_HC_DIR": self.hc})
+        self.rig.__enter__()
+        self.addCleanup(self.rig.__exit__, None, None, None)
+        self.sid = "11111111-2222-3333-4444-555555555555"
+        code, out = self.rig.call("POST", "/api/sessions", {"id": self.sid, "name": "builder", "cwd": self.rig.folder("builder"),
+                                                            "plugin": "rig", "terminal": "hc:t9@123"})
+        self.assertEqual(code, 200, out)
+
+    def screens(self, screens):
+        with open(os.path.join(self.hc, "screens.json"), "w", encoding="utf-8") as f:
+            json.dump(screens, f)
+
+    def keys(self):
+        path = os.path.join(self.hc, "keys.log")
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(x) for x in f if x.strip()]
+
+    def paired(self, scope):
+        inv = self.rig.user("POST", "/api/clients/invites", {"scopes": [scope]})
+        code, out = self.app("POST", "/register", body={"name": f"app-{scope}", "invite": inv["invite"], "scopes": [scope]})
+        self.assertEqual(code, 200, out)
+        return out["token"]
+
+    def row(self, token):
+        code, out = self.app("GET", "/sessions", token)
+        self.assertEqual(code, 200, out)
+        return next(r for r in out["sessions"] if r["sid"] == self.sid)
+
+    def prompting(self, **body):
+        code, out = self.rig.call("POST", f"/api/sessions/{self.sid}/prompting", body)
+        self.assertEqual(code, 200, out)
+        return out["prompt"]
+
+    def test_a_session_row_is_keyed_on_its_agent_and_says_working_idle_or_waiting(self):
+        token = self.paired("read")
+        row = self.row(token)
+        self.assertTrue(row["id"].startswith("a"), row)
+        self.assertEqual((row["name"], row["terminal"], row["state"], row["prompt"]), ("builder", "t9", "idle", None))
+        self.rig.call("POST", f"/api/sessions/{self.sid}/heartbeat", {"busy": True})
+        self.assertEqual(self.row(token)["state"], "working")
+        p = self.prompting(kind="permission", tool="Bash", input={"command": "rm -rf build", "description": "Clean"})
+        row = self.row(token)
+        self.assertEqual(row["state"], "waiting")
+        self.assertEqual({k: row["prompt"][k] for k in ("id", "kind", "tool", "summary")},
+                         {"id": p["id"], "kind": "permission", "tool": "Bash", "summary": "rm -rf build"})
+        self.assertIn("# Clean", row["prompt"]["detail"])
+        # A Notification for the same prompt changes nothing; another tool's run leaves it open; its own closes it.
+        self.assertEqual(self.prompting(kind="permission", source="notification", message="Claude needs your permission")["id"], p["id"])
+        self.assertEqual(self.prompting(clear=True, tool="Read")["id"], p["id"])
+        self.assertIsNone(self.prompting(clear=True, tool="Bash"))
+        self.assertEqual(self.row(token)["state"], "working")
+        # The agent id names it in the URL as well as its session id.
+        self.assertEqual(self.app("GET", "/sessions", token)[1]["host"], self.rig.call("GET", "/api/health")[1]["host"])
+
+    def test_the_stream_sends_a_session_event_when_a_prompt_opens(self):
+        token = self.paired("read")
+        conn = http.client.HTTPConnection("127.0.0.1", self.rig.port, timeout=10)
+        conn.request("GET", "/api/client/stream", headers={"Host": f"127.0.0.1:{self.rig.port}", "Authorization": f"Bearer {token}"})
+        resp = conn.getresponse()
+        self.addCleanup(conn.close)
+
+        def next_session():
+            event = None
+            end = time.time() + 8
+            while time.time() < end:
+                line = resp.fp.readline().decode().strip()
+                if line.startswith("event: "):
+                    event = line[7:]
+                elif line.startswith("data: ") and event == "session":
+                    return json.loads(line[6:])
+            self.fail("no session event")
+
+        self.assertEqual(next_session()["state"], "idle")
+        self.prompting(kind="permission", tool="Bash", input={"command": "make"})
+        got = next_session()
+        self.assertEqual((got["state"], got["prompt"]["summary"]), ("waiting", "make"))
+
+    def test_an_app_with_drive_allows_a_permission_prompt_by_pressing_1(self):
+        p = self.prompting(kind="permission", tool="Bash", input={"command": "rm -rf build"})
+        self.screens([PERMISSION, "done"])
+        manage = self.paired("manage")
+        code, out = self.app("POST", f"/sessions/{self.sid}/prompt", manage, {"prompt_id": p["id"], "decision": "allow"})
+        self.assertEqual(code, 403, out)
+        self.assertIn("drive", out["error"])
+        drive = self.paired("drive")
+        aid = self.row(drive)["id"]
+        self.assertEqual(self.app("POST", f"/sessions/{aid}/prompt", drive, {"prompt_id": "p999", "decision": "allow"})[0], 409)
+        code, out = self.app("POST", f"/sessions/{aid}/prompt", drive, {"prompt_id": p["id"], "decision": "allow"})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.keys(), [["keys", "t9", "1"]])
+        self.assertIsNone(self.row(drive)["prompt"])
+        # Twice is refused: the prompt is gone.
+        self.assertEqual(self.app("POST", f"/sessions/{aid}/prompt", drive, {"prompt_id": p["id"], "decision": "allow"})[0], 409)
+
+    def test_deny_presses_esc_and_an_agent_holding_the_key_cannot_answer(self):
+        p = self.prompting(kind="permission", tool="Bash", input={"command": "rm -rf build"})
+        self.screens([PERMISSION, "done"])
+        self.assertEqual(self.rig.call("POST", f"/api/sessions/{self.sid}/prompt", {"prompt_id": p["id"], "decision": "deny"})[0], 403)
+        self.assertEqual(self.keys(), [])
+        out = self.rig.user("POST", f"/api/sessions/{self.sid}/prompt", {"prompt_id": p["id"], "decision": "deny"})
+        self.assertEqual(out.get("answer"), "deny", out)
+        self.assertEqual(self.keys(), [["keys", "t9", "esc"]])
+
+    def test_a_prompt_the_desk_already_answered_is_refused_and_cleared(self):
+        p = self.prompting(kind="permission", tool="Bash", input={"command": "rm -rf build"})
+        self.screens(["$ claude is working…"])
+        drive = self.paired("drive")
+        code, out = self.app("POST", f"/sessions/{self.sid}/prompt", drive, {"prompt_id": p["id"], "decision": "allow"})
+        self.assertEqual((code, out.get("state")), (409, "answered-elsewhere"), out)
+        self.assertEqual(self.keys(), [])
+        self.assertIsNone(self.row(drive)["prompt"])
+
+    def test_a_question_box_is_answered_key_by_key_and_leaves_the_inbox(self):
+        qs = [{"question": "Which branch?", "header": "Branch", "multiSelect": False,
+               "options": [{"label": "main", "description": ""}, {"label": "dev", "description": ""}]},
+              {"question": "Which checks?", "header": "Checks", "multiSelect": True,
+               "options": [{"label": "lint"}, {"label": "unit"}, {"label": "e2e"}]}]
+        code, asked = self.rig.call("POST", f"/api/sessions/{self.sid}/asking", {"questions": qs})
+        self.assertEqual(code, 200, asked)
+        drive = self.paired("drive")
+        p = self.row(drive)["prompt"]
+        self.assertEqual((p["kind"], len(p["questions"]), p["questions"][1]["multiSelect"]), ("question", 2, True))
+        self.screens(["Which branch?\n1. main\n2. dev\nEnter to select",
+                      "Which checks?\n1. lint\n2. unit\n3. e2e\nEnter to select",
+                      "Review your answers\n1. Submit answers", "done"])
+        bad = self.app("POST", f"/sessions/{self.sid}/prompt", drive, {"prompt_id": p["id"], "answers": [{"pick": [0]}]})
+        self.assertEqual(bad[0], 400, bad)
+        code, out = self.app("POST", f"/sessions/{self.sid}/prompt", drive,
+                             {"prompt_id": p["id"], "answers": [{"pick": [1]}, {"pick": [0, 2]}]})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.keys(), [["keys", "t9", "2"], ["keys", "t9", "1", "3", "right"], ["keys", "t9", "1"]])
+        self.assertIsNone(self.row(drive)["prompt"])
+        feed = self.rig.user("GET", "/api/feed")["messages"]
+        self.assertTrue(next(m for m in feed if m["id"] == asked["id"])["state"] in ("dismissed", "done"), asked)
+
+    def test_an_agent_in_no_terminal_peerlink_reaches_is_answered_at_the_desk(self):
+        sid = "99999999-2222-3333-4444-555555555555"
+        self.rig.call("POST", "/api/sessions", {"id": sid, "name": "plain", "cwd": self.rig.folder("plain"), "plugin": "rig"})
+        code, out = self.rig.call("POST", f"/api/sessions/{sid}/prompting", {"kind": "permission", "tool": "Bash", "input": {"command": "ls"}})
+        drive = self.paired("drive")
+        code, out = self.app("POST", f"/sessions/{sid}/prompt", drive, {"prompt_id": out["prompt"]["id"], "decision": "allow"})
+        self.assertEqual(code, 409, out)
+        self.assertIn("desk", out["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

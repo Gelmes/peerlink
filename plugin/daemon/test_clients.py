@@ -569,7 +569,7 @@ class OwnerPairingTest(OwnerRig):
         gui = self.register("gui", ["owner"])
         self.assertEqual(rig.call("POST", "/api/inbox", {"kind": "approval", "id": gui["id"], "action": "approve"}, user=True)[0], 202)
         me = self.status(gui["token"], "active")
-        self.assertEqual(me["scopes"], ["read", "converse", "manage", "owner"])
+        self.assertEqual(me["scopes"], ["read", "converse", "manage", "drive", "owner"])
         # An owner app sees pairing requests and answers them; a manage one doesn't (see the test above).
         phone = self.register("phone", ["manage"])
         items = self.app("GET", "/inbox", gui["token"])[1]["items"]
@@ -747,7 +747,7 @@ class GuiOutsideTest(OwnerRig):
         time.sleep(3.5)
         # Run out: what's below owner still works, owner doesn't.
         me = self.app("GET", "/me", token)[1]
-        self.assertEqual((me["scopes"], me["granted"][-1]), (["read", "converse", "manage"], "owner"))
+        self.assertEqual((me["scopes"], me["granted"][-1]), (["read", "converse", "manage", "drive"], "owner"))
         self.assertEqual(self.main("GET", "/api/config", token)[0], 403)
         self.assertEqual(self.main("GET", "/api/inbox", token)[0], 200)
         # A refresh asks on screen; on yes, a new token with owner again, and the old one works a minute more.

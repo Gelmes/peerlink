@@ -6,7 +6,7 @@ const REPLY_HINT = '(Reply with send_message, reply_to the id, only if a reply i
 
 const DAEMON = 'http://127.0.0.1:7899'
 // The daemon this plugin ships; an older one running is replaced.
-const DAEMON_VERSION = '0.9.143'
+const DAEMON_VERSION = '0.9.144'
 // Recent work in this folder (Claude Code's own titles, commits) counts this far back.
 const HISTORY_DAYS = 14
 
@@ -108,6 +108,8 @@ let myName = ''
 let duplicateOf = ''
 // Questions the plugin itself puts on screen (a rule change to confirm): those stay in this terminal only.
 let ownAsk = 0
+// The tool whose permission prompt this session reported open (POST /prompting), so paired apps see it waiting; '' for none.
+let promptTool = ''
 let busy = false
 let cfg: ClientConfig | undefined
 let pending: PeerMessage[] = []
@@ -766,6 +768,18 @@ async function deliverOnce($: EngineInterface) {
     return
   }
   turnGiven.push(...batch.map(m => m.id))
+}
+
+// A tool call's input as a prompt shows it: long strings cut, so a big Write doesn't travel whole.
+function clipInput(input: unknown): Record<string, unknown> {
+  if (!input || typeof input !== 'object') return {}
+  return Object.fromEntries(Object.entries(input as Record<string, unknown>).map(([k, v]) =>
+    [k, typeof v === 'string' && v.length > 6000 ? v.slice(0, 6000) : v]))
+}
+
+function promptClosed($: EngineInterface, tool?: string) {
+  promptTool = ''
+  if (sessionId) void call($, 'POST', `/api/sessions/${sessionId}/prompting`, { clear: true, ...(tool ? { tool } : {}) }).catch(() => undefined)
 }
 
 // The submitted prompt's turn started: its messages reached the session. None after STARTED_WITHIN_MS: put them again.
@@ -2153,12 +2167,40 @@ export const register: Register = (on, options) => {
       return await next(e)
     } finally {
       if (Array.isArray(questions) && sessionId && !duplicateOf) await call($, 'POST', `/api/sessions/${sessionId}/asking`, { questions: null }).catch(() => undefined)
+      if (promptTool === tool) promptClosed($, tool) // denied at its prompt, or done
       activity = 'thinking'
     }
   })
 
+  // A permission prompt in this terminal reaches paired apps as the session's prompt, which one with the drive scope
+  // answers by keys (the daemon's answer_prompt). Only reported: the dialog runs as always, so the desk can answer it.
+  // AskUserQuestion comes through /asking above.
+  on('classic.PermissionRequest', async ($, e, next) => {
+    const tool = String((e as any).tool_name ?? '')
+    if (sessionId && !duplicateOf && tool && tool !== 'AskUserQuestion') {
+      promptTool = tool
+      void call($, 'POST', `/api/sessions/${sessionId}/prompting`, { kind: 'permission', tool, input: clipInput((e as any).tool_input) }).catch(() => undefined)
+    }
+    const out = await next(e)
+    if ((out as any)?.decision && promptTool === tool) promptClosed($, tool) // a settings hook decided it: no dialog
+    return out
+  })
+
+  on('classic.Notification', async ($, e, next) => {
+    if (sessionId && !duplicateOf && (e as any).notification_type === 'permission_prompt')
+      void call($, 'POST', `/api/sessions/${sessionId}/prompting`, { kind: 'permission', source: 'notification', message: String((e as any).message ?? '') }).catch(() => undefined)
+    return next(e)
+  })
+
+  // A tool runs once its prompt was allowed (tool.run comes after the permission check).
+  on('tool.run', async ($, e, next) => {
+    if (promptTool && String((e as any).tool ?? '') === promptTool) promptClosed($, promptTool)
+    return next(e)
+  })
+
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
+    if (e.agentId === undefined && promptTool) promptClosed($)
     if (e.agentId === undefined) {
       busy = false
       turnStarted($, undefined)

@@ -22,7 +22,7 @@ function fakeDaemon(on: any, peerCount = 1, previous: unknown = null, inbox: unk
     const body = e.init?.body ? JSON.parse(e.init.body) : undefined
     posted.push({ path, body, search: new URL(e.url).search })
     const ok = (data: unknown) => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify(data) } })
-    if (path === '/api/health') return ok({ ok: true, version: '0.9.143', code: posted.some(p => p.path === '/api/shutdown') ? 'new' : code })
+    if (path === '/api/health') return ok({ ok: true, version: '0.9.144', code: posted.some(p => p.path === '/api/shutdown') ? 'new' : code })
     if (state.forget && path.endsWith('/heartbeat') && 'busy' in body) {
       state.forget = false
       return { value: { status: 404, ok: false, headers: {}, text: JSON.stringify({ error: 'unknown agent; register again' }) } }
@@ -404,6 +404,33 @@ test("the agent's own question box reaches the daemon, and leaves once answered;
   expect(asks).toEqual([qs, null])
   await $.tool.call({ tool: 'mcp__peerlink__rule', action: 'off', id: 'r1' } as any)
   expect(daemon.posted.filter(p => p.path === '/api/sessions/me-session/asking').length).toBe(2)
+})
+
+test("a permission prompt reaches the daemon for paired apps, and leaves when its tool runs; a Notification for one says so too", async ($, on) => {
+  engine(on)
+  const daemon = fakeDaemon(on)
+  daemon.state.notLead = false
+  on('tool.call', { tool: 'Bash' }, () => ({ result: 'ok' }))
+  on('tool.run', { tool: 'Bash' }, () => ({ result: 'ok' }) as any)
+  on('classic.PermissionRequest', () => ({}))
+  on('classic.Notification', () => ({}))
+  await $.session.start(START)
+  const prompting = () => daemon.posted.filter(p => p.path === '/api/sessions/me-session/prompting').map(p => p.body)
+  await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'rm -rf build', content: 'x'.repeat(7000) } } as any)
+  await settle()
+  expect(prompting()[0]).toMatchObject({ kind: 'permission', tool: 'Bash', input: { command: 'rm -rf build' } })
+  expect((prompting()[0].input.content as string).length).toBe(6000)
+  await $.tool.run({ tool: 'Bash', command: 'rm -rf build' } as any).catch(() => undefined)
+  await settle()
+  expect(prompting()[1]).toEqual({ clear: true, tool: 'Bash' })
+  await $.classic.Notification({ message: 'Claude needs your permission to use Bash', notification_type: 'permission_prompt' } as any)
+  await $.classic.Notification({ message: 'Claude is waiting for your input', notification_type: 'idle_prompt' } as any)
+  await settle()
+  expect(prompting().slice(2)).toEqual([{ kind: 'permission', source: 'notification', message: 'Claude needs your permission to use Bash' }])
+  // AskUserQuestion's box comes through /asking, not as a permission prompt.
+  await $.classic.PermissionRequest({ tool_name: 'AskUserQuestion', tool_input: { questions: [] } } as any)
+  await settle()
+  expect(prompting().length).toBe(3)
 })
 
 test("the rules lead's question counts as dismissed after three minutes: an add waits for approval as before, a change is dropped", async ($, on) => {
@@ -1455,7 +1482,7 @@ test('a session says which plugin and daemon versions it runs', async ($, on) =>
   on('ui.log', (_: any, e: any) => { logged.push(e.text); return { value: undefined } })
   fakeDaemon(on)
   await $.session.start(START)
-  expect(logged.some(l => l.startsWith('peerlink 0.9.143 · daemon 0.9.143 · web'))).toBe(true)
+  expect(logged.some(l => l.startsWith('peerlink 0.9.144 · daemon 0.9.144 · web'))).toBe(true)
 })
 
 test('two sessions in a lead folder both sit with the parent; the space is listed once', async ($, on) => {
@@ -1496,7 +1523,7 @@ test('an agent is known by its project root, not the folder its shell moved to',
   const reg = daemon.posted.find(p => p.path === '/api/sessions')!.body
   expect(reg.cwd).toBe('/Users/x/r/web')
   expect(reg.name).toBe('web')
-  expect(reg.plugin).toBe('0.9.143')
+  expect(reg.plugin).toBe('0.9.144')
 })
 
 test('an agent registers again under the folder it started in, wherever the host has moved its root since', async ($, on) => {
@@ -1682,7 +1709,7 @@ for (const reason of ['prompt_input_exit', 'other'])
     expect(gone[0].search).toBe(`?reason=${reason}`)
   })
 
-for (const [installed, reloads] of [['0.9.144', true], ['0.9.143', false]] as const)
+for (const [installed, reloads] of [['0.9.145', true], ['0.9.144', false]] as const)
   test(`with ${installed} installed, an agent ${reloads ? 'queues a reload of itself' : 'stays as it is'}`, async ($, on) => {
     const { clock } = engine(on, { installed })
     const daemon = fakeDaemon(on)
@@ -1704,7 +1731,7 @@ for (const [installed, reloads] of [['0.9.144', true], ['0.9.143', false]] as co
 
 test('a plugin loaded from a folder you work in reloads when that folder has a newer version, whatever the install record says', async ($, on) => {
   // A directory marketplace or a clone: Claude Code's record keeps the version it first installed.
-  const { clock } = engine(on, { installed: '0.9.55', onDisk: '0.9.143' })
+  const { clock } = engine(on, { installed: '0.9.55', onDisk: '0.9.144' })
   fakeDaemon(on)
   const ran: string[] = []
   on('command.run', { command: 'reload-plugins' }, () => {

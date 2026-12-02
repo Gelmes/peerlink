@@ -553,7 +553,8 @@ TOG.app=async(n,on)=>{const set=async v=>{const r=await PL.put('/api/clients/'+e
   return await set(on)&&!!PL.toast(on?`${n} can act for you again`:`${n} is off: it can no longer act for you`,{undo:()=>set(!on)})};
 // What a paired app may do. Less is immediate; more is yours, and owner is asked once more on this machine's screen.
 const SCOPE_WORDS={read:'Read: see agents, tasks and messages',converse:'Converse: also answer the Inbox and send in your name',
-  manage:'Manage: also approve, and clear, rename, move and schedule agents',owner:'Owner: everything, including pairing apps, channels and the key'};
+  manage:'Manage: also approve, and clear, rename, move and schedule agents',
+  drive:'Drive: also answer agents’ permission prompts and questions in their terminals',owner:'Owner: everything, including pairing apps, channels and the key'};
 ACT.appscope=n=>{const c=(S.apps?.clients||[]).find(x=>x.name===n);if(!c)return;const cur=(c.scopes||[]).slice(-1)[0];
   sheet({title:n,saveLabel:'Save',body:field('Access',`<select name="scope">${Object.keys(SCOPE_WORDS).map(k=>`<option value="${k}"${k===cur?' selected':''}>${esc(SCOPE_WORDS[k])}</option>`).join('')}</select>`,'Each level includes the ones above it. Owner is asked once more on this machine’s screen.'),
     onSave:async f=>{const v=f.elements.scope.value;if(v===cur)return;const r=await PL.put('/api/clients/'+enc(n),{scopes:[v]});if(r.error)return r.error;
@@ -561,7 +562,7 @@ ACT.appscope=n=>{const c=(S.apps?.clients||[]).find(x=>x.name===n);if(!c)return;
 ACT.appdel=async n=>{if(!await ask(`Remove ${n}? Its token stops working; to use it again it pairs again.`,{ok:'Remove'}))return;
   const r=await PL.del('/api/clients/'+enc(n));if(r.error)tell(r.error);else PL.toast(`${n} removed`);await loadApps()};
 // An invite: a one-use link that pairs one app at once. You paste it into the app, which pairs with it.
-const INVITE_SCOPES=['read','converse','manage'];
+const INVITE_SCOPES=['read','converse','manage','drive'];
 ACT.appinvite=()=>sheet({title:'Invite an app',saveLabel:'Make invite',
   body:field('Access',`<select name="scope">${INVITE_SCOPES.map(k=>`<option value="${k}"${k==='manage'?' selected':''}>${esc(SCOPE_WORDS[k])}</option>`).join('')}</select>`,
     'An invite never gives owner: that is asked for in the Inbox, and once more on this machine’s screen.')

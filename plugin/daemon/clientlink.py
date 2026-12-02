@@ -42,8 +42,9 @@ ORIGIN_RE = re.compile(r"^https?://(\[[0-9a-f:]+\]|[a-z0-9]([a-z0-9.-]{0,251}[a-
 #   read      see agents, tasks, messages, the roster
 #   converse  send in your name, answer the Inbox, notes on tasks
 #   manage    run your agents: clear, reload, rename, move, end, schedules, approvals waiting in the Inbox
+#   drive     reach into an agent's terminal: answer its permission prompts and question boxes with keystrokes
 #   owner     widen power or reach outside: pairing, channels, auto-approve, rules, deleting, settings, the key
-SCOPES = ("read", "converse", "manage", "owner")
+SCOPES = ("read", "converse", "manage", "drive", "owner")
 # What an app paired before scopes existed could already do, and what a pairing gets unless it asks for less.
 DEFAULT_SCOPES = ("read", "converse", "manage")
 
@@ -76,6 +77,8 @@ def describe(scopes):
             "converse": "see your agents, tasks and messages, answer your Inbox and send messages in your name",
             "manage": "see your agents, tasks and messages, answer and approve in your name, send messages, and run "
                       "your agents: clear, rename, move and schedule them",
+            "drive": "everything manage can, and answer your agents' permission prompts and question boxes in their "
+                     "terminals, as if at the keyboard",
             "owner": "do everything you do in the web UI, including pairing other apps, chat channels, auto-approve, "
                      "rules, deleting and the key"}[top]
 
@@ -192,13 +195,13 @@ class Clients:
         return [i for i in self.data.get("invites", []) if now - i["created"] < INVITE_TTL_S]
 
     def invite(self, scopes, via):
-        """(code, body): a one-use invite that pairs one app with `scopes` (read, converse or manage; never owner) for
+        """(code, body): a one-use invite that pairs one app with `scopes` (read, converse, manage or drive; never owner) for
         INVITE_TTL_S. The secret is returned once, here; only its hash is kept."""
         want = asked(scopes)
         if want is None:
             return 400, {"error": f"scopes are some of {', '.join(SCOPES)}"}
         if "owner" in want:
-            return 400, {"error": "an invite gives read, converse or manage; owner is granted only in the Inbox, "
+            return 400, {"error": "an invite gives read, converse, manage or drive; owner is granted only in the Inbox, "
                                   "with a yes on this machine's screen"}
         with self.mu:
             live = self._live_invites()
