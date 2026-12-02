@@ -89,11 +89,12 @@ import webpush  # noqa: E402
 import termpty  # noqa: E402
 import websock  # noqa: E402
 import gitdiff  # noqa: E402
+import slashcmds  # noqa: E402
 
 # A fingerprint of the daemon's code: this file and the modules beside it together.
 _h = hashlib.sha256()
 CODE_FILES = ("peerlinkd.py", "chatlink.py", "discordlink.py", "telegramlink.py", "slacklink.py", "teamslink.py", "agentslink.py",
-              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py", "webpush.py", "termpty.py", "websock.py", "gitdiff.py")
+              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py", "webpush.py", "termpty.py", "websock.py", "gitdiff.py", "slashcmds.py")
 for _name in CODE_FILES:
     with open(os.path.join(_here, _name), "rb") as _f:
         _h.update(_f.read())
@@ -4980,7 +4981,7 @@ def running_elsewhere(other, rec):
 
 def client_scope(method, rest, b):
     """The scope a paired app needs for one /api/client/* call, None for a call there is none of."""
-    if method == "GET" and rest == ["terminals"]:
+    if method == "GET" and rest in (["terminals"], ["commands"]):
         return "read"
     if method == "POST" and len(rest) == 4 and rest[0] in ("sessions", "terminals") and rest[2:] == ["term", "ticket"]:
         return "read"  # drive mode needs drive, checked where it's handled
@@ -4992,7 +4993,7 @@ def client_scope(method, rest, b):
         return "read" if rest in (["inbox"], ["messages"], ["peers"], ["roster"], ["spaces"], ["tasks"], ["snapshot"], ["stream"],
                                   ["agents", "folders"], ["sessions"]) \
             or (len(rest) == 2 and rest[0] == "tasks") \
-            or (len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("transcript", "diff")) else None
+            or (len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("transcript", "diff", "commands")) else None
     if method != "POST":
         return None
     if rest == ["inbox"]:
@@ -7139,6 +7140,18 @@ def session_diff(x, q):
     except gitdiff.GitError as err:
         return err.status, {"error": str(err), "state": "no-repo" if "git repo" in str(err) else "error"}
     return 200, {"id": session_row_id(sid), **out}
+
+
+def app_commands(x):
+    """{recent, available} for a paired app's slash-command picker (slashcmds.py), for agent x's folder when given."""
+    cwd = ""
+    if x:
+        sid = live_sid(x)
+        with lock:
+            cwd = (sessions.get(sid) or {}).get("cwd", "") if sid else ""
+        if not cwd:
+            return 409, {"error": "that agent isn't running", "state": "gone"}
+    return 200, slashcmds.commands_for(cwd)
 
 
 def user_answered(asked, answer, who):
@@ -11038,6 +11051,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(*session_transcript(rest[1], q.get("after", [""])[0], int_arg(q, "limit", 200), client=name))
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "diff" and method == "GET":
             return self.reply(*session_diff(rest[1], q))
+        if rest == ["commands"] and method == "GET":
+            return self.reply(*app_commands(q.get("session", [""])[0]))
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "commands" and method == "GET":
+            return self.reply(*app_commands(rest[1]))
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompt" and method == "POST":
             return wrote(answer_prompt(rest[1], b, f"the app {name}"), f"session {rest[1]} prompt {b.get('prompt_id', '')} {b.get('decision', 'answers')}")
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "type" and method == "POST":
