@@ -584,7 +584,7 @@ function inviteSheet(r){const link=b=>`${b}/pair?invite=${enc(r.invite)}&host=${
 ACT.invcopy=()=>{const t=document.querySelector('[data-invlink]')?.textContent||'';
   navigator.clipboard?.writeText(t).then(()=>PL.toast('Invite link copied'),()=>PL.toast("Couldn't copy: the browser said no",{kind:'bad'}))};
 ACT.invdel=async id=>{const r=await PL.del('/api/clients/invites/'+enc(id));if(r.error)tell(r.error);else PL.toast(`Invite ${id} revoked`);await loadApps()};
-ACT.https=async()=>{if(!await ask('Set up HTTPS with Tailscale? peerlink gets a second listener on this machine only, and Tailscale serve makes it reachable from your tailnet over HTTPS. Apps there still need an invite.',{ok:'Set up'}))return;
+ACT.https=async()=>{if(!await ask('Set up HTTPS with Tailscale? peerlink gets a second listener on this machine only, and Tailscale serve makes it reachable from your tailnet over HTTPS (on the next port when other machines already connect over http, so they keep working). Apps there still need an invite.',{ok:'Set up'}))return;
   const r=await post('/api/clients/https');if(r.error)return tell(r.error);PL.toast('HTTPS: '+r.url);await loadApps();PL.sheet.close()};
 ACT.listenall=async()=>{if(!await ask('Let other machines connect? The listen host becomes 0.0.0.0 and the daemon restarts. Agents reconnect by themselves. Other machines still need an invite or the shared token.',{ok:'Let them connect'}))return;
   const r=await PL.put('/api/config',{listen_host:'0.0.0.0'});if(r.error)return tell(r.error);PL.setCfg(r);

@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.144"
+VERSION = "0.9.145"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -614,9 +614,16 @@ def tailscale_dns_name():
         return ""
 
 
+def https_port():
+    """The port Tailscale serve takes for HTTPS: peerlink's own while the daemon listens on this machine only, else the
+    one after it. Serve binds its port on the tailnet address, so on peerlink's port it would take that address from a
+    daemon listening on every address, and each http client there would get "HTTP request to an HTTPS server"."""
+    return PORT + 1 if listening_beyond_loopback() else PORT
+
+
 def setup_https():
-    """Set up HTTPS with Tailscale: the proxy listener on 127.0.0.1, and `tailscale serve` from https://<name>.ts.net:<port>
-    to it. The daemon itself keeps listening on 127.0.0.1 only. (code, body)."""
+    """Set up HTTPS with Tailscale: the proxy listener on 127.0.0.1, and `tailscale serve` from
+    https://<name>.ts.net:<https_port()> to it. A serve set up earlier on another port is turned off. (code, body)."""
     exe = tailscale_exe()
     if not exe:
         return 409, {"error": "Tailscale isn't installed on this machine"}
@@ -631,13 +638,21 @@ def setup_https():
     ok, why = start_proxy()
     if not ok:
         return 409, {"error": why or "the proxy listener didn't start"}
+    serve = https_port()
+    old = re.search(r":(\d+)$", config.get("serve_https_url") or "")
+    if old and int(old.group(1)) != serve:
+        # Set up before peerlink listened on every address (0.9.143 always took peerlink's own port): give it back.
+        try:
+            subprocess.run([exe, "serve", f"--https={old.group(1)}", "off"], capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as err:
+            log("tailscale serve off on", old.group(1), "failed:", err)
     try:
-        r = subprocess.run([exe, "serve", "--bg", f"--https={PORT}", f"http://127.0.0.1:{port}"], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([exe, "serve", "--bg", f"--https={serve}", f"http://127.0.0.1:{port}"], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as err:
         return 502, {"error": f"tailscale serve didn't run: {err}"}
     if r.returncode != 0:
         return 502, {"error": "tailscale serve failed: " + ((r.stderr or r.stdout).strip()[:400] or f"exit {r.returncode}")}
-    url = f"https://{name}:{PORT}"
+    url = f"https://{name}:{serve}"
     with lock:
         config["serve_https_url"] = url
         save_config()

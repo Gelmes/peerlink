@@ -4,7 +4,9 @@ Run: python3 -m unittest discover -s plugin/daemon -p test_proxy.py"""
 import http.client
 import json
 import os
+import stat
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -82,6 +84,62 @@ class ProxyTest(unittest.TestCase):
         code, page, _ = self.via("GET", f"/pair?invite={inv}&host=pc")
         self.assertEqual(code, 200)
         self.assertIn("https://pc.tail1234.ts.net:7899/pair?invite=", page)
+
+
+FAKE_TAILSCALE = r"""
+import json, os, sys
+args = sys.argv[1:]
+if args[:2] == ["status", "--json"]:
+    print(json.dumps({"Self": {"DNSName": "pc.tail1234.ts.net."}}))
+    sys.exit(0)
+with open(os.path.join(os.environ["FAKE_TS_DIR"], "calls.jsonl"), "a") as f:
+    f.write(json.dumps(args) + "\n")
+"""
+
+
+class HttpsSetupTest(unittest.TestCase):
+    """Set up HTTPS (POST /api/clients/https) through a fake tailscale that logs its calls."""
+
+    def start(self, config):
+        self.ts = tempfile.mkdtemp(prefix="peerlink-fake-ts-")
+        script = os.path.join(self.ts, "fake_tailscale.py")
+        with open(script, "w") as f:
+            f.write(FAKE_TAILSCALE)
+        if os.name == "nt":
+            with open(os.path.join(self.ts, "tailscale.cmd"), "w") as f:
+                f.write(f'@"{sys.executable}" "{script}" %*\n')
+        else:
+            exe = os.path.join(self.ts, "tailscale")
+            with open(exe, "w") as f:
+                f.write(f"#!{sys.executable}\n" + FAKE_TAILSCALE)
+            os.chmod(exe, os.stat(exe).st_mode | stat.S_IEXEC)
+        self.rig = Rig(config={"proxy_port": free_port(), **config},
+                       env={"PATH": self.ts + os.pathsep + os.environ.get("PATH", ""), "FAKE_TS_DIR": self.ts})
+        self.rig.__enter__()
+        self.addCleanup(self.rig.__exit__, None, None, None)
+
+    def calls(self):
+        path = os.path.join(self.ts, "calls.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(x) for x in f if x.strip()]
+
+    def test_listening_on_this_machine_only_https_takes_peerlinks_own_port_and_an_older_serve_is_turned_off(self):
+        self.start({"serve_https_url": "https://pc.tail1234.ts.net:1234"})
+        out = self.rig.user("POST", "/api/clients/https")
+        port = self.rig.port
+        self.assertEqual(out["url"], f"https://pc.tail1234.ts.net:{port}")
+        self.assertEqual(self.calls(), [["serve", "--https=1234", "off"],
+                                        ["serve", "--bg", f"--https={port}", f"http://127.0.0.1:{out['proxy_port']}"]])
+
+    @unittest.skipIf(os.name == "nt", "a daemon on 0.0.0.0 asks Windows Firewall on screen")
+    def test_listening_on_every_address_https_takes_the_next_port_so_http_clients_keep_working(self):
+        self.start({"listen_host": "0.0.0.0"})
+        out = self.rig.user("POST", "/api/clients/https")
+        port = self.rig.port + 1
+        self.assertEqual(out["url"], f"https://pc.tail1234.ts.net:{port}")
+        self.assertEqual(self.calls(), [["serve", "--bg", f"--https={port}", f"http://127.0.0.1:{out['proxy_port']}"]])
 
 
 if __name__ == "__main__":
