@@ -200,6 +200,43 @@ class SessionsTest(unittest.TestCase):
         code, out = self.app("POST", f"/sessions/{sid}/prompt", drive, {"prompt_id": out["prompt"]["id"], "decision": "allow"})
         self.assertEqual(code, 409, out)
         self.assertIn("desk", out["error"])
+        code, out = self.app("POST", f"/sessions/{sid}/type", drive, {"text": "hello"})
+        self.assertEqual((code, out.get("state")), (409, "no-terminal"), out)
+
+    def test_an_app_with_drive_types_a_message_at_the_prompt_as_the_user(self):
+        manage = self.paired("manage")
+        self.assertEqual(self.app("POST", f"/sessions/{self.sid}/type", manage, {"text": "hi"})[0], 403)
+        self.assertEqual(self.rig.call("POST", f"/api/sessions/{self.sid}/type", {"text": "hi"})[0], 403)
+        drive = self.paired("drive")
+        aid = self.row(drive)["id"]
+        self.assertEqual(self.app("POST", f"/sessions/{aid}/type", drive, {"text": "  \r\n "})[0], 400)
+        # (Windows' fake hc is a .cmd file, and cmd cuts an argument at a newline: the real hc.exe gets it whole.)
+        sent, typed = ("/review the diff then push\x07 ", "/review the diff then push") if os.name == "nt" \
+            else ("/review the diff\r\nthen push\x07 ", "/review the diff\nthen push")
+        code, out = self.app("POST", f"/sessions/{aid}/type", drive, {"text": sent})
+        self.assertEqual(code, 200, out)
+        self.assertEqual((out["id"], out["chars"]), (aid, len(typed)))
+        # A plain send, not --force: hc refuses it while a dialog is up rather than answer the dialog.
+        self.assertEqual(self.keys(), [["send", "t9", typed]])
+        # While a prompt waits, typing is refused with the prompt to answer.
+        p = self.prompting(kind="permission", tool="Bash", input={"command": "make"})
+        code, out = self.app("POST", f"/sessions/{aid}/type", drive, {"text": "hello"})
+        self.assertEqual((code, out["state"], out["prompt"]["id"]), (409, "prompt", p["id"]), out)
+        self.assertEqual(len(self.keys()), 1)
+        # A stopped agent: 409 gone.
+        self.rig.call("DELETE", f"/api/sessions/{self.sid}")
+        code, out = self.app("POST", f"/sessions/{aid}/type", drive, {"text": "hello"})
+        self.assertEqual((code, out.get("state")), (409, "gone"), out)
+
+    def test_keys_presses_named_keys_and_refuses_others(self):
+        drive = self.paired("drive")
+        self.assertEqual(self.app("POST", f"/sessions/{self.sid}/keys", drive, {"keys": ["rm -rf"]})[0], 400)
+        self.assertEqual(self.app("POST", f"/sessions/{self.sid}/keys", drive, {"keys": []})[0], 400)
+        code, out = self.app("POST", f"/sessions/{self.sid}/keys", drive, {"keys": ["Escape"]})
+        self.assertEqual((code, out["keys"]), (200, ["esc"]), out)
+        code, out = self.app("POST", f"/sessions/{self.sid}/keys", drive, {"keys": ["shift+tab", "ctrl+c", "2"]})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.keys(), [["keys", "t9", "esc"], ["keys", "t9", "shift+tab", "ctrl+c", "2"]])
 
 
 if __name__ == "__main__":

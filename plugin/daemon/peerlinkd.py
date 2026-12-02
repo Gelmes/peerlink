@@ -49,7 +49,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.145"
+VERSION = "0.9.146"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -4982,7 +4982,7 @@ def client_scope(method, rest, b):
     if rest == ["agents", "start"] or (len(rest) == 3 and rest[0] == "agents" and rest[2] in ("config", "space", "clear")) \
             or (len(rest) == 3 and rest[0] == "spaces" and rest[2] == "lead"):
         return "manage"
-    if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompt":
+    if len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("prompt", "type", "keys"):
         return "drive"
     return None
 
@@ -5020,7 +5020,7 @@ def app_scope(method, rest, b):
             or (len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("clear", "terminate", "config")) \
             or (len(rest) == 3 and rest[0] == "spaces" and rest[2] == "lead"):
         return "manage"
-    if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompt":
+    if len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("prompt", "type", "keys"):
         return "drive"
     return None
 
@@ -6320,7 +6320,12 @@ def tmux_bin():
 
 
 TMUX_KEYS = {"esc": "Escape", "enter": "Enter", "right": "Right", "left": "Left", "up": "Up", "down": "Down",
-             "space": "Space", "tab": "Tab", "backspace": "BSpace"}
+             "space": "Space", "tab": "Tab", "backspace": "BSpace", "shift+tab": "BTab", "home": "Home", "end": "End",
+             "pageup": "PPage", "pagedown": "NPage", "delete": "DC"}
+# The keys an app may press (POST .../keys): named keys, ctrl+letter, and one digit or letter at a time.
+KEY_ALIASES = {"escape": "esc", "return": "enter", "arrowup": "up", "arrowdown": "down", "arrowleft": "left",
+               "arrowright": "right", "del": "delete", "btab": "shift+tab"}
+APP_KEY = re.compile(r"^(?:enter|esc|tab|shift\+tab|up|down|left|right|space|backspace|delete|home|end|pageup|pagedown|ctrl\+[a-z]|[0-9a-z])$")
 
 
 class TermBackend:
@@ -6352,7 +6357,23 @@ class TermBackend:
     def keys(self, *names):
         if self.kind == "hc":
             return self._run([self.exe, "keys", self.target, *names])
-        return self._run([self.exe, "send-keys", "-t", self.target, *[TMUX_KEYS.get(k, k) for k in names]])
+        return self._run([self.exe, "send-keys", "-t", self.target,
+                          *[TMUX_KEYS.get(k) or (f"C-{k[5:]}" if k.startswith("ctrl+") else k) for k in names]])
+
+    def paste(self, text):
+        """A message at the prompt, pasted and sent with Enter as if typed. hc refuses while a dialog is up."""
+        if self.kind == "hc":
+            try:
+                return self._run([self.exe, "send", self.target, text], timeout=15)
+            except OSError as err:
+                if str(err) == "hc timed out":
+                    return ""  # it waits for a draft someone is typing at the desk; the text goes once that's done
+                raise
+        # Bracketed paste, so newlines stay in the message instead of sending each line.
+        self._run([self.exe, "set-buffer", "-b", "peerlink", "--", text])
+        self._run([self.exe, "paste-buffer", "-p", "-d", "-b", "peerlink", "-t", self.target])
+        time.sleep(0.1)
+        return self._run([self.exe, "send-keys", "-t", self.target, "Enter"])
 
     def type(self, text):
         if self.kind == "hc":
@@ -6501,6 +6522,82 @@ def answer_prompt(x, b, who):
             rec.pop("prompt", None)
     log("agent", name, "prompt", p["id"], out, "by", who)
     return 200, {"ok": True, "prompt": p["id"], "answer": out}
+
+
+def session_terminal(x):
+    """(sid, rec, TermBackend, None) for an agent a paired app types into, or (.., (409, body)) with why it can't."""
+    sid = live_sid(x)
+    with lock:
+        rec = sessions.get(sid) if sid else None
+        if rec is None:
+            return sid, None, None, (409, {"error": "that agent isn't running", "state": "gone"})
+        term, why = term_backend(rec.get("terminal") or "")
+        if term is None:
+            return sid, rec, None, (409, {"error": why, "state": "no-terminal"})
+        return sid, rec, term, None
+
+
+def session_row_id(sid):
+    with lock:
+        rec = sessions.get(sid) or {}
+        return rec.get("agent") or agent_of.get(sid) or sid
+
+
+def type_into(x, b, who):
+    """{text}: typed at an agent's prompt and sent, as you at its keyboard. It isn't a peerlink message: the agent
+    sees your own prompt, so slash commands and !commands work. Refused (409) while a prompt or question waits in
+    its terminal: answer that first (POST .../prompt). (code, body)."""
+    text = b.get("text")
+    if not isinstance(text, str):
+        return 400, {"error": "text: what to type"}
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text.replace("\r\n", "\n").replace("\r", "\n")).strip()
+    if not text:
+        return 400, {"error": "text: what to type"}
+    if len(text) > 20000:
+        return 400, {"error": "text: at most 20000 characters"}
+    sid, rec, term, refused = session_terminal(x)
+    if refused:
+        return refused
+    with lock:
+        p = rec.get("prompt")
+        name = display_name(rec)
+    if p:
+        return 409, {"error": "a prompt is waiting in its terminal: answer it first", "state": "prompt", "prompt": public_prompt(p)}
+    try:
+        term.paste(text)
+    except OSError as err:
+        log("agent", name, "typing by", who, "failed", err)
+        return 502, {"error": "couldn't type into its terminal", "detail": str(err)[:200]}
+    log("agent", name, "typed into by", who, f"({len(text)} chars)")
+    return 200, {"ok": True, "id": session_row_id(sid), "chars": len(text)}
+
+
+def press_keys(x, b, who):
+    """{keys: ["esc"]}: keys pressed in an agent's terminal, as at its keyboard (esc stops a turn). Up to 16, each
+    a name (enter, esc, tab, shift+tab, arrows, space, backspace, delete, home, end, pageup, pagedown), ctrl+letter,
+    or one digit or letter. (code, body)."""
+    keys = b.get("keys")
+    if isinstance(keys, str):
+        keys = [keys]
+    if not isinstance(keys, list) or not 0 < len(keys) <= 16 or not all(isinstance(k, str) for k in keys):
+        return 400, {"error": "keys: a list of up to 16 key names"}
+    keys = [KEY_ALIASES.get(k.strip().lower(), k.strip().lower()) for k in keys]
+    bad = [k for k in keys if not APP_KEY.match(k)]
+    if bad:
+        return 400, {"error": f"unknown key {bad[0]!r}: enter, esc, tab, shift+tab, up, down, left, right, space, backspace, "
+                              "delete, home, end, pageup, pagedown, ctrl+<letter>, or one digit or letter"}
+    sid, rec, term, refused = session_terminal(x)
+    if refused:
+        return refused
+    with lock:
+        name = display_name(rec)
+    try:
+        term.keys(*keys)
+    except OSError as err:
+        log("agent", name, "keys by", who, "failed", err)
+        return 502, {"error": "couldn't press keys in its terminal", "detail": str(err)[:200]}
+    log("agent", name, "keys", " ".join(keys), "by", who)
+    return 200, {"ok": True, "id": session_row_id(sid), "keys": keys}
 
 
 def user_answered(asked, answer, who):
@@ -10356,6 +10453,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, sessions_view())
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "prompt" and method == "POST":
             return wrote(answer_prompt(rest[1], b, f"the app {name}"), f"session {rest[1]} prompt {b.get('prompt_id', '')} {b.get('decision', 'answers')}")
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "type" and method == "POST":
+            return wrote(type_into(rest[1], b, f"the app {name}"), f"session {rest[1]} typed")
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "keys" and method == "POST":
+            return wrote(press_keys(rest[1], b, f"the app {name}"), f"session {rest[1]} keys")
         if rest == ["spaces"] and method == "GET":
             return self.reply(200, spaces_view())
         # Editing an agent as the web UI's Agents page does: rename, role, mute, space, lead, clear. <id> is its
@@ -10941,6 +11042,10 @@ class Handler(BaseHTTPRequestHandler):
             if not has("drive"):
                 return self.reply(403, {"error": "answering an agent's prompt takes the drive scope"})
             return self.reply(*answer_prompt(rest[1], self.body(), app or "you"))
+        if len(rest) == 3 and rest[0] == "sessions" and rest[2] in ("type", "keys") and method == "POST":
+            if not has("drive"):
+                return self.reply(403, {"error": "typing into an agent's terminal takes the drive scope"})
+            return self.reply(*(type_into if rest[2] == "type" else press_keys)(rest[1], self.body(), app or "you"))
 
         if len(rest) == 3 and rest[0] == "sessions" and rest[2] == "heartbeat" and method == "POST":
             sid = rest[1]
