@@ -13293,6 +13293,9 @@ code{font-family:ui-monospace,Menlo,monospace;font-size:13px;border:1px solid va
 if __name__ == "__main__":
     # Windows reads and writes files in its own code page unless told otherwise, and an emoji in a message breaks that.
     if os.name == "nt" and not sys.flags.utf8_mode:
+        # The copy keeps this process's console: run windowless it has none, and what it prints (a command's answer,
+        # the fingerprint the plugin asks for) is lost.
+        subprocess.Popen.__init__ = _popen_init
         sys.exit(subprocess.call([sys.executable, "-X", "utf8", *sys.argv]))
     argv = sys.argv[1:]
     name = ALIASES.get(argv[0], argv[0]) if argv else "help"

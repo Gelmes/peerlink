@@ -29,6 +29,11 @@ class NoWindowTest(unittest.TestCase):
         for flag in (subprocess.DETACHED_PROCESS, subprocess.CREATE_NEW_CONSOLE):
             self.assertEqual(self.flags_for(creationflags=flag), flag)
 
+    def test_a_command_still_prints_its_answer(self):
+        # The command line runs itself again in UTF-8 mode: that copy keeps the console, so what it prints arrives.
+        out = subprocess.run([sys.executable, os.path.join(HERE, "peerlinkd.py"), "fingerprint"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.stdout.strip(), peerlinkd.CODE)
+
 
 if __name__ == "__main__":
     unittest.main()
