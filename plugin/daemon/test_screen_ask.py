@@ -100,5 +100,55 @@ class ScreenAskTest(unittest.TestCase):
         self.assertIsNone(self.app("GET", "/push/key", manager)[1]["publicKey"])
 
 
+class StartAskTest(unittest.TestCase):
+    """An app's own start of an agent is the one ask an app may answer: one with manage allows it from its Inbox, as
+    it approves an agent's request to start one."""
+    app = test_clients.ClientTest.app
+
+    def setUp(self):
+        self.rig = Rig(env={"PEERLINK_TEST_ANSWER": "web"})
+        self.rig.__enter__()
+        self.addCleanup(self.rig.__exit__, None, None, None)
+
+    def paired(self, name, scopes):
+        inv = self.rig.user("POST", "/api/clients/invites", {"scopes": scopes})
+        code, out = self.app("POST", "/register", body={"name": name, "invite": inv["invite"], "scopes": scopes})
+        self.assertEqual(code, 200, out)
+        return out["token"]
+
+    def start_in_background(self, token, folder):
+        got = {}
+        th = threading.Thread(target=lambda: got.update(r=self.app("POST", "/agents/start", token, {"dir": folder})), daemon=True)
+        th.start()
+        end = time.time() + 10
+        while time.time() < end:
+            items = [i for i in self.app("GET", "/inbox", token)[1]["items"] if i.get("step_up")]
+            if items:
+                return th, got, items[0]
+            time.sleep(0.2)
+        self.fail("the ask never reached the app's Inbox")
+
+    def test_an_app_with_manage_allows_its_own_start_from_its_inbox(self):
+        phone, reader = self.paired("phone", ["manage"]), self.paired("reader", ["converse"])
+        th, got, item = self.start_in_background(phone, self.rig.folder("lab"))
+        self.assertTrue(item.get("app_ok"), item)
+        self.assertIn("asks to start a Claude Code agent", item["text"])
+        # Not an app below manage, and not an agent holding the key.
+        self.assertEqual(self.app("POST", "/inbox", reader, {"kind": "approval", "id": item["id"], "action": "approve"})[0], 403)
+        self.assertEqual(self.rig.call("POST", "/api/inbox", {"kind": "approval", "id": item["id"], "action": "approve"})[0], 403)
+        code, out = self.app("POST", "/inbox", phone, {"kind": "approval", "id": item["id"], "action": "approve"})
+        self.assertEqual((code, out.get("answer")), (200, "allowed"), out)
+        th.join(10)
+        self.assertEqual((got["r"][0], got["r"][1].get("status")), (200, "started"), got)
+
+    def test_denied_in_the_app_nothing_starts(self):
+        phone = self.paired("phone", ["manage"])
+        th, got, item = self.start_in_background(phone, self.rig.folder("lab"))
+        self.app("POST", "/inbox", phone, {"kind": "approval", "id": item["id"], "action": "deny"})
+        th.join(10)
+        self.assertEqual((got["r"][0], got["r"][1].get("step_up")), (403, True), got)
+        self.assertIn("denied in the app phone", got["r"][1]["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

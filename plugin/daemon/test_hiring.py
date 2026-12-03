@@ -18,6 +18,9 @@ import peerlinkd  # noqa: E402
 d = peerlinkd
 
 
+SCREEN = ' Accessing workspace:\n\n /x/app\n\n Security guide\n\n > No, exit\n   Yes, I trust this folder\n\n Enter to confirm'
+
+
 class HiringTest(unittest.TestCase):
     """lead hires workers into folders under /tmp; other is an agent that hired nobody."""
 
@@ -104,6 +107,86 @@ class HiringTest(unittest.TestCase):
         d.spawns[other]["updated"] -= d.SPAWN_LATE_S + 5
         d.reap()
         self.assertFalse([t for t in self.told("lead") if f"({other})" in t])
+
+    def blocked_spawn(self):
+        """A spawn started in an hc terminal whose agent hasn't joined, old enough to be looked at."""
+        p = unittest.mock.patch.object(d, "messages", [])  # the Inbox is read here: no other test's messages in it
+        p.start()
+        self.addCleanup(p.stop)
+        sp = self.hire()
+        d.spawns[sp].update(hc="t9", updated=time.time() - d.SPAWN_LOOK_S - 2)
+        return sp
+
+    def test_a_started_agent_stopped_at_the_trust_question_is_reported_at_once_and_you_answer_it_from_the_inbox(self):
+        sp = self.blocked_spawn()
+        term = {"state": "live", "status": {"state": "blocked", "kind": "permission", "msg": "trust this folder"}}
+        pressed = []
+
+        def run(argv, **kw):
+            pressed.append(argv[1:])
+            return unittest.mock.Mock(returncode=0, stdout="", stderr="")
+        with unittest.mock.patch.object(d, "hc_terminal", lambda a: term), unittest.mock.patch.object(d, "find_hc", lambda: "/bin/hc"), \
+                unittest.mock.patch.object(d, "hc_screen", lambda a: SCREEN), unittest.mock.patch.object(d.subprocess, "run", run):
+            d.reap()
+            d.reap()
+            told = [t for t in self.told("lead") if "trust this folder" in t]
+            self.assertEqual(len(told), 1, told)
+            self.assertIn("hc attach t9", told[0])
+            item = next(i for i in d.inbox_items() if i["id"] == sp)
+            self.assertTrue(item["trust"])
+            self.assertIn("Trust ", item["title"])
+            # The vague "hasn't joined" notice is not sent on top of it.
+            d.spawns[sp]["blocked"]["at"] = d.spawns[sp]["updated"] = time.time() - d.SPAWN_LATE_S - 5
+            d.reap()
+            self.assertFalse([t for t in self.told("lead") if "hasn't joined" in t])
+            # An app you paired approves it as it approves a request: yes is pressed in the terminal.
+            code, out = d.inbox_act({"kind": "approval", "id": sp, "action": "approve"}, client="phone")
+            self.assertEqual(code, 200, out)
+            self.assertEqual(pressed, [["keys", "t9", "down", "enter"]])
+            self.assertFalse([i for i in d.inbox_items() if i["id"] == sp])
+            self.assertEqual(d.spawns[sp]["status"], "started")
+            self.assertEqual(d.decide_spawn(sp, True, "the web UI")[0], 409)  # answered: nothing more to decide
+
+    def test_denying_the_trust_question_ends_that_agent(self):
+        sp = self.blocked_spawn()
+        term = {"state": "live", "status": {"state": "blocked", "kind": "permission", "msg": "trust this folder"}}
+        ran = []
+        run = lambda argv, **kw: ran.append(argv[1:]) or unittest.mock.Mock(returncode=0, stdout="", stderr="")
+        with unittest.mock.patch.object(d, "hc_terminal", lambda a: term), unittest.mock.patch.object(d, "find_hc", lambda: "/bin/hc"), \
+                unittest.mock.patch.object(d.subprocess, "run", run):
+            d.reap()
+            self.assertEqual(d.decide_spawn(sp, False, "the web UI")[0], 200)
+        self.assertEqual(ran, [["kill", "t9"]])
+        self.assertEqual(d.spawns[sp]["status"], "failed")
+        self.assertTrue([t for t in self.told("lead") if "didn't trust" in t])
+
+    def test_another_prompt_is_reported_with_what_it_says_and_a_working_terminal_is_left_alone(self):
+        sp = self.blocked_spawn()
+        with unittest.mock.patch.object(d, "hc_terminal", lambda a: {"state": "live", "status": {"state": "working"}}):
+            d.reap()
+        self.assertNotIn("blocked", d.spawns[sp])
+        with unittest.mock.patch.object(d, "hc_terminal", lambda a: {"state": "live", "status": {"state": "blocked", "msg": "log in"}}):
+            d.reap()
+        self.assertEqual(len([t for t in self.told("lead") if '"log in"' in t]), 1)
+        self.assertFalse([i for i in d.inbox_items() if i["id"] == sp])
+
+    def test_the_keys_for_yes_are_read_off_the_screen(self):
+        self.assertEqual(d.trust_keys(SCREEN), ["down", "enter"])
+        self.assertEqual(d.trust_keys(SCREEN.replace(" > No, exit", "   No, exit").replace("   Yes, I trust", " > Yes, I trust")), ["enter"])
+        self.assertIsNone(d.trust_keys("Welcome back"))
+        self.assertIsNone(d.trust_keys(SCREEN.replace(" > No", "   No")))  # no marked choice: not guessed
+
+    def test_a_repo_of_its_own_is_marked_trusted_even_under_a_trusted_folder(self):
+        home = tempfile.mkdtemp()
+        conf, repo = os.path.join(home, ".claude.json"), os.path.join(home, "Repos", "app")
+        os.makedirs(os.path.join(repo, ".git"))
+        with open(conf, "w") as f:
+            json.dump({"projects": {os.path.join(home, "Repos"): {"hasTrustDialogAccepted": True}}}, f)
+        with unittest.mock.patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}):
+            self.assertTrue(d.claude_trusts(repo))
+            self.assertFalse(d.claude_trusts(repo, itself=True))
+            self.real_trust(repo)
+            self.assertTrue(d.claude_trusts(repo, itself=True))
 
     def test_the_space_lead_hears_of_a_hire_someone_else_asked_for_that_never_joins(self):
         d.config["auto_approve_folders"] = ["/x/lead", "/x/other"]

@@ -3940,6 +3940,13 @@ def inbox_items():
         out += [{"kind": "approval", "id": x["id"], "who": x["requester"].get("name", ""), "since": x["created"],
                  "title": f"Start an agent in {tilde_path(x['dir'])}", "text": f"{x['purpose']}\n\nSpace: {x['space']}\nFirst prompt: {x['prompt']}"}
                 for x in spawns.values() if x["status"] == "pending"]
+        out += [{"kind": "approval", "id": x["id"], "who": x["requester"].get("name", ""), "since": x["blocked"]["at"], "trust": True,
+                 "title": f"Trust {tilde_path(x['dir'])} so its agent can start",
+                 "text": f"The agent started there ({x['id']}) is stopped at Claude Code's question \"{x['blocked']['msg']}\" "
+                         f"in its terminal (hc attach {x['hc']}). The folder has Claude Code settings, hooks or MCP servers "
+                         f"of its own, which run once it is trusted, so peerlink left the answer to you.\n\nApproving it "
+                         f"answers \"Yes, I trust this folder\" there and the agent goes on. Denying it ends that agent."}
+                for x in spawns.values() if trust_waiting(x)]
         out += [{"kind": "approval", "id": c["id"], "who": c["requester"].get("name", ""), "since": c["created"],
                  "title": f"Schedule for {tilde_path(c['folder'])}: {when_text(c)}",
                  "text": f"{c['prompt']}\n\nApproving it: {start_note(c)}."
@@ -4026,7 +4033,12 @@ def inbox_act(body, discord_from=None, via=None, client=None, confirmed=False):
                               scopes=body.get("scopes"), confirmed=confirmed)
     if kind == "approval" and re.match(r"^su\d+$", str(iid)):
         # An ask that gates an app's riskiest calls: answered on this machine's screen or in your browser, never by an
-        # app (it could allow its own call) or a chat channel.
+        # app (it could allow its own call) or a chat channel. One ask is an app's to answer too: an app's own start
+        # of an agent, which an app with manage may allow as it approves an agent's request to start one.
+        with lock:
+            app_ok = bool((screen_asks.get(iid) or {}).get("app_ok"))
+        if client and app_ok and not discord_from and not via and "manage" in paired[0].scopes_named(client):
+            return answer_ask(iid, action, f"the app {client}")
         if client or discord_from or via:
             return 403, {"error": "that is answered on this machine's screen or in the peerlink web UI"}
         return answer_ask(iid, action)
@@ -4148,7 +4160,7 @@ def fyi_items():
 
 def client_inbox(owner=False):
     """The Inbox as a paired app sees it: pairing requests only for an owner app, the others answer none."""
-    return [i for i in inbox_items() if (owner or not i.get("pairing")) and not i.get("step_up")]
+    return [i for i in inbox_items() if (owner or not i.get("pairing")) and (not i.get("step_up") or i.get("app_ok"))]
 
 
 def mark_message(mid, what):
@@ -6949,11 +6961,12 @@ def push_wanted():
         sid = senders.get(i["id"]) or requesters.get(i["id"]) or ""
         with lock:
             aid = agent_of.get(sid) or ((sessions.get(sid) or {}).get("agent")) or ""
-        what = "needs your Allow (answer it in the peerlink web UI or on that machine)" if i.get("step_up") else \
+        what = "needs your Allow (answer it in the app, the peerlink web UI or on that machine)" if i.get("app_ok") else \
+            "needs your Allow (answer it in the peerlink web UI or on that machine)" if i.get("step_up") else \
             {"task": "has a task for you", "question": "asks", "approval": "needs your approval"}[i["kind"]]
         out[f"pl-{i['id']}"] = {"type": "alert" if i["kind"] == "task" else "approval",
                                 "title": f"[{HOSTNAME}] {i.get('who') or 'peerlink'} {what}", "body": _clip(i.get("title"), 300),
-                                "tag": f"pl-{i['id']}", "data": {"agent": aid, "msg": i["id"], "kind": "step_up" if i.get("step_up") else i["kind"], "host": HOSTNAME}}
+                                "tag": f"pl-{i['id']}", "data": {"agent": aid, "msg": i["id"], "kind": "step_up" if i.get("step_up") and not i.get("app_ok") else i["kind"], "host": HOSTNAME}}
     return out
 
 
@@ -7704,6 +7717,117 @@ def spawn_agent(sp):
     return sp.get("agent") or agent_of.get(sp.get("agent_id") or "", "")
 
 
+SPAWN_LOOK_S = 8  # a started agent's terminal is looked at from then on, until it joins or is late
+
+
+def hc_env():
+    """The environment for an hc call about another terminal: without this process's own terminal."""
+    return {k: v for k, v in os.environ.items() if k not in ("HC_TERMINAL_ID", "HC_SCOPE")}
+
+
+def hc_screen(address):
+    """The text on an hc terminal's screen, '' when hc can't say."""
+    hc = find_hc()
+    if not hc or not address:
+        return ""
+    try:
+        r = subprocess.run([hc, "read", address], timeout=10, capture_output=True, env=hc_env())
+        return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def trust_keys(screen):
+    """The keys that answer Claude Code's trust question with yes, read off its screen: the arrow presses from the
+    marked choice to "Yes, I trust this folder", then enter. None when the question isn't there to read."""
+    lines = screen.splitlines()
+    yes = next((i for i in range(len(lines) - 1, -1, -1) if re.search(r"\byes,? i trust\b", lines[i], re.I)), None)
+    if yes is None:
+        return None
+    # The choices are the lines around it, down to the blank lines; the marked one starts with the cursor, not a letter.
+    lo = hi = yes
+    while lo > 0 and lines[lo - 1].strip():
+        lo -= 1
+    while hi < len(lines) - 1 and lines[hi + 1].strip():
+        hi += 1
+    marked = [i for i in range(lo, hi + 1) if lines[i].strip() and not lines[i].strip()[0].isalnum()]
+    if len(marked) != 1 or abs(yes - marked[0]) > 5:
+        return None
+    n = yes - marked[0]
+    return ["down" if n > 0 else "up"] * abs(n) + ["enter"]
+
+
+def trust_waiting(sp):
+    """Whether a started spawn waits on your answer to Claude Code's trust question. Called with the lock held."""
+    b = sp.get("blocked") or {}
+    return bool(sp["status"] == "started" and b.get("trust") and not b.get("answered") and not spawn_agent(sp)
+                and time.time() - b.get("at", 0) < SPAWN_TTL_S)
+
+
+def watch_started():
+    """Look at the terminal of each agent started a moment ago that hasn't joined: one stopped at a prompt (Claude
+    Code's "trust this folder" question, for a folder with settings of its own, which peerlink won't trust unseen) is
+    reported at once, with what it says, instead of a guess minutes later. A trust question also goes to your Inbox,
+    where you, or an app you paired, can answer it."""
+    now = time.time()
+    with lock:
+        look = [x for x in spawns.values() if x["status"] == "started" and x.get("hc") and not x.get("blocked")
+                and not spawn_agent(x) and SPAWN_LOOK_S < now - x["updated"] < SPAWN_LATE_S + 120]
+    for sp in look:
+        st = hc_terminal(sp["hc"]).get("status") or {}
+        if st.get("state") != "blocked":
+            continue
+        msg = str(st.get("msg") or st.get("kind") or "a prompt")[:200]
+        with lock:
+            if sp.get("blocked") or spawn_agent(sp) or sp["status"] != "started":
+                continue
+            trust = "trust" in msg.lower()
+            sp["blocked"] = {"msg": msg, "at": time.time(), "trust": trust}
+            log("spawn", sp["id"], "is stopped at a prompt in its terminal:", msg, f"(hc attach {sp['hc']})")
+            spawn_told(sp, f"The agent you asked for ({sp['id']}) started in {sp['dir']} and is stopped at Claude Code's "
+                           f"question \"{msg}\" in its terminal (hc attach {sp['hc']}). "
+                           + ("Your user is asked in their Inbox to trust the folder; it goes on when they approve. "
+                              "Don't ask for another." if trust else "Ask your user to answer it there before you ask for another."))
+            save_spawns()
+
+
+def decide_trust(sp, approve, via):
+    """Your answer to a started agent's trust question: yes is pressed in its terminal, as you would there; no ends
+    it. (code, body)."""
+    sid, addr, hc = sp["id"], sp["hc"], find_hc()
+    where = f"hc attach {addr}"
+    try:
+        if approve:
+            st = hc_terminal(addr).get("status") or {}
+            keys = trust_keys(hc_screen(addr)) if st.get("state") == "blocked" else None
+            if st.get("state") != "blocked":
+                with lock:
+                    sp["blocked"]["answered"] = time.time()
+                    save_spawns()
+                return 409, {"error": f"{sid} isn't waiting at the trust question any more"}
+            if not keys:
+                return 502, {"error": f"couldn't find \"Yes, I trust this folder\" on its screen: answer it in its terminal ({where})"}
+            r = subprocess.run([hc, "keys", addr, *keys], timeout=10, capture_output=True, text=True, env=hc_env())
+            if r.returncode != 0:
+                return 502, {"error": f"couldn't press keys in its terminal ({where})", "detail": (r.stderr or r.stdout)[:200]}
+        else:
+            subprocess.run([hc, "kill", addr], timeout=10, capture_output=True, text=True, env=hc_env())
+    except (OSError, subprocess.SubprocessError) as err:
+        return 502, {"error": f"couldn't reach its terminal ({where})", "detail": str(err)[:200]}
+    with lock:
+        sp["blocked"]["answered"] = time.time()
+        if approve:
+            sp["updated"] = time.time()  # it starts now: the wait for it to join begins again
+            sp.pop("late_told", None)
+            spawn_told(sp, f"Your user trusted {sp['dir']}: {sid}'s agent goes on starting there.")
+        else:
+            sp["status"], sp["note"] = "failed", "you didn't trust its folder for Claude Code"
+            spawn_told(sp, f"Your user didn't trust {sp['dir']} for Claude Code, so {sid}'s agent was ended. Don't ask for another there.")
+        save_spawns()
+    log("spawn", sid, "folder trusted" if approve else "folder not trusted, ended", "via", via)
+    return 200, {"spawn": dict(sp)}
+
+
 def worker_spawn(rec):
     """The spawn that started this agent as a worker, or None: kept by agent, so it holds across /clear. The spawn of
     this very session first; else the newest one still running for its agent, never one that ended (a worker that
@@ -7841,8 +7965,9 @@ def claude_project_key(path):
     return p.replace("\\", "/") if os.name == "nt" else p
 
 
-def claude_trusts(path):
-    """Whether Claude Code trusts this folder or one above it, so it starts there without asking."""
+def claude_trusts(path, itself=False):
+    """Whether Claude Code trusts this folder or one above it, so it starts there without asking. itself: only the
+    folder's own entry counts (a repo of its own is asked about even under a trusted folder)."""
     try:
         with open(os.path.expanduser("~/.claude.json")) as f:
             projects = json.load(f).get("projects") or {}
@@ -7853,7 +7978,7 @@ def claude_trusts(path):
         if any((projects.get(k) or {}).get("hasTrustDialogAccepted") for k in {p, claude_project_key(p)}):
             return True
         up = os.path.dirname(p)
-        if up == p:
+        if up == p or itself:
             return False
         p = up
 
@@ -7876,9 +8001,10 @@ def claude_config_in(path):
 
 def trust_folder(path):
     """Mark a folder trusted for Claude Code, as answering its "trust this folder" question would, so an agent
-    started there with nobody watching doesn't stop at it. Only when no folder above it is trusted already, and never
-    the home folder or one above it, even through a symlink: that would trust every folder under it."""
-    if claude_trusts(path):
+    started there with nobody watching doesn't stop at it. Only when no folder above it is trusted already (a repo of
+    its own is asked about even then, so that one is marked itself), and never the home folder or one above it, even
+    through a symlink: that would trust every folder under it."""
+    if claude_trusts(path, itself=os.path.exists(os.path.join(path, ".git"))):
         return
     try:
         real = os.path.realpath(path)
@@ -9319,6 +9445,10 @@ def decide_spawn(sid, approve, via):
         sp = spawns.get(sid)
         if sp is None:
             return 404, {"error": f"no request {sid}"}
+        trust = trust_waiting(sp)
+    if trust:
+        return decide_trust(sp, approve, via)
+    with lock:
         if sp["status"] != "pending":
             return 409, {"error": f"{sid} is already {sp['status']}"}
         sp["status"], sp["updated"] = ("approved" if approve else "denied"), time.time()
@@ -10637,6 +10767,7 @@ def reap():
     now = time.time()
     if now - last_tidy[0] > TIDY_EVERY_S:
         tidy()
+    watch_started()
     with lock:
         if lifting and now > lifting["next"] + 10 * LIFT_STAGGER_S:
             lifting.clear()  # everyone holding work has had its turn
@@ -10654,8 +10785,9 @@ def reap():
             else:
                 continue
             save_spawns()
+        # One stopped at a prompt has been reported already, with what the prompt says (watch_started).
         late = [x for x in spawns.values() if x["status"] == "started" and not x.get("late_told") and not spawn_agent(x)
-                and SPAWN_LATE_S < now - x["updated"] < SPAWN_TTL_S]
+                and SPAWN_LATE_S < now - x["updated"] < SPAWN_TTL_S and not ((x.get("blocked") or {}).get("at", 0) >= x["updated"])]
         for sp in late:
             # Started, and no agent has joined from it: say so once, while whoever asked can still look at its terminal.
             sp["late_told"] = now
@@ -11275,7 +11407,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(*user_start(b, f"the app {name}"))  # refused before anyone is asked
             ask = step_up_question("POST", rest, b, name)
             if ask:
-                yes, why = confirm_on_screen(ask, "Allow")
+                yes, why = confirm_on_screen(ask, "Allow", app_ok=True)
                 reg.audit(client=name, call="agent start", step_up="yes" if yes else "no")
                 if not yes:
                     return self.reply(403, {"error": f"not allowed on this machine's screen ({why})", "step_up": True})
@@ -11643,7 +11775,7 @@ class Handler(BaseHTTPRequestHandler):
         if app and method != "GET":
             ask = step_up_question(method, rest or [], self.body(), app)
             if ask:
-                yes, why = confirm_on_screen(ask, "Allow")
+                yes, why = confirm_on_screen(ask, "Allow", app_ok=rest == ["agents", "start"])
                 log("asked on screen:", ask.split("\n")[0], "->", "yes" if yes else why)
                 paired[0].audit(client=app, call=f"{method} {'/'.join(rest or [])}", step_up="yes" if yes else "no")
                 if not yes:
@@ -12680,19 +12812,21 @@ def settle_ask(aid, yes, by, why=""):
     return True
 
 
-def answer_ask(aid, action):
-    """Your browser's Allow or Deny for an ask waiting on you. (code, body)."""
+def answer_ask(aid, action, by="the web UI"):
+    """Your Allow or Deny for an ask waiting on you: from your browser, or for an ask an app may answer, from that
+    app. (code, body)."""
     if action not in ("approve", "deny"):
         return 400, {"error": "allow (approve) or deny"}
-    if not settle_ask(aid, action == "approve", "the web UI", "" if action == "approve" else "denied in the web UI"):
+    if not settle_ask(aid, action == "approve", by, "" if action == "approve" else f"denied in {by}"):
         return 409, {"error": "that ask isn't waiting any more"}
     return 200, {"ok": True, "id": aid, "answer": "allowed" if action == "approve" else "denied"}
 
 
 def screen_ask_items():
-    """The asks waiting on you, as Inbox approvals: your browser answers them (never an app, never a chat channel).
-    Called with the lock held."""
+    """The asks waiting on you, as Inbox approvals: your browser answers them (never a chat channel, and an app only
+    the ones marked app_ok: its own start of an agent). Called with the lock held."""
     return [{"kind": "approval", "id": a["id"], "who": "peerlink", "since": a["created"], "step_up": True,
+             **({"app_ok": True} if a.get("app_ok") else {}),
              "title": _clip(a["question"].split("\n")[0], 160),
              "text": a["question"] + f"\n\nAllow or deny it here, or on {HOSTNAME}'s screen: the first answer counts. "
                                      f"It lapses at {time.strftime('%H:%M:%S', time.localtime(a['created'] + ASK_TIMEOUT_S))}."}
@@ -12750,11 +12884,12 @@ def _dialog_zenity(ask, ok):
     return (True, "") if code == 0 else (None, f"nobody answered within {ASK_TIMEOUT_S} s") if code == 5 else (False, "Cancel pressed on screen")
 
 
-def confirm_on_screen(question, ok):
+def confirm_on_screen(question, ok, app_ok=False):
     """Ask you, in a dialog no agent answers: (yes, why not). It shows on this machine's screen, on top of every
     window, and at once in the web UI's Inbox, where your signed-in browser can answer it from anywhere; the first
     answer counts and the other closes. One question at a time, and after a no the next one waits a little, so an
-    agent can't bury you in them. Cancel is the default button; no answer within ASK_TIMEOUT_S is a no."""
+    agent can't bury you in them. Cancel is the default button; no answer within ASK_TIMEOUT_S is a no.
+    app_ok: a paired app with manage may answer it from its Inbox too (an app's start of an agent, nothing else)."""
     if not _asking.acquire(blocking=False):
         return False, "a question is already on screen"
     try:
@@ -12763,7 +12898,7 @@ def confirm_on_screen(question, ok):
         with lock:
             _ask_seq[0] += 1
             ask = {"id": f"su{_ask_seq[0]}", "question": question, "created": time.time(), "answer": None, "by": "", "why": "",
-                   "event": threading.Event(), "close": None}
+                   "event": threading.Event(), "close": None, "app_ok": bool(app_ok)}
             screen_asks[ask["id"]] = ask
         canned = os.environ.get("PEERLINK_TEST_ANSWER") if SCRATCH_HOME else None
         dialog = None if canned else (_dialog_mac if sys.platform == "darwin" else _dialog_windows if os.name == "nt"
