@@ -16,6 +16,28 @@ os.environ["HERDR_APP_HOME"] = tempfile.mkdtemp(prefix="herdr-app-test-")  # nev
 import peerlinkd as d  # noqa: E402
 
 
+class AppLayout(unittest.TestCase):
+    def test_an_apps_terminal_list_carries_the_herdr_layout_of_live_terminals(self):
+        ls = {"spaces": [{"id": "s1", "name": "Center", "tabs": [{"id": "t1", "name": "Rex", "terminals": [
+            {"terminal": "w1:p1"}, {"terminal": "w1:gone"}]}, {"id": "t2", "name": "shell", "terminals": []}]},
+                         {"id": "m", "name": "Other PC", "machine": True, "tabs": []}]}
+        live = [{"address": "w1:p1", "name": "Rex", "agent": "claude-code", "state": "live"}]
+        run = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, json.dumps(ls), "")
+        with unittest.mock.patch.object(d, "herdr_app", lambda: "/bin/herdr-app"), \
+                unittest.mock.patch.object(d.subprocess, "run", run), \
+                unittest.mock.patch.object(d, "hc_terminals", lambda: live), \
+                unittest.mock.patch.object(d, "sessions", {}), \
+                unittest.mock.patch.dict(d.app_layout_cache, {"at": 0.0, "layout": None}):
+            out = d.terminals_view()
+        self.assertEqual(out["layout"], [{"id": "s1", "name": "Center", "tabs": [
+            {"id": "t1", "name": "Rex", "terminals": ["w1:p1"]}, {"id": "t2", "name": "shell", "terminals": []}]}])
+        self.assertEqual([t["id"] for t in out["terminals"]], ["w1:p1"])
+        with unittest.mock.patch.object(d, "herdr_app", lambda: ""), \
+                unittest.mock.patch.object(d, "hc_terminals", lambda: live), \
+                unittest.mock.patch.dict(d.app_layout_cache, {"at": 0.0, "layout": None}):
+            self.assertIsNone(d.terminals_view()["layout"])
+
+
 class Pass(unittest.TestCase):
     def setUp(self):
         d.load_config()

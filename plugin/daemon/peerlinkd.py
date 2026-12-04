@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.157"
+VERSION = "0.9.158"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -7040,8 +7040,9 @@ def hc_terminals():
 
 
 def terminals_view():
-    """{terminals: [{id, name, kind, cwd, status, agent}]}: every live terminal hc runs here, a Claude agent's or a
-    shell; `agent` is the peerlink agent id running in it, if any."""
+    """{terminals: [{id, name, kind, cwd, status, agent}], layout}: every live terminal hc runs here, a Claude agent's or
+    a shell; `agent` is the peerlink agent id running in it, if any. `layout` is the herdr app's spaces > tabs > terminal
+    ids (only those listed in terminals), or null without the app; read at most every 5 s."""
     with lock:
         by_addr = {}
         for rec in sessions.values():
@@ -7052,7 +7053,13 @@ def terminals_view():
             "kind": "claude" if t.get("agent") == "claude-code" else str(t.get("agent") or "shell"),
             "cwd": str(t.get("cwd") or ""), "status": str(t.get("status") or ""), "agent": by_addr.get(t["address"], "")}
            for t in hc_terminals() if t.get("state", "live") == "live"]
-    return {"terminals": out, "host": HOSTNAME}
+    if time.time() - app_layout_cache["at"] > 5:
+        app_layout_cache.update(at=time.time(), layout=herdr_layout())
+    layout, ids = app_layout_cache["layout"], {t["id"] for t in out}
+    if layout is not None:
+        layout = [{**s, "tabs": [{**tb, "terminals": [x for x in tb["terminals"] if x in ids]} for tb in s["tabs"]]}
+                  for s in layout]
+    return {"terminals": out, "layout": layout, "host": HOSTNAME}
 
 
 def term_target(kind, x):
@@ -8441,21 +8448,30 @@ def herdr_sync_inputs(hc):
                        "agent": labels.get("peerlink.agent") or "", "pspace": labels.get("peerlink.space") or "",
                        "parent": bool(info.get("parent")), "spawned": bool(labels.get("peerlink.spawn"))}
     placed = [{"address": a, **{k: v for k, v in v.items() if k != "pid"}} for a, v in found.items() if a in terms]
-    layout = None
+    return placed, terms, herdr_layout()
+
+
+def herdr_layout():
+    """The herdr app's spaces, each with its tabs and each tab's terminal addresses, in the app's order:
+    [{id, name, tabs: [{id, name, terminals: [address]}]}]. None without the app or when it doesn't answer."""
     app = herdr_app()
-    if app:
-        try:
-            out = subprocess.run([app, "ls"], timeout=10, capture_output=True, text=True)
-            spaces = json.loads(out.stdout).get("spaces") if out.returncode == 0 else None
-            if isinstance(spaces, list):
-                layout = [{"id": s.get("id") or "", "name": s.get("name") or "",
-                           "tabs": [{"id": tb.get("id") or "", "name": tb.get("name") or "",
-                                     "terminals": [x.get("terminal") for x in tb.get("terminals") or [] if x.get("terminal")]}
-                                    for tb in s.get("tabs") or []]}
-                          for s in spaces if not s.get("machine")]
-        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
-            layout = None
-    return placed, terms, layout
+    if not app:
+        return None
+    try:
+        out = subprocess.run([app, "ls"], timeout=10, capture_output=True, text=True)
+        spaces = json.loads(out.stdout).get("spaces") if out.returncode == 0 else None
+        if not isinstance(spaces, list):
+            return None
+        return [{"id": s.get("id") or "", "name": s.get("name") or "",
+                 "tabs": [{"id": tb.get("id") or "", "name": tb.get("name") or "",
+                           "terminals": [x.get("terminal") for x in tb.get("terminals") or [] if x.get("terminal")]}
+                          for tb in s.get("tabs") or []]}
+                for s in spaces if not s.get("machine")]
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        return None
+
+
+app_layout_cache = {"at": 0.0, "layout": None}
 
 
 herdr_sync_lock = threading.Lock()
