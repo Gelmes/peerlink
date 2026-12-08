@@ -159,7 +159,9 @@ function renderRules(){const pend=S.rules.filter(r=>r.status==='pending').sort((
     <span class="row-v">${sw(r.status==='active',`Rule ${r.id} on`,`data-su-tog="rule" data-arg="${esc(r.id)}"`)}</span></div>`;
   PL.paint($('#su-rules'),(pend.length?`${PL.label('Waiting for your approval')}<div class="su-stack">${pend.map(prop).join('')}</div>`:'')
     +(list.length?(pend.length?PL.label('Rules'):'')+PL.group(list.map(one).join(''))
-      :pend.length?'':PL.empty({icon:'rules',title:'No rules yet',text:'A rule reaches every agent in its space and the spaces inside it, even after it clears its context.',action:{label:'Add a rule',attrs:'data-su="ruleadd"'}})))}
+      :pend.length?'':PL.empty({icon:'rules',title:'No rules yet',text:'A rule reaches every agent in its space and the spaces inside it, even after it clears its context.',action:{label:'Add a rule',attrs:'data-su="ruleadd"'}}))
+    // The rules lead is a setting (also under Settings), set here too, where you look for it.
+    +PL.label('Rules lead')+PL.group(setRow(SETK.rules_lead)))}
 ACT.ruleok=async(id,b)=>{const ok=b.dataset.ok;const r=await post('/api/inbox',{kind:'approval',id,action:ok});
   if(r.error)PL.toast(r.error,{kind:'bad'});else PL.toast(ok==='approve'?`Rule ${id} approved: agents get it from their next prompt`:`Rule ${id} denied`);
   await loadRules();refresh(true)};
