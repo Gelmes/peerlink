@@ -22,7 +22,7 @@ function fakeDaemon(on: any, peerCount = 1, previous: unknown = null, inbox: unk
     const body = e.init?.body ? JSON.parse(e.init.body) : undefined
     posted.push({ path, body, search: new URL(e.url).search })
     const ok = (data: unknown) => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify(data) } })
-    if (path === '/api/health') return ok({ ok: true, version: '0.9.158', code: posted.some(p => p.path === '/api/shutdown') ? 'new' : code })
+    if (path === '/api/health') return ok({ ok: true, version: '0.9.159', code: posted.some(p => p.path === '/api/shutdown') ? 'new' : code })
     if (state.forget && path.endsWith('/heartbeat') && 'busy' in body) {
       state.forget = false
       return { value: { status: 404, ok: false, headers: {}, text: JSON.stringify({ error: 'unknown agent; register again' }) } }
@@ -332,7 +332,7 @@ test("the user's standing rules are in the agent's instructions, so a cleared co
   const first: any = await $.prompt.submit({ text: 'merge it' })
   const sent = first.context.join('\n')
   expect(sent).toContain('Standing rules from your user')
-  expect(sent).toContain('- Never merge on a Friday.')
+  expect(sent).toContain('- r1: Never merge on a Friday.')
 })
 
 test('a peer list says which open tasks have gone quiet, and held messages are reported so they are not sent again', async ($, on) => {
@@ -999,7 +999,7 @@ test('a rule added or withdrawn reaches a running conversation as a change, and 
   await $.session.start(START)
   const before: any = await $.prompt.compose(COMPOSE)
   const ctx: any = await $.prompt.context({ blocks: [] } as any)
-  expect(ctx.blocks.find((b: any) => b.name === 'peerlink place').text).toContain('- Tests before merge.')
+  expect(ctx.blocks.find((b: any) => b.name === 'peerlink place').text).toContain('- r1: Tests before merge.')
   const quiet: any = await $.prompt.submit({ text: 'go' })
   expect((quiet.context ?? []).join('\n')).not.toContain('Tests before merge.')
   Object.assign(conf, { rules: [{ id: 'r2', text: 'Dark mode screenshots.' }], role: 'Owns the docs.' })
@@ -1008,12 +1008,30 @@ test('a rule added or withdrawn reaches a running conversation as a change, and 
   const next: any = await $.prompt.submit({ text: 'again' })
   const said = (next.context ?? []).join('\n')
   expect(said).toContain('Your user added standing rules')
-  expect(said).toContain('- Dark mode screenshots.')
-  expect(said).toContain('Your user withdrew these standing rules; they no longer hold:\n- Tests before merge.')
+  expect(said).toContain('- r2: Dark mode screenshots.')
+  expect(said).toContain('Your user withdrew these standing rules; they no longer hold:\n- r1: Tests before merge.')
   expect(said).toContain('Your place among your peers changed. It is now:')
   expect(said).toContain('Owns the docs.')
   const after: any = await $.prompt.compose(COMPOSE)
   expect(after.sections).toEqual(before.sections)
+})
+
+test("moving to another space says the old space's rules no longer reach you, not that they were withdrawn", async ($, on) => {
+  const { clock } = engine(on)
+  const conf: Record<string, unknown> = { space: 'acme', space_source: 'set', space_from: '', guidance: 'Be brief.',
+    rules: [{ id: 'r1', space: 'acme', text: 'Tests before merge.' }, { id: 'r2', space: '*', text: 'Be kind.' }, { id: 'r3', space: '*', text: 'No Fridays.' }] }
+  fakeDaemon(on, 1, null, [], conf)
+  on('prompt.context', (_: any, e: any) => ({ blocks: e.blocks }))
+  await $.session.start(START)
+  await $.prompt.context({ blocks: [] } as any)
+  await $.prompt.submit({ text: 'go' })
+  Object.assign(conf, { space: 'docs', rules: [{ id: 'r2', space: '*', text: 'Be kind.' }] })
+  await clock.advance(600000)
+  for (let i = 0; i < 5; i++) await settle()
+  const said = ((await $.prompt.submit({ text: 'again' }) as any).context ?? []).join('\n')
+  expect(said).toContain(`These standing rules no longer reach you, now that you're in "docs". They are for "acme" and still hold there:\n- r1: Tests before merge.`)
+  expect(said).toContain('Your user withdrew these standing rules; they no longer hold:\n- r3: No Fridays.')
+  expect(said).not.toContain('r2: Be kind.')
 })
 
 test('a lead is told to delegate down and report back up', async ($, on) => {
@@ -1495,7 +1513,7 @@ test('a session says which plugin and daemon versions it runs', async ($, on) =>
   on('ui.log', (_: any, e: any) => { logged.push(e.text); return { value: undefined } })
   fakeDaemon(on)
   await $.session.start(START)
-  expect(logged.some(l => l.startsWith('peerlink 0.9.158 · daemon 0.9.158 · web'))).toBe(true)
+  expect(logged.some(l => l.startsWith('peerlink 0.9.159 · daemon 0.9.159 · web'))).toBe(true)
 })
 
 test('two sessions in a lead folder both sit with the parent; the space is listed once', async ($, on) => {
@@ -1536,7 +1554,7 @@ test('an agent is known by its project root, not the folder its shell moved to',
   const reg = daemon.posted.find(p => p.path === '/api/sessions')!.body
   expect(reg.cwd).toBe('/Users/x/r/web')
   expect(reg.name).toBe('web')
-  expect(reg.plugin).toBe('0.9.158')
+  expect(reg.plugin).toBe('0.9.159')
 })
 
 test('an agent registers again under the folder it started in, wherever the host has moved its root since', async ($, on) => {
@@ -1722,7 +1740,7 @@ for (const reason of ['prompt_input_exit', 'other'])
     expect(gone[0].search).toBe(`?reason=${reason}`)
   })
 
-for (const [installed, reloads] of [['0.9.159', true], ['0.9.158', false]] as const)
+for (const [installed, reloads] of [['0.9.160', true], ['0.9.159', false]] as const)
   test(`with ${installed} installed, an agent ${reloads ? 'queues a reload of itself' : 'stays as it is'}`, async ($, on) => {
     const { clock } = engine(on, { installed })
     const daemon = fakeDaemon(on)
@@ -1744,7 +1762,7 @@ for (const [installed, reloads] of [['0.9.159', true], ['0.9.158', false]] as co
 
 test('a plugin loaded from a folder you work in reloads when that folder has a newer version, whatever the install record says', async ($, on) => {
   // A directory marketplace or a clone: Claude Code's record keeps the version it first installed.
-  const { clock } = engine(on, { installed: '0.9.55', onDisk: '0.9.158' })
+  const { clock } = engine(on, { installed: '0.9.55', onDisk: '0.9.159' })
   fakeDaemon(on)
   const ran: string[] = []
   on('command.run', { command: 'reload-plugins' }, () => {

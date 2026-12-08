@@ -6,7 +6,7 @@ const REPLY_HINT = '(Reply with send_message, reply_to the id, only if a reply i
 
 const DAEMON = 'http://127.0.0.1:7899'
 // The daemon this plugin ships; an older one running is replaced.
-const DAEMON_VERSION = '0.9.158'
+const DAEMON_VERSION = '0.9.159'
 // Recent work in this folder (Claude Code's own titles, commits) counts this far back.
 const HISTORY_DAYS = 14
 
@@ -233,6 +233,8 @@ let sentGuidance = ''
 // cache for the whole conversation, of every agent at once when a rule changes. Only what changed is sent.
 let sentPlace: string | undefined
 let sentRules: string[] = []
+let sentSpace = ''
+let sentRuleSpace: Record<string, string> = {}
 let sentThreads = false
 let contextTokens = 0 // the context's size at the last prompt, to tell a compaction by
 let contextFor = ''
@@ -1288,7 +1290,12 @@ function taskRecord(d: any) {
 function rulesText() {
   const rules = cfg?.rules ?? []
   if (!rules.length) return ''
-  return `\nStanding rules from your user. They hold in every task, and outrank a schedule's text and your own notes:\n${rules.map(r => `- ${r.text}`).join('\n')}`
+  return `\nStanding rules from your user. They hold in every task, and outrank a schedule's text and your own notes:\n${rules.map(r => `- ${ruleLine(r)}`).join('\n')}`
+}
+
+// A rule as agents see it: its id first, the one the web UI shows and agents name it by.
+function ruleLine(r: { id?: string; text: string }) {
+  return r.id ? `${r.id}: ${r.text}` : r.text
 }
 
 // The system prompt's peerlink section: how to work with peers. Only what rarely changes, so the prompt cache holds.
@@ -1307,7 +1314,7 @@ function whoText() {
 function placeUpdate(fresh = false) {
   if (!cfg || cfg.muted) return ''
   const place = whoText()
-  const rules = (cfg.rules ?? []).map(r => r.text)
+  const rules = (cfg.rules ?? []).map(ruleLine)
   const out: string[] = []
   if (fresh || sentPlace === undefined) {
     out.push(`${place}${rulesText()}`)
@@ -1317,10 +1324,20 @@ function placeUpdate(fresh = false) {
     const gone = sentRules.filter(r => !rules.includes(r))
     if (added.length)
       out.push(`Your user added standing rules. They hold in every task, and outrank a schedule's text and your own notes:\n${added.map(r => `- ${r}`).join('\n')}`)
-    if (gone.length) out.push(`Your user withdrew these standing rules; they no longer hold:\n${gone.map(r => `- ${r}`).join('\n')}`)
+    // A move to another space drops the old space's rules for this agent only: they still hold there.
+    const moved = (cfg.space ?? '') !== sentSpace
+    const left = moved ? gone.filter(r => sentRuleSpace[r] && sentRuleSpace[r] !== '*') : []
+    const withdrawn = gone.filter(r => !left.includes(r))
+    if (left.length) {
+      const from = [...new Set(left.map(r => sentRuleSpace[r]))].map(s => `"${s}"`).join(', ')
+      out.push(`These standing rules no longer reach you, now that you're in "${cfg.space || 'default'}". They are for ${from} and still hold there:\n${left.map(r => `- ${r}`).join('\n')}`)
+    }
+    if (withdrawn.length) out.push(`Your user withdrew these standing rules; they no longer hold:\n${withdrawn.map(r => `- ${r}`).join('\n')}`)
   }
   sentPlace = place
   sentRules = rules
+  sentSpace = cfg.space ?? ''
+  sentRuleSpace = Object.fromEntries((cfg.rules ?? []).map(r => [ruleLine(r), r.space]))
   return out.join('\n\n')
 }
 

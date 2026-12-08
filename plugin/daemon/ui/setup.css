@@ -74,6 +74,7 @@ body[data-page="setup"] .su-meta{display:flex;gap:8px;align-items:center;flex-wr
 #page-setup .su-rule .row-s{margin-top:4px;display:flex;align-items:center;gap:4px 6px;flex-wrap:wrap}
 #page-setup .su-rule .row-v{padding-top:2px}
 #page-setup .su-rule.off .row-t{color:var(--mut)}
+#page-setup .su-rid{display:inline-block;margin-right:8px;padding:0 6px;border-radius:4px;background:var(--raised,rgba(127,127,127,.15));color:var(--fg2);font-size:12px;font-weight:600;vertical-align:1px}
 
 /* ---- Channels --------------------------------------------------------------------------------------------------------- */
 #page-setup .su-wrow{flex-wrap:wrap}

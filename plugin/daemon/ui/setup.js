@@ -152,9 +152,9 @@ const scopeName=s=>s==='*'?'Every space':s;
 const ruleSpaces=()=>[...new Set([...PL.state.peers.map(x=>x.space),...Object.keys(PL.state.leads||{}),...S.rules.map(x=>x.space)])].filter(n=>n&&n!=='*'&&n!=='default').sort();
 function renderRules(){const pend=S.rules.filter(r=>r.status==='pending').sort((a,b)=>a.created-b.created),
     list=S.rules.filter(r=>r.status==='active'||r.status==='off').sort((a,b)=>a.created-b.created);
-  const prop=r=>`<article class="card su-prop"><div class="su-meta">${PL.badge('warn','Proposed')}<span><b>${PL.agentLink(r.by)}</b> for <b>${esc(scopeName(r.space))}</b> · ${PL.ago(r.created)} ago</span></div>
+  const prop=r=>`<article class="card su-prop" id="rule-${esc(r.id)}"><div class="su-meta">${PL.badge('warn','Proposed')}<span class="su-rid mono">${esc(r.id)}</span><span><b>${PL.agentLink(r.by)}</b> for <b>${esc(scopeName(r.space))}</b> · ${PL.ago(r.created)} ago</span></div>
     <p class="su-prop-t">${esc(r.text)}</p><div class="su-acts"><button type="button" class="btn btn-solid sm" data-su="ruleok" data-arg="${esc(r.id)}" data-ok="approve">Approve</button><button type="button" class="btn btn-soft sm" data-su="ruleok" data-arg="${esc(r.id)}" data-ok="deny">Deny</button></div></article>`;
-  const one=r=>`<div class="row su-rule${r.status==='off'?' off':''}"><span class="row-main"><span class="row-t">${esc(r.text)}</span>
+  const one=r=>`<div class="row su-rule${r.status==='off'?' off':''}" id="rule-${esc(r.id)}"><span class="row-main"><span class="row-t"><span class="su-rid mono">${esc(r.id)}</span>${esc(r.text)}</span>
     <span class="row-s">${PL.badge(r.space==='*'?'acc':'mut',scopeName(r.space))} · ${r.by?`by ${PL.agentLink(r.by)} · `:''}${PL.ago(r.created)} ago${r.status==='off'?' · off':''} · <button type="button" class="su-link" data-su="ruleedit" data-arg="${esc(r.id)}">Edit</button></span></span>
     <span class="row-v">${sw(r.status==='active',`Rule ${r.id} on`,`data-su-tog="rule" data-arg="${esc(r.id)}"`)}</span></div>`;
   PL.paint($('#su-rules'),(pend.length?`${PL.label('Waiting for your approval')}<div class="su-stack">${pend.map(prop).join('')}</div>`:'')
@@ -649,6 +649,7 @@ const HELP={
     <p>A space can sit <b>inside</b> another. Its lead then sits with that space’s agents and speaks for it there; a rule for the outer space reaches it too.</p>
     <p>Deleting a space drops every setting that names it. Its agents go back to their <span class="mono">.peerlink</span> space or unassigned.</p>`,
   rules:`<p>A rule is something you’ve told your agents for good. It reaches every agent in its space and the spaces inside it, in its instructions, so a cleared context still has it.</p>
+    <p>Each rule has an id (r1, r2…). Agents see it next to the rule and use it when they mention one.</p>
     <p>An agent can propose one for its own space: it waits here, and in your Inbox, until you approve it. Turn a rule off to stop it for a while without losing it.</p>`,
   channels:`<p>Talk to your agents from outside the terminal. Each platform’s row opens its setup; once it’s connected, map its channels to agents.</p>
     <p>On a mapping, agents that <b>receive</b> get your messages there and agents that <b>send</b> post their messages there. To reach one agent, reply to its post or start with its name and a colon: <span class="mono">storefront: how’s the build?</span></p>
