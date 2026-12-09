@@ -18,6 +18,10 @@ const md=src=>{const keep=[];const hold=h=>{keep.push(h);return `\u0001${keep.le
   const inline=s=>{s=s.replace(/`([^`\n]+)`/g,(_,c)=>hold(`<code>${esc(c)}</code>`))
       .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,(_,l,u)=>hold(`<a href="${esc(u)}" target="_blank" rel="noreferrer">${esc(l)}</a>`))
       .replace(/https?:\/\/[^\s<>"'`]+[^\s<>"'`.,;:!?)\]]/g,u=>hold(`<a href="${esc(u)}" target="_blank" rel="noreferrer">${esc(u)}</a>`))
+      // Jira keys (APP-445) open the ticket at Settings' Jira address, as on tasks; plain when it's empty. Not UTF-8 or SHA-256.
+      .replace(/(?<![A-Za-z0-9/\\.:#-])([A-Z][A-Z0-9]{1,9})-([1-9]\d{0,6})(?![A-Za-z0-9/\\-])/g,(w,p)=>{
+        const b=String(PL.state?.cfg?.jira_base_url||'').trim().replace(/\/+$/,'');
+        return !b||PL.JIRA_NOT_KEYS.has(p)?w:hold(`<a href="${esc(b)}/browse/${encodeURIComponent(w)}" target="_blank" rel="noreferrer" title="Open ${w} in Jira">${w}</a>`)})
       // peerlink's own ids, as agents write them: t195 opens the task, m2299 the message, r5 the rules. Not inside a
       // path or a longer word (C:\t22, t3x, r2d2).
       .replace(/(?<![\w/\\.:#-])([tmr])(\d{1,6})(?![\w/\\-])/g,(w,k,n)=>hold(k==='t'?PL.taskLink(w):k==='m'?PL.msgLink(w)
@@ -199,6 +203,8 @@ PL.findAgent=key=>{if(!key||!PL.state)return null;const ps=PL.state.peers,k=Stri
   return ps.find(p=>p.id===key)||ps.find(p=>String(p.name).toLowerCase()===k)||null};
 PL.agentHref=x=>{const same=PL.state.peers.filter(p=>p.name===x.name).length>1;return '#agents/'+encodeURIComponent(same?x.id:x.name)};
 PL.agentLink=(key,label)=>{const x=PL.findAgent(key),text=esc(label??(x?x.name:key));return x?`<a class="link" href="${PL.agentHref(x)}">${text}</a>`:text};
+// Prefixes that look like Jira keys but aren't (UTF-8, SHA-256), as the daemon's JIRA_NOT_KEYS.
+PL.JIRA_NOT_KEYS=new Set(['UTF','SHA','ISO','RFC','AES','TLS','SSL','MD','USB','BLE','IEEE','CVE','HTTP','WPA','LTE','IP','IPV','PEP','ECMA','GPT','RS']);
 PL.taskLink=(tid,label)=>tid?`<a class="link" href="#tasks/${encodeURIComponent(tid)}">${esc(label??tid)}</a>`:'';
 PL.msgLink=(mid,label)=>mid?`<a class="link" href="#messages/${encodeURIComponent(mid)}">${esc(label??mid)}</a>`:'';
 PL.schedLink=(cid,label)=>cid?`<a class="link" href="#schedules/${encodeURIComponent(cid)}">${esc(label??cid)}</a>`:'';
