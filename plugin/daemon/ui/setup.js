@@ -452,8 +452,8 @@ const SETS=[
     {k:'lead_only_spaces',t:'Lead-only spaces',sub:'Spaces only their own lead hires into',type:'text',ph:'ops',empty:'None',hint:'Comma separated. A lead above one of these spaces can’t start agents in it without asking you; the space’s own lead still can. Only you change this, here.'},
     {k:'ask_defaults',t:'Question defaults',sub:'A question may name what the agent goes with when you don’t answer in time; a later answer still wins',type:'bool'},
     {k:'ask_default_min_m',t:'Shortest default wait',sub:'The least time an agent may give you before its default applies',type:'num',unit:'min',min:0,step:5},
-    {k:'rules_lead',t:'Rules lead',type:'text',ph:'an agent’s name',empty:'None',sub:'The one agent that may add, change and remove any standing rule',
-      hint:'Its name as the Agents page shows it; empty for none. Each change it asks for comes to you as a Yes/No question in that agent’s own terminal, with the rule’s words, and after your Yes there once more in a dialog on this computer’s screen; nothing changes until you allow it in that dialog, which no agent can answer. Every other agent’s rule still waits for you here or on Discord.'},
+    {k:'rules_lead',t:'Rules lead',type:'agent',empty:'None',sub:'The one agent that may add, change and remove any standing rule',
+      hint:'Pick one of the agents running on this machine, or None. Each change it asks for comes to you as a Yes/No question in that agent’s own terminal, with the rule’s words, and after your Yes there once more in a dialog on this computer’s screen; nothing changes until you allow it in that dialog, which no agent can answer. Every other agent’s rule still waits for you here or on Discord.'},
     {k:'resume_after_reboot',t:'Resume after restart',type:'bool',
       sub:'After a restart, ask whether to resume the agents that were running: once, in the Inbox and on your chat channel. Nothing starts until you say yes; no answer within a day is a no.'},
     {k:'start_at_login',t:'Start at login',sub:'Start peerlink when you log in, so that question comes without opening an agent first',type:'bool'},
@@ -523,6 +523,13 @@ ACT.set=k=>{const s=SETK[k],v=C()[k];let input;
   else if(s.type==='choice')input=`<fieldset class="radios"><legend class="sr-only">${esc(s.t)}</legend>${s.opts.map(([o,t,h])=>`<label class="radio"><input type="radio" name="v" value="${o}"${o===v?' checked':''}><span><b>${esc(t)}</b>${h?`<span class="hint">${esc(h)}</span>`:''}</span></label>`).join('')}</fieldset>`;
   else if(s.type==='long')input=field(s.t,`<textarea name="v" class="su-guide" placeholder="${esc(C().default_guidance||'')}">${esc(v||'')}</textarea>`,'Leave it empty to use the default, shown in grey.');
   else if(s.type==='list')input=field(s.t,`<textarea name="v" rows="4" placeholder="http://other-machine.local:7899">${esc((v||[]).join('\n'))}</textarea>`,esc(s.hint||''));
+  else if(s.type==='agent'){// a pick from the agents running here, by name as the Agents page shows it, so no name is typed
+    const names=[...new Map((PL.state?.peers||[]).filter(p=>!p.remote&&p.name).map(p=>[p.name.toLowerCase(),p])).values()]
+      .sort((a,b)=>a.name.localeCompare(b.name,undefined,{sensitivity:'base'}));
+    const cur=String(v||''),here=names.some(p=>p.name.toLowerCase()===cur.toLowerCase());
+    input=(s.sub?`<p class="hint">${esc(s.sub)}</p>`:'')+field(s.t,`<select name="v"><option value="">${esc(s.empty||'None')}</option>`
+      +names.map(p=>`<option value="${esc(p.name)}"${p.name.toLowerCase()===cur.toLowerCase()?' selected':''}>${esc(p.name)}${p.space&&p.space!=='default'?' · '+esc(p.space):''}</option>`).join('')
+      +(cur&&!here?`<option value="${esc(cur)}" selected>${esc(cur)} (not running)</option>`:'')+`</select>`,esc(s.hint||''))}
   else input=(s.sub?`<p class="hint">${esc(s.sub)}</p>`:'')+field(s.t,`<input type="${s.type==='secret'?'password':'text'}" name="v" value="${esc(v??'')}"${s.ph?` placeholder="${esc(s.ph)}"`:''} autocomplete="off" spellcheck="false">`,esc(s.hint||''));
   sheet({title:s.t.length>40?SETS.find(([,l])=>l.includes(s))[0]:s.t,wide:s.type==='long',body:input,onSave:async f=>{const raw=f.querySelector('[name=v]:checked')?.value??f.elements.v.value;
     const nv=s.type==='num'?Number(raw):s.type==='list'?String(raw).split('\n').map(x=>x.trim()).filter(Boolean):raw;
