@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.161"
+VERSION = "0.9.162"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -5765,6 +5765,48 @@ def jira_keys(given=(), *texts):
 def jira_url(key):
     base = str(config.get("jira_base_url") or "").strip().rstrip("/")
     return f"{base}/browse/{key}" if base else ""
+
+
+# A commit hash in a message names no repository, so the web UI asks here: the daemon looks for it in the git
+# repositories this machine's running agents work in, and says which ones have it.
+COMMIT_SHA = re.compile(r"[0-9a-f]{7,40}")
+
+
+def remote_web_url(remote):
+    """A remote's address as a web page (https://host/owner/repo), without any user or token in it; '' when unknown."""
+    r = str(remote or "").strip()
+    m = re.match(r"^https?://(?:[^@/\s]*@)?([^/\s]+)/(.+)$", r) or re.match(r"^(?:ssh://)?[^@/\s]+@([^:/\s]+)[:/](.+)$", r)
+    if not m:
+        return ""
+    host, path = m.group(1).split(":")[0], re.sub(r"\.git/?$", "", m.group(2).strip("/"))
+    return f"https://{host}/{path}" if host and path and ".." not in path else ""
+
+
+def commit_lookup(sha):
+    """(code, body): where a commit hash is found among the running agents' repositories, the most recent agent's first."""
+    sha = str(sha or "").strip().lower()
+    if not COMMIT_SHA.fullmatch(sha):
+        return 400, {"error": "a commit hash is 7 to 40 hex digits"}
+    with lock:
+        folders = list(dict.fromkeys(r.get("cwd", "") for r in sorted(sessions.values(), key=lambda r: -r.get("last_seen", 0))
+                                     if is_live(r) and not r.get("remote") and r.get("cwd")))[:40]
+    found, repos = [], set()
+    for folder in folders:
+        if not os.path.isdir(folder):
+            continue
+        code, common = git(folder, "rev-parse", "--path-format=absolute", "--git-common-dir", timeout=5)
+        if code != 0 or common in repos:
+            continue
+        repos.add(common)
+        code, out = git(folder, "show", "-s", "--format=%H%x00%an%x00%aI%x00%s", f"{sha}^{{commit}}", "--", timeout=5)
+        if code != 0 or out.count("\0") < 3:
+            continue
+        full, author, date, subject = out.split("\0", 3)
+        main = os.path.dirname(common) if os.path.basename(common) == ".git" else git(folder, "rev-parse", "--show-toplevel", timeout=5)[1]
+        web = remote_web_url(git(folder, "remote", "get-url", "origin", timeout=5)[1])
+        found.append({"repo": os.path.basename(main.rstrip("/\\")) or main, "folder": main, "hash": full, "author": author,
+                      "date": date, "subject": subject, "url": f"{web}/commit/{full}" if web else ""})
+    return 200, {"sha": sha, "found": found, "searched": len(repos)}
 
 
 def jira_tickets():
@@ -12449,6 +12491,10 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 return self.reply(200, {"tasks": sorted([t for t in tasks.values() if not key or key in (t.get("jira") or [])],
                                                         key=lambda t: -t["created"])[:500]})
+        if len(rest) == 2 and rest[0] == "commits" and method == "GET":
+            if not has("read"):
+                return self.reply(403, {"error": "the web UI looks up commits"})
+            return self.reply(*commit_lookup(rest[1]))
         if rest == ["jira"] and method == "GET":
             # Every ticket a task names, with its open and closed tasks; no_open_task marks the ones nothing works on now.
             return self.reply(200, {"tickets": jira_tickets(), "base_url": config.get("jira_base_url", "")})

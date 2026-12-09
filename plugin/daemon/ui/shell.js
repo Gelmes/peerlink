@@ -22,6 +22,9 @@ const md=src=>{const keep=[];const hold=h=>{keep.push(h);return `\u0001${keep.le
       .replace(/(?<![A-Za-z0-9/\\.:#-])([A-Z][A-Z0-9]{1,9})-([1-9]\d{0,6})(?![A-Za-z0-9/\\-])/g,(w,p)=>{
         const b=String(PL.state?.cfg?.jira_base_url||'').trim().replace(/\/+$/,'');
         return !b||PL.JIRA_NOT_KEYS.has(p)?w:hold(`<a href="${esc(b)}/browse/${encodeURIComponent(w)}" target="_blank" rel="noreferrer" title="Open ${w} in Jira">${w}</a>`)})
+      // Commit hashes (1e3ec04): a click asks the daemon which of your agents' repositories has it. Needs a digit and a
+      // letter, so a word like "defaced" or a number stays plain; not in a path, a color (#a1b2c3d) or a UUID.
+      .replace(/(?<![\w/\\.:#@-])[0-9a-f]{7,40}(?![\w/\\-])/g,w=>/\d/.test(w)&&/[a-f]/.test(w)?hold(PL.commitLink(w)):w)
       // peerlink's own ids, as agents write them: t195 opens the task, m2299 the message, r5 the rules. Not inside a
       // path or a longer word (C:\t22, t3x, r2d2).
       .replace(/(?<![\w/\\.:#-])([tmr])(\d{1,6})(?![\w/\\-])/g,(w,k,n)=>hold(k==='t'?PL.taskLink(w):k==='m'?PL.msgLink(w)
@@ -206,6 +209,18 @@ PL.agentLink=(key,label)=>{const x=PL.findAgent(key),text=esc(label??(x?x.name:k
 // Prefixes that look like Jira keys but aren't (UTF-8, SHA-256), as the daemon's JIRA_NOT_KEYS.
 PL.JIRA_NOT_KEYS=new Set(['UTF','SHA','ISO','RFC','AES','TLS','SSL','MD','USB','BLE','IEEE','CVE','HTTP','WPA','LTE','IP','IPV','PEP','ECMA','GPT','RS']);
 PL.taskLink=(tid,label)=>tid?`<a class="link" href="#tasks/${encodeURIComponent(tid)}">${esc(label??tid)}</a>`:'';
+PL.commitLink=sha=>`<a class="link mono" href="#" data-commit="${esc(sha)}" title="Find this commit">${esc(sha)}</a>`;
+document.addEventListener('click',async e=>{const a=e.target.closest?.('[data-commit]');if(!a)return;e.preventDefault();
+  const sha=a.dataset.commit,box=document.createElement('div');box.className='md';box.innerHTML='<p class="mut">Looking in your agents’ repositories…</p>';
+  PL.sheet.open({title:`Commit ${sha}`,body:box});
+  const copy=`<button type="button" class="btn btn-soft" data-agcopy="${esc(sha)}" data-agcopied="Hash copied">Copy hash</button>`;
+  let r;try{r=await PL.api('/api/commits/'+encodeURIComponent(sha))}catch{r={error:'the daemon did not answer'}}
+  if(r.error){box.innerHTML=`<p>Couldn't look it up: ${esc(r.error)}</p><p>${copy}</p>`;return}
+  box.innerHTML=r.found.length?r.found.map(c=>`<p><b>${esc(c.subject)}</b></p>
+    <p class="mut"><span class="mono">${esc(c.hash.slice(0,12))}</span> · ${esc(c.repo)} · ${esc(c.author)} · ${esc(new Date(c.date).toLocaleString())}</p>
+    <p class="mut mono">${esc(c.folder)}</p>
+    <p>${c.url?`<a class="btn btn-solid" href="${esc(c.url)}" target="_blank" rel="noreferrer">Open on ${esc(new URL(c.url).hostname)}</a> `:''}${copy}</p>`).join('<hr>')
+    :`<p>None of the ${r.searched} repositor${r.searched===1?'y':'ies'} your running agents work in has ${esc(sha)}. It may be in another repository, or not fetched here yet.</p><p>${copy}</p>`});
 PL.msgLink=(mid,label)=>mid?`<a class="link" href="#messages/${encodeURIComponent(mid)}">${esc(label??mid)}</a>`:'';
 PL.schedLink=(cid,label)=>cid?`<a class="link" href="#schedules/${encodeURIComponent(cid)}">${esc(label??cid)}</a>`:'';
 PL.go=hash=>{if(location.hash===hash)PL.render();else location.hash=hash};

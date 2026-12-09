@@ -103,5 +103,28 @@ class JiraTest(unittest.TestCase):
         self.assertEqual((feed[fyi]["state"], feed[ask]["state"]), ("dismissed", "open"))
 
 
+    def test_a_commit_hash_is_found_in_the_repositories_agents_work_in(self):
+        import subprocess
+        repo = self.rig.folder("app")
+        g = lambda *a: subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True, check=True).stdout.strip()
+        g("init", "-q")
+        g("-c", "user.name=alex", "-c", "user.email=alex@example.com", "commit", "-q", "--allow-empty", "-m", "Fix the login timeout")
+        g("remote", "add", "origin", "https://alex:secret@github.com/acme/app.git")
+        sha = g("rev-parse", "HEAD")
+        self.rig.agent("dev", folder=repo)
+        self.rig.agent("ops")  # a folder that isn't a repository is skipped
+        out = self.rig.user("GET", f"/api/commits/{sha[:7]}")
+        self.assertEqual(len(out["found"]), 1, out)
+        c = out["found"][0]
+        self.assertEqual((c["hash"], c["subject"], c["author"], c["repo"]), (sha, "Fix the login timeout", "alex", "app"))
+        self.assertEqual(c["url"], f"https://github.com/acme/app/commit/{sha}", "no user or token in the link")
+        self.assertEqual(self.rig.user("GET", "/api/commits/0000000abc")["found"], [])
+        code, _ = self.rig.call("GET", "/api/commits/not-a-hash", user=True)
+        self.assertEqual(code, 400)
+        dev = self.rig.agents[0]
+        code, _ = dev.call("GET", "/api/commits/" + sha)
+        self.assertEqual(code, 403, "only the web UI looks commits up")
+
+
 if __name__ == "__main__":
     unittest.main()
