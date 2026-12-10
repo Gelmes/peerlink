@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.163"
+VERSION = "0.9.164"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -6432,6 +6432,9 @@ def session_row(rec, places):
             "title": _clip(rec.get("headline") or rec.get("summary") or "", 120),
             "last_message": rec.get("last_message", ""),
             "last_activity": last or None,
+            # The model its session runs (as its heartbeat says, so a /model shows without a turn) and the effort its
+            # last request ran on; "" until it has said.
+            "model": rec.get("model", ""), "effort": rec.get("effort", ""),
             "prompt": public_prompt(p)}
 
 
