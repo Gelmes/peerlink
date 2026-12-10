@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.164"
+VERSION = "0.9.165"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -10367,6 +10367,7 @@ def sweep_park(now):
     for a in agents.values():
         if a.get("parked") and agent_session(a["id"]):
             a.pop("parked")
+            a["active"] = now  # back, by a message or by your hand: its idle clock starts now, or it's parked again at once
             save_agents()
     days = int(config.get("park_idle_days") or 0)
     if not config.get("auto_park") or days <= 0:
@@ -10379,8 +10380,13 @@ def sweep_park(now):
         a = agents.get(rec.get("agent") or "")
         if a is None:
             continue
-        if not a.get("active"):
+        # A new Claude Code process for it (you resumed or restarted it) starts its clock over; the daemon restarting
+        # doesn't, since the agent keeps its process.
+        pid = rec.get("pid")
+        if not a.get("active") or (pid and a.get("pid") != pid):
             a["active"] = now  # its clock starts now: nothing older is known
+            if pid:
+                a["pid"] = pid
             save_agents()
             continue
         waiting = [m["ts"] for m in inboxes.get(rec["id"], [])] + [m["ts"] for m, _ in handed.get(rec["id"], {}).values()]
