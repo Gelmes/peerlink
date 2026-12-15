@@ -8794,7 +8794,22 @@ def launch_hc(hc, claude, sp):
     argv += claude_argv(claude, launch_args(sp))
     r = subprocess.run(argv, timeout=20, capture_output=True, text=True)
     if r.returncode != 0:
-        return "", (r.stderr or r.stdout).strip()[:300] or f"hc exited with {r.returncode}"
+        err = (r.stderr or r.stdout).strip()
+        try:
+            taken = (json.loads(err).get("error") or {}).get("kind") == "name_taken"
+        except (ValueError, AttributeError):
+            taken = False
+        if taken:
+            # A terminal started for this before is still there (it outlives a reboot): its agent hasn't joined yet,
+            # so don't start a second; say what it's waiting at, as hc reports it.
+            held = next((t for t in hc_terminals() if t.get("name") == name[:32] and t.get("state", "live") == "live"), None)
+            if held:
+                sp["hc"] = held["address"]
+                st = held.get("status") if isinstance(held.get("status"), dict) else {}
+                if st.get("state") == "blocked" and st.get("msg"):
+                    return "", f"Claude Code there is waiting at \"{_clip(st['msg'], 80)}\": run hc attach {held['address']} and answer it"
+                return f"still starting in the herdr app (hc attach {held['address']})", ""
+        return "", err[:300] or f"hc exited with {r.returncode}"
     try:
         out = json.loads(r.stdout)
         address = out.get("address") or (out.get("terminal") or {}).get("address") or ""
@@ -8819,13 +8834,16 @@ def launch(sp):
         return "", "Claude Code (claude) isn't on this machine's PATH"
     # herdr is optional: used only when it's installed and not turned off; nothing else in peerlink needs it.
     hc = find_hc() if config.get("use_herdr", True) else ""
+    hc_err = ""
     if hc:
         try:
             how, err = launch_hc(hc, claude, sp)
             if how:
                 return how, ""
+            hc_err = err
             log("spawn", sp["id"], "hc couldn't start it, trying tmux:", err)
         except (OSError, subprocess.SubprocessError) as err:
+            hc_err = str(err)
             log("spawn", sp["id"], "hc couldn't start it, trying tmux:", err)
     tmux = shutil.which("tmux") or next((p for p in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux") if os.access(p, os.X_OK)), "")
     try:
@@ -8850,7 +8868,8 @@ def launch(sp):
             return "in a new Terminal window", ""
     except (OSError, subprocess.SubprocessError) as err:
         return "", f"could not start it: {err}"
-    return "", "starting an agent needs tmux on this machine"
+    # With herdr installed, its answer is the reason, not tmux's absence (Windows has no tmux).
+    return "", f"the herdr app couldn't start it: {hc_err}" if hc_err else "starting an agent needs tmux on this machine"
 
 
 # -- After a reboot ----------------------------------------------------------------------------------------------
@@ -9321,6 +9340,15 @@ def resume_one(a, cmdlines=None):
     sp = {"id": "resume-" + a["sid"][:8], "dir": a["cwd"], "name": a.get("name") or "", "space": a.get("space") or "",
           "requester": {"name": "peerlink", "cwd": a["cwd"]}, "resume": a["sid"]}
     return launch(sp)
+
+
+def reboot_will_resume(name, folder):
+    """Whether the question after a reboot, pending or being carried out, is about to resume this agent. Called with
+    the lock held."""
+    if not name or not (resume_ask.get("status") == "pending" or (resume_ask.get("status") == "approved" and not resume_ask.get("note"))):
+        return False
+    return any(str(a.get("name") or "").lower() == name.lower() and a.get("cwd") and same_place(a["cwd"], folder)
+               for a in resume_ask.get("agents") or [])
 
 
 def resume_all(ask, gap_s=2):
@@ -9999,6 +10027,11 @@ def fire_schedule(c, now):
     log("schedule", c["id"], "ran:", c["note"])
     # One start per folder at a time: a second run while the first agent is still starting waits for it.
     if agent or not c["start"] or now - starting.get(c["folder"], 0) < 120:
+        return None
+    if reboot_will_resume(c.get("agent") or "", c["folder"]):
+        # Right after a reboot its agent is on the resume list: starting it now would race that resume for its
+        # conversation and terminal. The prompt waits for it, as for any agent that isn't running.
+        log("schedule", c["id"], "not starting", c["agent"], "- the reboot's resume brings it back")
         return None
     starting[c["folder"]] = now
     claims = name_claims.setdefault(c["folder"], [])
