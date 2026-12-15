@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -233,6 +234,57 @@ class AfterARestart(unittest.TestCase):
         self.team(rig)
         rig.crash()
         self.assertIsNone(self.question(rig))
+
+
+class StartsAroundAReboot(unittest.TestCase):
+    """A schedule that fires before the reboot's resume, and a start whose herdr terminal outlived the reboot."""
+
+    def setUp(self):
+        self.saved = dict(d.resume_ask)
+        self.addCleanup(lambda: (d.resume_ask.clear(), d.resume_ask.update(self.saved)))
+
+    def test_a_schedule_doesnt_start_the_agent_the_resume_brings_back(self):
+        d.resume_ask.clear()
+        d.resume_ask.update({"id": "b1", "status": "pending", "note": "", "agents": [{"name": "web", "cwd": HERE, "sid": "s"}]})
+        with d.lock:
+            self.assertTrue(d.reboot_will_resume("WEB", HERE))
+            self.assertFalse(d.reboot_will_resume("other", HERE))
+            d.resume_ask.update(status="approved")  # being carried out
+            self.assertTrue(d.reboot_will_resume("web", HERE))
+            d.resume_ask.update(note="resumed 1")  # done: a later run starts it as usual
+            self.assertFalse(d.reboot_will_resume("web", HERE))
+            d.resume_ask.update(status="denied", note="")
+            self.assertFalse(d.reboot_will_resume("web", HERE))
+
+    def hc_run(self, out, terminals):
+        class R:
+            returncode, stdout, stderr = 1, "", out
+        with unittest.mock.patch.object(d.subprocess, "run", return_value=R()), \
+                unittest.mock.patch.object(d, "hc_terminals", return_value=terminals), \
+                unittest.mock.patch.object(d, "hc_app_space", return_value=""):
+            sp = {"id": "c1", "dir": HERE, "name": "web"}
+            return d.launch_hc("hc", "claude", sp), sp
+
+    def test_a_terminal_already_holding_the_name_is_that_start_not_a_failure(self):
+        taken = json.dumps({"error": {"kind": "name_taken", "message": "a live terminal is already named \"web-c1\""}})
+        (how, err), sp = self.hc_run(taken, [{"address": "t1h", "name": "web-c1", "state": "live", "status": {"state": "idle"}}])
+        self.assertEqual((how, err, sp["hc"]), ("still starting in the herdr app (hc attach t1h)", "", "t1h"))
+        blocked = {"state": "blocked", "kind": "permission", "msg": "trust this folder"}
+        (how, err), _ = self.hc_run(taken, [{"address": "t1h", "name": "web-c1", "state": "live", "status": blocked}])
+        self.assertEqual(how, "")
+        self.assertIn('waiting at "trust this folder": run hc attach t1h', err)
+        (how, err), _ = self.hc_run("boom", [])
+        self.assertEqual((how, err), ("", "boom"))
+
+    def test_with_herdr_and_no_tmux_the_reason_is_herdrs(self):
+        with unittest.mock.patch.dict(os.environ, {"PEERLINK_TEST_LAUNCH": ""}), \
+                unittest.mock.patch.object(d, "find_claude", return_value="claude"), \
+                unittest.mock.patch.object(d, "find_hc", return_value="hc"), \
+                unittest.mock.patch.object(d, "launch_hc", return_value=("", "no room")), \
+                unittest.mock.patch.object(d.shutil, "which", return_value=None), \
+                unittest.mock.patch.object(d.os, "access", return_value=False), \
+                unittest.mock.patch.object(d.sys, "platform", "win32"):
+            self.assertEqual(d.launch({"id": "c1", "dir": HERE}), ("", "the herdr app couldn't start it: no room"))
 
 
 if __name__ == "__main__":
