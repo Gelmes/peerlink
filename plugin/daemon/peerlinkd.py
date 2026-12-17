@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.166"
+VERSION = "0.9.167"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -6366,7 +6366,8 @@ def public_prompt(p):
 
 def agent_prompting(sid, b):
     """The plugin says a prompt opened in this agent's terminal ({kind: "permission", tool, input}, or from a
-    Notification {kind: "permission", message, source: "notification"}), or closed ({clear: true}, with the tool it
+    Notification {kind: "permission", message, source: "notification"}, plus tool and input, or desk and summary,
+    when the plugin knows what is on screen), or closed ({clear: true}, with the tool it
     was for when known: a different tool's run leaves it open). (code, body)."""
     with lock:
         rec = sessions.get(sid)
@@ -6381,9 +6382,20 @@ def agent_prompting(sid, b):
         if b.get("kind") != "permission":
             return 400, {"error": "kind: permission (questions come through /asking), or clear: true"}
         if b.get("source") == "notification":
-            # A Notification right after its PermissionRequest is the same prompt.
+            # A Notification right after its PermissionRequest is the same prompt. Alone, it says only "Claude needs
+            # your permission": the plugin adds what is on screen when it knows. Its own question (desk: a rule change
+            # to confirm) has the question's text and is answered at the desk; otherwise the tool call running now.
             if not cur:
-                rec["prompt"] = new_prompt("permission", tool="", summary=_clip(b.get("message"), 200), detail="")
+                tool = str(b.get("tool") or "")[:120]
+                inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                if b.get("desk"):
+                    rec["prompt"] = new_prompt("desk", tool=tool, summary=_clip(b.get("summary") or b.get("message"), 200),
+                                               detail=_clip(b.get("summary"), 6000))
+                else:
+                    rec["prompt"] = new_prompt("permission", tool=tool,
+                                               summary=(tool and tool_summary(tool, inp)) or _clip(b.get("message"), 200),
+                                               detail=tool_detail(tool, inp) if tool else "")
+                log("agent", display_name(rec), "prompt", rec["prompt"]["id"], rec["prompt"]["kind"], tool or "(notification)")
             return 200, {"prompt": public_prompt(rec.get("prompt"))}
         tool = str(b.get("tool") or "")[:120]
         if tool == "AskUserQuestion" and cur and cur["kind"] == "question":
@@ -6998,7 +7010,7 @@ def push_wanted():
             aid = rec.get("agent") or agent_of.get(rec["id"]) or rec["id"]
             name = display_name(rec)
             what = ("has a plan to approve" if p["kind"] == "plan" else "asks" if p["kind"] == "question"
-                    else f"wants to use {p['tool']}" if p.get("tool") else "needs your permission")
+                    else "asks you to confirm, at the desk" if p["kind"] == "desk" else f"wants to use {p['tool']}" if p.get("tool") else "needs your permission")
             out[f"prompt-{aid}"] = {"type": "approval", "title": f"[{HOSTNAME}] {name} {what}", "body": _clip(p.get("summary"), 300),
                                     "tag": f"prompt-{aid}", "data": {"agent": aid, "prompt": p["id"], "kind": p["kind"], "host": HOSTNAME}}
         senders = {m["id"]: m.get("from", "") for m in messages[-500:] if m.get("expects_reply")}
@@ -12190,7 +12202,7 @@ class Handler(BaseHTTPRequestHandler):
                     if rec.get("busy") and not b["busy"]:
                         discord_turn_done(rec)
                         # No permission dialog outlives its turn, should the plugin's clear have been lost.
-                        if (rec.get("prompt") or {}).get("kind") in ("permission", "plan"):
+                        if (rec.get("prompt") or {}).get("kind") in ("permission", "plan", "desk"):
                             rec.pop("prompt", None)
                     set_busy(rec, b["busy"])
                 if b.get("activity"):
