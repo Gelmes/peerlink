@@ -130,7 +130,9 @@ DIR_MEMORY_S = 14 * 86400
 LAUNCHER_PATH = os.path.join(HOME, "bin", "peerlink")
 LAUNCH_JSON = os.path.join(HOME, "launch.json")
 LINK_TTL_S = 60
-WEB_SESSION_TTL_S = 12 * 3600
+WEB_SESSION_TTL_S = 30 * 86400  # from the last use: a browser you keep using stays signed in
+WEB_SESSION_SAVE_S = 3600  # a used sign-in is pushed back at most this often, so a busy page doesn't rewrite the file
+WEB_COOKIE_MAX_AGE_S = 400 * 86400  # the browser keeps the cookie; the daemon decides when it stops working
 COOKIE = "peerlink_session"
 PORT = int(os.environ.get("PEERLINK_PORT", "7899"))
 HOSTNAME = os.environ.get("PEERLINK_HOSTNAME") or socket.gethostname().split(".")[0]  # set: two daemons on one machine, in tests
@@ -11771,8 +11773,11 @@ class Handler(BaseHTTPRequestHandler):
             if name == COOKIE:
                 sid = cookie_id(value)
                 with lock:
-                    exp = web_sessions.get(sid)
-                    if exp and exp > time.time():
+                    exp, now = web_sessions.get(sid), time.time()
+                    if exp and exp > now:
+                        if now + WEB_SESSION_TTL_S - exp > WEB_SESSION_SAVE_S:
+                            web_sessions[sid] = now + WEB_SESSION_TTL_S
+                            save_web_sessions()
                         return sid
         return None
 
@@ -11842,7 +11847,7 @@ class Handler(BaseHTTPRequestHandler):
             cookie = redeem(q.get("t", [""])[0])
             if not cookie:
                 return self.page(403, "Link expired", "That link has expired or was already used. Run <code>/peerlink web</code> in Claude Code, or <code>peerlink web</code> in a shell, for a new one.")
-            attrs = f"{COOKIE}={cookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age={WEB_SESSION_TTL_S}"
+            attrs = f"{COOKIE}={cookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age={WEB_COOKIE_MAX_AGE_S}"
             return self.reply(302, "", "text/plain", {"Set-Cookie": attrs, "Location": "/"})
 
         # A paired app on this machine (clientlink.py): its own token, never the key or a browser's cookie.

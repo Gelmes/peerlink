@@ -115,6 +115,23 @@ class AdminTest(unittest.TestCase):
         code, _, _ = self.raw(rig, "GET", "/api/status", {"Cookie": f"peerlink_session={old}"})
         self.assertEqual(code, 401)
 
+    def test_a_browser_that_keeps_using_the_page_stays_signed_in_and_one_left_alone_is_signed_out(self):
+        rig = Rig(env={"PEERLINK_TEST": "0", "PEERLINK_TEST_ANSWER": "no"})
+        used, idle = "a-cookie-in-use", "a-cookie-left-alone"
+        h = lambda c: hashlib.sha256(c.encode()).hexdigest()  # noqa: E731
+        with open(os.path.join(rig.home, "web_sessions.json"), "w") as f:
+            json.dump({h(used): time.time() + 60, h(idle): time.time() - 1}, f)
+        rig.__enter__()
+        self.addCleanup(rig.__exit__, None, None, None)
+        code, _, _ = self.raw(rig, "GET", "/api/status", {"Cookie": f"peerlink_session={used}"})
+        self.assertEqual(code, 200)
+        with open(os.path.join(rig.home, "web_sessions.json")) as f:
+            kept = json.load(f)
+        self.assertEqual(list(kept), [h(used)])
+        self.assertGreater(kept[h(used)], time.time() + 29 * 86400)
+        code, _, _ = self.raw(rig, "GET", "/api/status", {"Cookie": f"peerlink_session={idle}"})
+        self.assertEqual(code, 401)
+
     def test_discord_settings_are_yours_from_the_browser_only(self):
         rig = self.rig("no")
         code, out = rig.call("PUT", "/api/discord", {"allowed_users": ["123456789012345678"]})
