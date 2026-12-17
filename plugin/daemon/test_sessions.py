@@ -167,6 +167,30 @@ class SessionsTest(unittest.TestCase):
         got = next_session()
         self.assertEqual((got["state"], got["prompt"]["summary"]), ("waiting", "make"))
 
+    def test_a_permission_notification_on_its_own_says_what_it_is_for(self):
+        drive = self.paired("drive")
+        # The tool call running when it came: named, with its input, as a PermissionRequest's would be.
+        p = self.prompting(kind="permission", source="notification", message="Claude needs your permission",
+                           tool="mcp__x__deploy", input={"target": "staging"})
+        self.assertEqual((p["kind"], p["tool"]), ("permission", "mcp__x__deploy"))
+        self.assertIn("staging", p["summary"])
+        self.assertIsNone(self.prompting(clear=True))
+        # Nothing known: the notification's own words, as before.
+        self.assertEqual(self.prompting(kind="permission", source="notification", message="Claude needs your permission")["summary"],
+                         "Claude needs your permission")
+        self.assertIsNone(self.prompting(clear=True))
+        # peerlink's own question (a rule change): its text, answered only at the desk.
+        ask = 'Rules lead builder asks to add rule r9 "Always run the tests" for every space. Allow it?'
+        p = self.prompting(kind="permission", source="notification", message="Claude needs your permission",
+                           desk=True, tool="Rule", summary=ask)
+        self.assertEqual((p["kind"], p["tool"], p["summary"], p["detail"]), ("desk", "Rule", ask, ask))
+        aid = self.row(drive)["id"]
+        code, out = self.app("POST", f"/sessions/{aid}/prompt", drive, {"prompt_id": p["id"], "decision": "allow"})
+        self.assertEqual(code, 409, out)
+        self.assertIn("at the desk", out["error"])
+        self.assertEqual(self.keys(), [])
+        self.assertIsNone(self.prompting(clear=True))
+
     def test_an_app_with_drive_allows_a_permission_prompt_by_pressing_1(self):
         p = self.prompting(kind="permission", tool="Bash", input={"command": "rm -rf build"})
         self.screens([PERMISSION, "done"])

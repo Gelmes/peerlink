@@ -6,7 +6,7 @@ const REPLY_HINT = '(Reply with send_message, reply_to the id, only if a reply i
 
 const DAEMON = 'http://127.0.0.1:7899'
 // The daemon this plugin ships; an older one running is replaced.
-const DAEMON_VERSION = '0.9.166'
+const DAEMON_VERSION = '0.9.167'
 // Recent work in this folder (Claude Code's own titles, commits) counts this far back.
 const HISTORY_DAYS = 14
 
@@ -108,6 +108,9 @@ let myName = ''
 let duplicateOf = ''
 // Questions the plugin itself puts on screen (a rule change to confirm): those stay in this terminal only.
 let ownAsk = 0
+// That question's text, and the main agent's tool call running now: what a permission Notification on its own is about.
+let ownAskText = ''
+let runningTool: { tool: string, input: Record<string, unknown> } | undefined
 // The tool whose permission prompt this session reported open (POST /prompting), so paired apps see it waiting; '' for none.
 let promptTool = ''
 let busy = false
@@ -2177,6 +2180,8 @@ export const register: Register = (on, options) => {
     if ((e as any).agentId !== undefined) return next(e)
     const tool = String((e as any).tool ?? '')
     activity = tool === 'AskUserQuestion' ? 'asking' : 'tools'
+    const { tool: _t, agentId: _a, input: inner, ...flat } = e as any
+    runningTool = { tool, input: clipInput(inner && typeof inner === 'object' ? inner : flat) }
     // A question box in this terminal reaches your Inbox (and phone, Discord) too: answered there, the daemon closes the box.
     const questions = tool === 'AskUserQuestion' && !ownAsk ? ((e as any).questions ?? (e as any).input?.questions) : undefined
     if (Array.isArray(questions) && sessionId && !duplicateOf) await call($, 'POST', `/api/sessions/${sessionId}/asking`, { questions }).catch(() => undefined)
@@ -2185,6 +2190,7 @@ export const register: Register = (on, options) => {
     } finally {
       if (Array.isArray(questions) && sessionId && !duplicateOf) await call($, 'POST', `/api/sessions/${sessionId}/asking`, { questions: null }).catch(() => undefined)
       if (promptTool === tool) promptClosed($, tool) // denied at its prompt, or done
+      if (runningTool?.tool === tool) runningTool = undefined
       activity = 'thinking'
     }
   })
@@ -2204,8 +2210,11 @@ export const register: Register = (on, options) => {
   })
 
   on('classic.Notification', async ($, e, next) => {
-    if (sessionId && !duplicateOf && (e as any).notification_type === 'permission_prompt')
-      void call($, 'POST', `/api/sessions/${sessionId}/prompting`, { kind: 'permission', source: 'notification', message: String((e as any).message ?? '') }).catch(() => undefined)
+    // On its own it says only "Claude needs your permission": add what it is for, so an app can show it.
+    if (sessionId && !duplicateOf && (e as any).notification_type === 'permission_prompt') {
+      const what = ownAsk ? { desk: true, tool: 'Rule', summary: ownAskText } : runningTool ?? {}
+      void call($, 'POST', `/api/sessions/${sessionId}/prompting`, { kind: 'permission', source: 'notification', message: String((e as any).message ?? ''), ...what }).catch(() => undefined)
+    }
     return next(e)
   })
 
@@ -2429,10 +2438,12 @@ export const register: Register = (on, options) => {
       // An agent can run unattended: a question nobody answers within RULE_ASK_MS counts as dismissed, so the turn goes on.
       // Answered only on this screen: never sent on to the Inbox like the model's own questions.
       ownAsk++
-      const asked = $.ui.ask(`Rules lead ${myName || 'this agent'} asks to ${ask.data.change}. Allow it?`, { options: ['Approve', 'Deny'], header: 'Rule' })
-      asked.catch(() => {}).finally(() => ownAsk--)
+      ownAskText = `Rules lead ${myName || 'this agent'} asks to ${ask.data.change}. Allow it?`
+      const asked = $.ui.ask(ownAskText, { options: ['Approve', 'Deny'], header: 'Rule' })
+      asked.catch(() => {}).finally(() => { if (!--ownAsk) promptClosed($) })
       const answer = await Promise.race([asked, $.clock.sleep(RULE_ASK_MS).then(() => null)]).catch(() => null)
       if (answer === null) {
+        promptClosed($) // an app's card for it goes: an answer now does nothing
         if (op === 'add') return text(`Nobody answered in this terminal (an answer still on screen there now does nothing). ${await proposeRule($, rule)}`)
         return text('Not changed: nobody answered in this terminal. The question may still be on screen: an answer there now does nothing. Ask your user to try again, or they change it in the web UI.')
       }
