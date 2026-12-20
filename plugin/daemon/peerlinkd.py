@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.168"
+VERSION = "0.9.169"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -12176,7 +12176,12 @@ class Handler(BaseHTTPRequestHandler):
                     # A plugin that reloaded as it restarted the daemon has forgotten its name too: the agent this
                     # session belongs to still has it.
                     kept = (agents.get(agent_of.get(sid) or "") or {}).get("name")
-                    given = (not moved and (b.get("had_name") or kept)) or (config.get("folder_names") or {}).get(b.get("cwd") or "")
+                    # The folder's name, when the agent that has it isn't running: one running there (a fresh session
+                    # beside it, a fork of another agent's chat) is someone else, and goes by the folder, not as name-2.
+                    named = (config.get("folder_names") or {}).get(b.get("cwd") or "")
+                    if named and any(r["id"] != sid and is_live(r) and display_name(r).lower() == named.lower() for r in sessions.values()):
+                        named = None
+                    given = (not moved and (b.get("had_name") or kept)) or named
                     # One the daemon started for a schedule comes up as the agent the schedule is for.
                     claims = name_claims.get(b.get("cwd") or "")
                     if claims and not b.get("succeeds"):

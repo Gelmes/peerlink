@@ -638,6 +638,28 @@ class ScenarioTest(unittest.TestCase):
         self.assertEqual(register(loop.sid, "pixel", pixel.cwd, "pixel-2"), "pixel-2")
         self.assertEqual(lead.peers()["loop"]["cwd"], loop.cwd)
 
+    def test_a_new_session_beside_the_agent_its_folder_is_named_after_goes_by_the_folder_not_name_2(self):
+        # A Projects folder named after the agent you renamed there (loop); its lead works there too. A session opened
+        # there (a fork of the lead's chat, an empty one) is neither: it goes by the folder, not as loop-2.
+        rig = self.rig()
+        folder = rig.folder("projects")
+        loop = Agent(rig, "projects", folder)
+        loop.register()
+        rig.user("POST", f"/api/sessions/{loop.sid}/config", {"nickname": "loop"})
+        lead = Agent(rig, "lead", folder)
+        lead.register()
+
+        def register(sid, had=None):
+            code, out = rig.call("POST", "/api/sessions", {"id": sid, "name": "projects", "had_name": had, "cwd": folder, "plugin": "rig"})
+            self.assertEqual(code, 200, out)
+            return out["name"]
+        self.assertEqual(register(str(uuid.uuid4())), "projects")
+        self.assertEqual(register(str(uuid.uuid4())), "projects-2")
+        self.assertEqual(register(lead.sid, "lead"), "lead", "the lead keeps its own name")
+        # With loop not running, the next session there is loop again, as a folder's name has always meant.
+        loop.quit()
+        self.assertEqual(register(str(uuid.uuid4())), "loop")
+
     def test_a_plugin_that_reloads_as_it_restarts_the_daemon_keeps_its_agents_name(self):
         # A hired worker named shop-client in app-wt-x: its plugin reloaded onto a new version and restarted the daemon
         # in the same moment, so neither remembered the name, and it came back as its folder's.
