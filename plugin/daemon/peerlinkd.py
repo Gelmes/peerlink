@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.167"
+VERSION = "0.9.168"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -88,6 +88,7 @@ import transcripts  # noqa: E402
 import webpush  # noqa: E402
 import termpty  # noqa: E402
 import websock  # noqa: E402
+import peerlink_agy  # noqa: E402
 import gitdiff  # noqa: E402
 import slashcmds  # noqa: E402
 import usage  # noqa: E402
@@ -96,7 +97,7 @@ import appfiles  # noqa: E402
 # A fingerprint of the daemon's code: this file and the modules beside it together.
 _h = hashlib.sha256()
 CODE_FILES = ("peerlinkd.py", "chatlink.py", "discordlink.py", "telegramlink.py", "slacklink.py", "teamslink.py", "agentslink.py",
-              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py", "webpush.py", "termpty.py", "websock.py", "gitdiff.py", "slashcmds.py", "usage.py", "appfiles.py")
+              "cronlib.py", "webui.py", "clientlink.py", "herdr_sync.py", "herdr_mod.py", "reboot.py", "transcripts.py", "webpush.py", "termpty.py", "websock.py", "gitdiff.py", "slashcmds.py", "usage.py", "appfiles.py", "peerlink_agy.py", "peerlink_mcp.py")
 for _name in CODE_FILES:
     with open(os.path.join(_here, _name), "rb") as _f:
         _h.update(_f.read())
@@ -8129,15 +8130,38 @@ def launch_opts(sp):
     return {k: sp[k] for k in ("model", "effort") if sp.get(k)}
 
 
+def is_agy(sp):
+    """A launch of an Antigravity CLI agent: asked for as one, or resuming an agy conversation."""
+    return sp.get("cli") == "agy" or peerlink_agy.is_agy_sid(sp.get("resume"))
+
+
+def agent_cli(kind):
+    """("", "") for Claude Code, ("agy", "") for Antigravity CLI, or ("", why not)."""
+    kind = str(kind or "claude").strip().lower()
+    if kind in ("claude", "claude-code"):
+        return "", ""
+    if kind not in ("agy", "antigravity", "gemini"):
+        return "", f"agent is claude or agy, not {kind}"
+    if not peerlink_agy.find_agy():
+        return "", "Antigravity CLI (agy) isn't installed on this machine"
+    if not find_hc() or not config.get("use_herdr", True):
+        return "", "agy agents run in a herdr terminal, and herdr's hc isn't installed here (or use_herdr is off)"
+    return "agy", ""
+
+
 def launch_args(sp):
     """The flags a spawn asked for, after any of your own alias's: Claude Code takes the last one given. An agent
     resumed after a reboot gets --resume and its session id, nothing else: it starts as your own claude would."""
+    if is_agy(sp):
+        return peerlink_agy.agy_args(sp)
     if sp.get("resume"):
         return ["--resume", sp["resume"]]
     return [a for k in ("model", "effort") if sp.get(k) for a in (f"--{k}", sp[k])]
 
 
 def launch_note(sp):
+    if is_agy(sp):
+        return f" It starts Antigravity CLI: agy {' '.join(launch_args(sp))}."
     args = launch_args(sp)
     return f" It starts with {' '.join(args)}." if args else ""
 
@@ -8159,6 +8183,9 @@ def request_spawn(body):
         return 400, {"error": f"model '{model}' isn't a model name, like opus, sonnet or claude-opus-5-5"}
     if effort and effort not in EFFORTS:
         return 400, {"error": f"effort is one of {', '.join(EFFORTS)}"}
+    cli, why = agent_cli(body.get("agent"))
+    if why:
+        return 400, {"error": why}
     worktree = None
     if body.get("worktree"):
         worktree, why = plan_worktree(body["worktree"], folder)
@@ -8186,6 +8213,8 @@ def request_spawn(body):
               "status": "pending", "created": time.time(), "updated": time.time(), "note": ""}
         if worker:
             sp["worker"] = True
+        if cli:
+            sp["cli"] = cli
         if model:
             sp["model"] = model
         if effort:
@@ -8223,8 +8252,9 @@ def user_start(body, via):
     """You start an agent: from your browser, or an app you paired with manage. Nothing waits for approval, since you
     are the one asking: it starts at once, the way an approved spawn does (herdr, else tmux, else a Terminal window), in
     `space` when given. Never a worker, so the workers' cap and the night guard don't hold it back."""
-    if str(body.get("kind") or "claude") != "claude":
-        return 400, {"error": "only Claude Code agents start here (kind claude)"}
+    cli, why = agent_cli(body.get("kind"))
+    if why:
+        return 400, {"error": why.replace("agent is", "kind is")}
     folder = os.path.abspath(os.path.expanduser(str(body.get("dir") or ""))) if body.get("dir") else ""
     if not folder or not os.path.isdir(folder):
         return 400, {"error": f"{folder or 'dir'} isn't a folder on this machine"}
@@ -8248,6 +8278,8 @@ def user_start(body, via):
               "role": str(body.get("role") or "").strip()[:ROLE_MAX], "space": clean_space(body.get("space") or ""),
               "requester": {"id": "", "agent": "", "name": via, "cwd": ""}, "by_user": True,
               "status": "approved", "created": time.time(), "updated": time.time(), "note": ""}
+        if cli:
+            sp["cli"] = cli
         if model:
             sp["model"] = model
         if effort:
@@ -8823,7 +8855,7 @@ def herdr_syncer():
             log("herdr sync failed:", repr(err))
 
 
-def launch_hc(hc, claude, sp):
+def launch_hc(hc, claude, sp, program=None):
     """Start the agent in a herdr terminal: (how, "") or ("", why not). It outlives the terminal the daemon was
     started from, and is removed once it exits, so a retired agent's terminal doesn't linger. Any agent that won't lead
     its space gets its space's lead's terminal as parent, so herdr nests it under the lead (a worker whose space has no
@@ -8850,7 +8882,7 @@ def launch_hc(hc, claude, sp):
         # A tab id the app doesn't know yet becomes a new tab with that id, so it can be named after the agent.
         tab = "tb" + secrets.token_hex(16)
         argv += ["--label", f"herdr.space={space}", "--label", f"herdr.tab={tab}"]
-    argv += claude_argv(claude, launch_args(sp))
+    argv += program or claude_argv(claude, launch_args(sp))
     r = subprocess.run(argv, timeout=20, capture_output=True, text=True)
     if r.returncode != 0:
         err = (r.stderr or r.stdout).strip()
@@ -8880,14 +8912,73 @@ def launch_hc(hc, claude, sp):
     return f"in the herdr app (hc attach {sp['hc']})", ""
 
 
+# What each agy launch is, by its id (a spawn's, a schedule's, a resume's): its MCP server asks for it
+# (GET /api/agy/whoami) to learn whose it is. In memory: one asks within seconds of starting.
+agy_launches = {}
+
+
+def agy_launch_info(sp):
+    return {"launch": sp["id"], "name": sp.get("name") or "", "space": sp.get("space") or "", "dir": sp["dir"],
+            "purpose": sp.get("purpose") or "", "spawn": sp["id"] if sp["id"] in spawns else "", "resume": sp.get("resume") or "",
+            "at": time.time()}
+
+
+def agy_python():
+    """The Python that runs peerlink's agy pieces: this daemon's, with a console (pythonw.exe would lose a hook's answer
+    on stdout, and agy's terminal)."""
+    python = sys.executable
+    if os.path.basename(python).lower() == "pythonw.exe":
+        python = os.path.join(os.path.dirname(python), "python.exe")
+    return python
+
+
+def agy_program(agy, sp):
+    """The command an hc terminal runs for an agy agent: agy, by way of peerlink_agy.py exec, with PEERLINK_AGY=<launch
+    id> in its environment, which agy hands to peerlink's MCP server and hooks (hc run sets no environment of its own,
+    and no shell is needed to set one)."""
+    # A daemon of its own (another home or port, as a test's): the agent's MCP server talks to this one.
+    env = {peerlink_agy.ENV: sp["id"], **{k: os.environ[k] for k in ("PEERLINK_HOME", "PEERLINK_PORT") if os.environ.get(k)}}
+    return [agy_python(), os.path.join(peerlink_agy.HERE, "peerlink_agy.py"), "exec", *[f"{k}={v}" for k, v in env.items()], "--",
+            agy, *launch_args(sp)]
+
+
+def launch_agy(sp):
+    """Start an Antigravity CLI agent in a herdr terminal: (how, "") or ("", why not). peerlink's agy plugin and MCP
+    entry are put in place first, and the folder is trusted for agy as Claude Code's would be."""
+    agy = peerlink_agy.find_agy()
+    if not agy:
+        return "", "Antigravity CLI (agy) isn't installed on this machine"
+    hc = find_hc() if config.get("use_herdr", True) else ""
+    if not hc:
+        return "", "agy agents run in a herdr terminal, and herdr's hc isn't installed here (or use_herdr is off)"
+    why = peerlink_agy.install(agy, agy_python())
+    if why:
+        return "", f"couldn't set up peerlink in agy: {why}"
+    if not peerlink_agy.trust_workspace(sp["dir"]):
+        log("spawn", sp["id"], "not marked trusted for agy (it has agy config of its own, or holds the home folder):", sp["dir"])
+    with lock:
+        agy_launches[sp["id"]] = agy_launch_info(sp)
+        for k in [k for k, v in agy_launches.items() if time.time() - v["at"] > 86400]:
+            agy_launches.pop(k, None)
+    try:
+        return launch_hc(hc, "", sp, program=agy_program(agy, sp))
+    except (OSError, subprocess.SubprocessError) as err:
+        return "", f"the herdr app couldn't start it: {err}"
+
+
 def launch(sp):
     """Start Claude Code in the folder: (how, "") when it started, ("", why not) when it didn't. In a herdr terminal
     when hc is installed, else tmux, else (on a Mac) a Terminal window."""
     sink = os.environ.get("PEERLINK_TEST_LAUNCH") if SCRATCH_HOME else None
     if sink:  # a test's daemon: what would start is a line in a file the test reads
         with open(sink, "a") as f:
-            f.write(json.dumps({"dir": sp["dir"], "args": launch_args(sp)}) + "\n")
+            f.write(json.dumps({"dir": sp["dir"], "args": launch_args(sp), **({"cli": "agy"} if is_agy(sp) else {})}) + "\n")
+        if is_agy(sp):
+            with lock:
+                agy_launches[sp["id"]] = agy_launch_info(sp)
         return "in the test's launch file", ""
+    if is_agy(sp):
+        return launch_agy(sp)
     claude = find_claude()
     if not claude:
         return "", "Claude Code (claude) isn't on this machine's PATH"
@@ -8945,7 +9036,10 @@ SESSION_ID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-
 
 
 def resumable(a):
-    return bool(SESSION_ID_RE.fullmatch(str(a.get("sid") or "")))
+    sid = str(a.get("sid") or "")
+    if peerlink_agy.is_agy_sid(sid):
+        sid = sid[len(peerlink_agy.SID_PREFIX):]
+    return bool(SESSION_ID_RE.fullmatch(sid))
 
 
 def is_client(rec):
@@ -9109,6 +9203,8 @@ def resume_in_terminal(a):
     shell in the agent's folder with nothing running in it: (how, "") or ("", why not)."""
     addr = herdr_sync.hc_address(a.get("terminal") or "")
     hc = find_hc() if config.get("use_herdr", True) else ""
+    if peerlink_agy.is_agy_sid(a.get("sid")):
+        return "", "an agy agent starts again in a terminal of its own"
     if not addr or not hc:
         return "", "no herdr terminal"
     info = hc_terminal(addr)
@@ -9480,7 +9576,7 @@ def start_spawn(sp, via):
             return
     sid = sp["id"]
     why = make_worktree(sp)
-    if not why and (sp.get("worktree") or not claude_config_in(sp["dir"])):
+    if not why and not is_agy(sp) and (sp.get("worktree") or not claude_config_in(sp["dir"])):
         # A folder Claude Code doesn't trust stops the new agent at its trust question with nobody watching, so it
         # never joins. Trusted for it: a worktree peerlink made, or a folder with no Claude settings, hooks or MCP
         # servers of its own (trusting one that has them would run them with nobody having looked).
@@ -12303,6 +12399,11 @@ class Handler(BaseHTTPRequestHandler):
         if rest == ["spawns"] and method == "POST":
             code, out = request_spawn(self.body())
             return self.reply(code, out)
+        if rest == ["agy", "whoami"] and method == "GET":
+            # An agy agent's MCP server, started with PEERLINK_AGY=<launch id>: what peerlink started it as.
+            with lock:
+                info = agy_launches.get((q.get("launch") or [""])[0])
+            return self.reply(200, dict(info)) if info else self.reply(404, {"error": "no agy agent was started with that id"})
         if rest == ["schedules"] and method == "GET":
             with lock:
                 return self.reply(200, {"schedules": [sched_view(c) for c in sorted(schedules.values(), key=lambda c: -c["created"])]})
