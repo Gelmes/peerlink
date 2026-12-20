@@ -39,6 +39,7 @@ PEERLINK_HOME=/tmp/peerlink-dev PEERLINK_PORT=7998 python3 plugin/daemon/peerlin
 - `plugin/daemon/ui/`: the web UI, a file per page, stitched together by `plugin/daemon/webui.py` with no build step. [ui/README.md](plugin/daemon/ui/README.md) says how a page is built.
 - `plugin/daemon/discordlink.py`: the Discord bot.
 - `plugin/daemon/peerlink_mcp.py`: the MCP endpoint for clients outside Claude Code.
+- `plugin/daemon/peerlink_agy.py`: Antigravity CLI (agy) agents: their MCP server, hooks and how the daemon starts them.
 
 [How it works](docs/reference.md#how-it-works) in the reference covers the design.
 
