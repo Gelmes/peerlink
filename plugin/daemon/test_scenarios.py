@@ -660,6 +660,39 @@ class ScenarioTest(unittest.TestCase):
         loop.quit()
         self.assertEqual(register(str(uuid.uuid4())), "loop")
 
+    def test_a_plugin_reload_that_leaves_its_old_copy_heartbeating_hands_the_agent_to_the_conversation(self):
+        # One Claude Code process (pid 4242) runs "poster". Its plugin reloads as the conversation takes a new id, and
+        # the old copy keeps heartbeating the old id: what's sent to poster must reach the new id, not the stale copy.
+        rig = self.rig()
+        folder = rig.folder("ig")
+        lead = rig.agent("lead")
+
+        def register(sid, had=None, pid=4242):
+            return rig.call("POST", "/api/sessions", {"id": sid, "name": "ig", "had_name": had, "cwd": folder, "plugin": "rig", "pid": pid})
+        old, new = str(uuid.uuid4()), str(uuid.uuid4())
+        self.assertEqual(register(old)[0], 200)
+        rig.user("POST", f"/api/sessions/{old}/config", {"nickname": "poster"})
+        agent = lead.peers()["poster"]["agent"]
+        code, out = register(new)  # the reloaded plugin: it knows only the new id
+        self.assertEqual((code, out["name"]), (200, "poster"))
+        self.assertEqual(lead.peers()["poster"]["id"], new)
+        self.assertEqual(lead.peers()["poster"]["agent"], agent)
+        # The stale copy's heartbeat finds its id gone, and registering it again from that process is refused.
+        self.assertEqual(rig.call("POST", f"/api/sessions/{old}/heartbeat", {"busy": False, "ack": [], "pid": 4242})[0], 404)
+        self.assertEqual(register(old)[0], 409)
+        lead.send(to="poster", text="Post the reel")
+        code, out = rig.call("POST", f"/api/sessions/{new}/heartbeat", {"busy": False, "ack": [], "pid": 4242})
+        self.assertIn("Post the reel", [m["text"] for m in out["inbox"]])
+        # After a daemon restart, whichever registers first, the conversation's id ends up as poster.
+        rig.restart()
+        self.assertEqual(register(old)[0], 200)
+        code, out = register(new)
+        self.assertEqual((code, out["name"]), (200, "poster"))
+        self.assertEqual(register(old)[0], 409)
+        # Another process in the folder is another agent, as ever.
+        code, out = register(str(uuid.uuid4()), pid=5151)
+        self.assertNotEqual(out["name"], "poster")
+
     def test_a_plugin_that_reloads_as_it_restarts_the_daemon_keeps_its_agents_name(self):
         # A hired worker named shop-client in app-wt-x: its plugin reloaded onto a new version and restarted the daemon
         # in the same moment, so neither remembered the name, and it came back as its folder's.
