@@ -50,7 +50,7 @@ if os.name == "nt":
 
     subprocess.Popen.__init__ = _no_window_init
 
-VERSION = "0.9.169"
+VERSION = "0.9.170"
 # The paired-app API contract (docs/reference.md, Paired apps): raised when a route an app may call changes in a way
 # that breaks it. Adding routes or fields doesn't raise it.
 API_VERSION = 1
@@ -4871,6 +4871,7 @@ def load_agents():
             agents[a["id"]] = a
         agent_of.update({k: v for k, v in data.get("sessions", {}).items() if v in agents})
         agent_seq[0] = int(data.get("seq") or 0)
+        succeeded_by.update({k: v for k, v in (data.get("succeeded_by") or {}).items() if isinstance(v, str)})
     except (KeyError, TypeError, AttributeError, ValueError):
         pass
     # Ids handed out before the counter was kept can live on where their agent no longer does: in a spawn, or a
@@ -4891,7 +4892,7 @@ def save_agents():
     for gone in list(agent_of)[:-AGENT_SESSIONS_KEPT]:
         agent_of.pop(gone)
     try:
-        write_json(AGENTS_PATH, {"agents": list(agents.values()), "sessions": agent_of, "seq": agent_seq[0]})
+        write_json(AGENTS_PATH, {"agents": list(agents.values()), "sessions": agent_of, "seq": agent_seq[0], "succeeded_by": succeeded_by})
     except OSError as err:
         log("could not save agents:", err)
 
@@ -5096,6 +5097,17 @@ def duplicate_of(had, pid):
     if str(had["pid"]) == str(pid) or not pid_alive(had["pid"]):
         return None
     return had
+
+
+def same_process(sid, b):
+    """The live session, other than sid, that the process registering sid (b's pid, in b's folder) already runs as:
+    None when there's none, or no pid to go by."""
+    pid = str(b.get("pid") or "")
+    if not pid or pid == "0":
+        return None
+    same = [r for r in sessions.values() if r["id"] != sid and is_live(r) and str(r.get("pid") or "") == pid
+            and r.get("cwd") == (b.get("cwd") or "")]
+    return max(same, key=lambda r: r["last_seen"]) if same else None
 
 
 def where_of(rec):
@@ -12145,6 +12157,17 @@ class Handler(BaseHTTPRequestHandler):
                     duplicate_warning(had, b)
                     return self.reply(409, {"error": "this conversation is already open in another process",
                                             "duplicate": {"name": display_name(had), "where": where_of(had), "pid": had.get("pid")}})
+                # One Claude Code process runs one conversation. A plugin that reloaded can leave its old copy
+                # heartbeating the conversation's earlier id, taking messages it can't type in: the id that process
+                # registers now carries the agent on, and the old one coming back from it is that stale copy.
+                same = None if b.get("succeeds") or sid in sessions else same_process(sid, b)
+                if same and (succeeded_by.get(same["id"]) == sid or (sid not in agent_of and sid not in succeeded_by)):
+                    log("session", sid, "continues", same["id"], "in the same process", b.get("pid"))
+                    b["succeeds"] = same["id"]
+                elif same and succeeded_by.get(sid) == same["id"]:
+                    duplicate_warning(same, b)
+                    return self.reply(409, {"error": "this process carries this conversation on under another id",
+                                            "duplicate": {"name": display_name(same), "where": where_of(same), "pid": same.get("pid")}})
                 fresh = sid not in sessions and not b.get("succeeds")
                 rec = sessions.get(sid, {"id": sid, "started": time.time()})
                 if rec.get("terminate") and b.get("pid") and str(b.get("pid")) != str(rec.get("pid")):
