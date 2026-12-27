@@ -35,6 +35,8 @@ TOOL_PREFIX = "mcp_peerlink_"  # how agy names this server's tools in hooks
 DIALOG_QUESTION = re.compile(r"([^\n]*\?)[ \t]*\n\s*>?\s*1\.\s*Yes")
 WAKE_IDLE_S = 1.5   # quiet this long after a turn before waiting messages are typed in
 SCREEN_EVERY_S = 1.5
+WAKE_CONFIRM_S = 20  # messages typed in that start no turn this long after (agy's prompt wasn't up yet) are typed again
+WAKE_TRIES = 3
 
 
 def package_version():
@@ -275,6 +277,9 @@ class Agent:
         self.terminate = False
         self.token = secrets.token_urlsafe(16)
         self.limit = 0
+        self.conv = ""  # the main conversation: a sub-agent agy starts has its own, and its hooks aren't this peer's
+        self.subs = set()
+        self.woke = None  # (when, batch, tries): messages typed in that no turn has picked up yet
 
     # daemon calls
 
@@ -326,6 +331,8 @@ class Agent:
         """Register at once, so the first prompt can come in: agy has no conversation (nor id) until its first message.
         A resumed one has its id already."""
         sid = self.who.get("resume") if is_agy_sid(self.who.get("resume")) else f"{SID_PREFIX}new-{secrets.token_hex(8)}"
+        if is_agy_sid(self.who.get("resume")):
+            self.conv = sid[len(SID_PREFIX):]
         self.register(sid, self.who.get("dir") or os.getcwd())
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -447,7 +454,7 @@ class Agent:
         except (OSError, subprocess.SubprocessError):
             return ""
 
-    def wake(self):
+    def wake(self, tries=0):
         """Type the waiting messages in, as a Claude agent's plugin submits them: the idle agent starts a turn."""
         batch = self.take()
         if not batch:
@@ -455,10 +462,34 @@ class Agent:
         try:
             self.hc("send", self.term, framed(batch), timeout=30)
             self.busy = True
+            self.woke = (time.time(), batch, tries + 1)
             log("woke for", ", ".join(m["id"] for m in batch))
         except (OSError, subprocess.SubprocessError) as err:
             log("couldn't type the messages in:", err)
             self.put_back(batch)
+
+    def check_woken(self):
+        """Messages typed in that started no turn: a freshly started agy whose prompt wasn't up yet lost them. Still on
+        screen, waiting in its prompt: Enter. Gone: typed again, a few times at most."""
+        if not self.woke or time.time() - self.woke[0] < WAKE_CONFIRM_S:
+            return
+        at, batch, tries = self.woke
+        self.woke = None
+        if tries >= WAKE_TRIES:
+            log("typed in", tries, "times and no turn started:", ", ".join(m["id"] for m in batch))
+            self.busy, self.idle_since = False, time.time()
+            return
+        if f" · {batch[-1]['id']} · " in self.screen():
+            try:
+                self.hc("keys", self.term, "enter")
+                self.woke = (time.time(), batch, tries + 1)
+                return
+            except (OSError, subprocess.SubprocessError):
+                pass
+        log("no turn started for", ", ".join(m["id"] for m in batch), "- typing them again")
+        self.put_back(batch)
+        self.busy, self.idle_since = False, 0
+        self.wake(tries)
 
     def watch_prompt(self):
         """A permission dialog on screen: the session's prompt, so the Inbox and the phone show what it asks."""
@@ -502,6 +533,7 @@ class Agent:
                 if not self.sid:
                     continue
                 if self.busy:
+                    self.check_woken()
                     self.watch_prompt()
                 elif self.terminate:
                     self.end()
@@ -514,10 +546,31 @@ class Agent:
 
     # hooks
 
+    def sub_agent(self, event, ev):
+        """Whether this hook is from a sub-agent agy runs (its own conversation, started during a turn), not this peer's
+        own conversation. A new conversation started while idle (/new) is this peer's, from then on."""
+        conv = str(ev.get("conversationId") or "")
+        if not conv or not self.conv or conv == self.conv:
+            return False
+        if conv in self.subs:
+            return True
+        if event == "SessionStart" and not self.busy:
+            return False
+        self.subs.add(conv)
+        log("sub-agent conversation", conv, "- its hooks aren't this peer's")
+        return True
+
     def hook(self, event, ev):
+        if self.sub_agent(event, ev):
+            name = str((ev.get("toolCall") or {}).get("name") or "")
+            return {"decision": "allow"} if event == "PreToolUse" and name.startswith(TOOL_PREFIX) else {}
+        if event in ("SessionStart", "PreInvocation"):
+            self.woke = None  # what was typed in started a turn
         if event == "SessionStart":
             self.busy = True
             conv = str(ev.get("conversationId") or "")
+            if conv:
+                self.conv = conv
             if conv and SID_PREFIX + conv != self.sid:
                 self.register(SID_PREFIX + conv, ev.get("cwd") or self.who.get("dir") or os.getcwd(), ev.get("modelName") or "",
                               succeeds=self.sid or None)

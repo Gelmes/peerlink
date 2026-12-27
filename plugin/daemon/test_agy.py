@@ -263,6 +263,53 @@ class TheAgentsSide(unittest.TestCase):
         self.assertEqual(a.hook("Stop", {"terminationReason": "NO_TOOL_CALL"}), {}, "a retiring agent doesn't go on")
 
 
+    def test_a_sub_agent_agy_starts_during_a_turn_is_not_this_peer(self):
+        sub = "0c470dca-ee77-462e-b288-a08d4572a11d"
+        a = self.agent()
+        with unittest.mock.patch.object(agy.threading, "Thread"):
+            a.hook("SessionStart", {"conversationId": CONV, "cwd": "/x/api"})
+        a.call.inbox = [{"id": "m5", "from": "s-alex", "from_name": "Alex", "text": "Status?", "ts": 1}]
+        a.heartbeat()
+        n = len(a.call.calls)
+        self.assertEqual(a.hook("SessionStart", {"conversationId": sub, "cwd": "/x/api"}), {}, "no briefing for it")
+        self.assertEqual(a.hook("PreInvocation", {"conversationId": sub, "invocationNum": 0}), {})
+        self.assertEqual(a.hook("PreToolUse", {"conversationId": sub, "toolCall": {"name": "mcp_peerlink_list_peers"}}), {"decision": "allow"})
+        self.assertEqual(a.hook("Stop", {"conversationId": sub, "terminationReason": "NO_TOOL_CALL"}), {}, "its end isn't this turn's")
+        self.assertEqual(len(a.call.calls), n, "never registered as another agent")
+        self.assertEqual((a.sid, a.busy), ("agy-" + CONV, True))
+        self.assertIn("m5", a.pending, "the message waits for this peer's own turn")
+        out = a.hook("Stop", {"conversationId": CONV, "terminationReason": "NO_TOOL_CALL"})
+        self.assertEqual(out["decision"], "continue")
+        a.hook("Stop", {"conversationId": CONV, "terminationReason": "NO_TOOL_CALL"})
+        new = "2ad32dc5-0a40-4737-9002-23ccfcaa5ff8"
+        a.hook("SessionStart", {"conversationId": new, "cwd": "/x/api"})
+        self.assertEqual(a.sid, "agy-" + new, "a conversation started while idle (/new) is its own")
+
+    def test_messages_typed_in_before_agy_is_ready_are_typed_again(self):
+        a = self.agent()
+        with unittest.mock.patch.object(agy.threading, "Thread"):
+            a.start()
+        typed, screen = [], [""]
+        a.hc = lambda *args, **kw: typed.append(args) or ""
+        a.screen = lambda: screen[0]
+        a.call.inbox = [{"id": "m5", "from": "s-alex", "from_name": "Alex", "text": "Your brief", "ts": 1}]
+        a.heartbeat()
+        a.wake()
+        a.check_woken()
+        self.assertEqual(len(typed), 1, "not before it had time to start")
+        a.woke = (a.woke[0] - agy.WAKE_CONFIRM_S, *a.woke[1:])
+        a.check_woken()
+        self.assertEqual([t[0] for t in typed], ["send", "send"], "lost: typed again")
+        screen[0] = "> ↘ Alex · m5 · message\nYour brief"
+        a.woke = (a.woke[0] - agy.WAKE_CONFIRM_S, *a.woke[1:])
+        a.check_woken()
+        self.assertEqual(typed[-1], ("keys", "t42", "enter"), "still in its prompt: submitted")
+        a.hook("PreInvocation", {"invocationNum": 0})
+        self.assertIsNone(a.woke, "a turn started")
+        a.woke = (0, [], agy.WAKE_TRIES)
+        a.check_woken()
+        self.assertFalse(a.busy, "gives up after a few tries")
+
 class OutsidePeerlink(unittest.TestCase):
     def test_a_session_peerlink_did_not_start_gets_no_tools_and_its_hooks_answer_nothing(self):
         import io
