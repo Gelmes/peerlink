@@ -112,9 +112,11 @@ function engine(on: any, { turns = 0, percent = 85, readme = '', claudeMd = '', 
   const ran: string[][] = []
   // This Claude Code process's id, as `sh -c 'echo $PPID'` (or PowerShell, on Windows) gives it; 0 for none.
   // And the terminal it runs in, as the terminal probe gives it ('hc:…', 'tmux:…' or 'tty:…'); '' for none.
-  const proc = { pid: 0, terminal: '' }
-  on('process.run', (_: any, e: any) => {
+  // hold: what starting the daemon waits for, as on a busy machine.
+  const proc = { pid: 0, terminal: '', hold: undefined as Promise<void> | undefined }
+  on('process.run', async (_: any, e: any) => {
     ran.push(e.argv)
+    if (proc.hold && e.argv.at(-1) === 'start') await proc.hold
     const [cmd, ...args] = e.argv
     let stdout = ''
     let exitCode = 0
@@ -1608,6 +1610,27 @@ test('an agent whose daemon was unreachable as it started registers with the nex
   await clock.advance(3000)
   for (let i = 0; i < 10; i++) await settle()
   expect(daemon.posted.filter(p => p.path === '/api/sessions').length).toBe(1)
+})
+
+test('while the daemon is still starting, later polls wait for that start instead of each beginning another', async ($, on) => {
+  const { clock, proc, ran } = engine(on)
+  const daemon = fakeDaemon(on)
+  daemon.state.down = true
+  await $.session.start(START)
+  const starts = () => ran.filter(a => a.at(-1) === 'start').length
+  const before = starts()
+  let release = () => {}
+  proc.hold = new Promise<void>(done => (release = done))
+  for (let n = 0; n < 4; n++) {
+    await clock.advance(3000)
+    for (let i = 0; i < 10; i++) await settle()
+  }
+  expect(starts() - before).toBe(1)
+  daemon.state.down = false
+  release()
+  for (let i = 0; i < 20; i++) await settle()
+  expect(daemon.posted.filter(p => p.path === '/api/sessions').length).toBeGreaterThan(0)
+  expect(starts() - before).toBe(1)
 })
 
 test('a session registers the terminal it runs in, so a restart in the same pane is the same agent', async ($, on) => {

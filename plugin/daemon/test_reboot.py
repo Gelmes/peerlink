@@ -53,6 +53,20 @@ class RunningList(unittest.TestCase):
         self.assertEqual(reboot.to_ask({**snap, "ts": self.NOW - reboot.SNAPSHOT_MAX_AGE_S - 1}, 9000, self.NOW), [])
         self.assertEqual(reboot.to_ask(None, 9000, self.NOW), [])
 
+    def test_a_new_sign_in_counts_when_fast_startup_kept_the_boot_time(self):
+        snap = {"boot": 1000, "login": 2000, "ts": self.NOW - 60, "agents": [{"sid": "s1", "cwd": "/x/web", "name": "web"}]}
+        self.assertEqual(reboot.to_ask(snap, 1000, self.NOW, 2000), [])  # a daemon restart, or sleep
+        self.assertEqual([a["sid"] for a in reboot.to_ask(snap, 1000, self.NOW, 9000)], ["s1"])
+        self.assertEqual(reboot.to_ask(snap, 1000, self.NOW, 0), [])  # it can't be told now
+        older = {k: v for k, v in snap.items() if k != "login"}
+        self.assertEqual(reboot.to_ask(older, 1000, self.NOW, 9000), [])  # saved before sign-in times were kept
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_the_sign_in_time_is_read_and_in_the_past(self):
+        at = reboot.login_time()
+        self.assertLess(at, time.time())
+        self.assertTrue(at == 0 or at > 1_500_000_000, at)  # 0 in a session nobody signed in to
+
 
 class StartAtLogin(unittest.TestCase):
     def setUp(self):
@@ -157,6 +171,21 @@ class AfterARestart(unittest.TestCase):
         rig.__enter__()
         self.addCleanup(rig.__exit__, None, None, None)
         return rig
+
+    def test_a_shutdown_with_fast_startup_asks_too(self):
+        rig = self.rig()
+        rig.env["PEERLINK_TEST_LOGIN"] = "1500000"
+        rig.restart()
+        web = Agent(rig, "web", rig.folder("web"))
+        web.poll()
+        rig.restart()  # the same sign-in: only the daemon restarted
+        web.poll()
+        with open(os.path.join(rig.home, "running.json")) as f:
+            self.assertIsNone(json.load(f)["ask"])
+        rig.env["PEERLINK_TEST_LOGIN"] = "2500000"  # signed in again, the boot time the same
+        rig.crash()
+        with open(os.path.join(rig.home, "running.json")) as f:
+            self.assertEqual([a["name"] for a in json.load(f)["ask"]["agents"]], ["web"])
 
     def launched(self):
         try:

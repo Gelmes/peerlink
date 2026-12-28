@@ -9067,6 +9067,7 @@ def launch(sp):
 # running.json; when it starts after a reboot, it asks you once (Inbox and Discord) whether to resume them, and does
 # so only on your yes. No answer within a day is a no. An agent you ended (Terminate, /exit) isn't on the list.
 BOOT = [0.0]          # when this machine started, read once
+LOGIN = [0.0]         # on Windows, when you signed in, read once: Fast Startup keeps the boot time over a shutdown
 left_sessions = {}    # session id -> its last record, for a session that ended without saying it was on purpose
 resume_ask = {}       # the question after a reboot, while there is one: {"id", "created", "status", "agents", ...}
 running_saved = [None, 0.0]  # what running.json last said (without its time), and when it was written
@@ -9112,7 +9113,7 @@ def save_running(now=None):
             left_sessions.pop(sid)
         views = {s: running_view(r) for s, r in sessions.items()}
         listed = reboot.running(views, left_sessions, now, is_client)
-        data = {"boot": BOOT[0], "agents": [{k: v for k, v in a.items() if k != "seen"} for a in listed],
+        data = {"boot": BOOT[0], "login": LOGIN[0], "agents": [{k: v for k, v in a.items() if k != "seen"} for a in listed],
                 "ask": json.loads(json.dumps(resume_ask)) if resume_ask else None}
     if data == running_saved[0] and now - running_saved[1] < RUNNING_REWRITE_S:
         return
@@ -9144,7 +9145,7 @@ def ask_after_reboot(saved, now=None):
             resume_ask.clear()
             resume_ask.update(old)
             return
-        listed = reboot.to_ask(saved, BOOT[0], now)
+        listed = reboot.to_ask(saved, BOOT[0], now, LOGIN[0])
         agents_then, skipped = [a for a in listed if resumable(a)], [a for a in listed if not resumable(a)]
         for a in skipped:
             log("reboot", "not asking about", a.get("name") or "an agent", "in", a.get("cwd"), ": its saved session id isn't a valid one")
@@ -10984,7 +10985,7 @@ def tidy():
             # Windows won't rename a file that's open, and this one is the daemon's own output: copy it, then empty it.
             shutil.copyfile(LOG_PATH, LOG_PATH + ".1")
             sys.stdout.flush()
-            os.ftruncate(1, 0)
+            os.truncate(LOG_PATH, 0)  # by its path: the daemon's own handle can only append
             dropped["daemon.log"] = "rotated"
         elif too_big(LOG_PATH) and os.fstat(1).st_ino == os.stat(LOG_PATH).st_ino:
             os.replace(LOG_PATH, LOG_PATH + ".1")
@@ -12914,8 +12915,30 @@ DETACHED = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NE
             else {"start_new_session": True})
 
 
+def open_log():
+    """daemon.log, opened for a daemon's output so every write goes to its end. On Windows a child process doesn't
+    inherit O_APPEND: it wrote from the start of the file, over the last daemon's lines. A handle that has only the
+    right to append can't do that, in any process."""
+    if os.name != "nt":
+        return os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    # FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE; shared for reading, writing and deleting; OPEN_ALWAYS.
+    handle = create(LOG_PATH, 0x4 | 0x80 | 0x100000, 0x7, None, 4, 0x80, None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return msvcrt.open_osfhandle(handle, os.O_APPEND)
+
+
+START_WAIT_S = 45  # on a machine busy enough, Python alone takes many seconds to start
+
+
 def detach():
-    """Start a background daemon unless one already answers; return at once."""
+    """Start a background daemon unless one already answers; return once it answers, has exited, or START_WAIT_S is up."""
     if health():
         print(json.dumps({"running": True, "started": False}))
         return
@@ -12923,14 +12946,15 @@ def detach():
     # A fresh interpreter in its own session, not a fork of this one: on macOS a forked child that hasn't exec'd
     # crashes the first time anything touches Objective-C, which an HTTPS call through urllib does (it brought
     # the daemon down when a Discord token was connected).
-    out = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    out = open_log()
     with open(os.devnull, "rb") as devnull:
-        subprocess.Popen([best_python(), "-X", "utf8", os.path.abspath(__file__), "serve"], stdin=devnull, stdout=out, stderr=out,
-                         close_fds=True, **DETACHED)
+        proc = subprocess.Popen([best_python(), "-X", "utf8", os.path.abspath(__file__), "serve"], stdin=devnull, stdout=out, stderr=out,
+                                close_fds=True, **DETACHED)
     os.close(out)
-    for _ in range(50):
+    until = time.monotonic() + START_WAIT_S
+    while time.monotonic() < until:
         time.sleep(0.1)
-        if health():
+        if health() or proc.poll() is not None:  # up, or gone: it failed, or another daemon has the port
             break
     print(json.dumps({"running": bool(health()), "started": True}))
 
@@ -13020,7 +13044,7 @@ def serve():
     load_discord()
     seed_never_delegate()
     # The agents running when this machine last went down: after a reboot, you're asked whether to resume them.
-    BOOT[0] = reboot.boot_time()
+    BOOT[0], LOGIN[0] = reboot.boot_time(), reboot.login_time()
     ask_after_reboot(read_json(RUNNING_PATH, None))
     threading.Thread(target=reaction_worker, name="discord-reactions", daemon=True).start()
     clean_stale_reactions()

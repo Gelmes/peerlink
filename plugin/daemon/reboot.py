@@ -53,8 +53,41 @@ def boot_time():
     return 0.0
 
 
+def login_time():
+    """On Windows, when you signed in to this session, as a Unix time; 0 elsewhere, or when it can't be told. With Fast
+    Startup (on by default) a shutdown signs you out and hibernates Windows, so the boot time doesn't change, but every
+    agent has ended. Sleeping or locking the screen keeps the sign-in time."""
+    test = os.environ.get("PEERLINK_TEST_LOGIN")
+    if test:
+        return float(test)
+    if os.name != "nt" or os.environ.get("PEERLINK_TEST_BOOT"):
+        return 0.0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class WTSINFOW(ctypes.Structure):
+            _fields_ = [("head", wintypes.DWORD * 8), ("station", wintypes.WCHAR * 32), ("domain", wintypes.WCHAR * 17),
+                        ("user", wintypes.WCHAR * 21), ("connect", ctypes.c_longlong), ("disconnect", ctypes.c_longlong),
+                        ("last_input", ctypes.c_longlong), ("logon", ctypes.c_longlong), ("current", ctypes.c_longlong)]
+
+        wts = ctypes.WinDLL("wtsapi32")
+        wts.WTSFreeMemory.argtypes, wts.WTSFreeMemory.restype = [ctypes.c_void_p], None
+        info, size = ctypes.POINTER(WTSINFOW)(), wintypes.DWORD()
+        # This session (-1), WTSSessionInfo (24).
+        if not wts.WTSQuerySessionInformationW(None, wintypes.DWORD(0xFFFFFFFF), 24, ctypes.byref(info), ctypes.byref(size)):
+            return 0.0
+        try:
+            ticks = info.contents.logon if size.value >= ctypes.sizeof(WTSINFOW) else 0
+        finally:
+            wts.WTSFreeMemory(info)
+        return ticks / 1e7 - 11644473600 if ticks > 0 else 0.0  # 100 ns ticks since 1601
+    except (OSError, ValueError, AttributeError):
+        return 0.0
+
+
 def rebooted(saved_boot, now_boot):
-    """Whether the machine started again since a list was written at saved_boot."""
+    """Whether the machine started again since a list was written at saved_boot. Sign-in times compare the same way."""
     return bool(saved_boot and now_boot and abs(now_boot - saved_boot) > SAME_BOOT_S)
 
 
@@ -77,10 +110,13 @@ def running(sessions, left, now, client=lambda rec: False):
     return sorted(out.values(), key=lambda a: (a["name"].lower(), a["sid"]))
 
 
-def to_ask(snapshot, now_boot, now):
+def to_ask(snapshot, now_boot, now, now_login=0):
     """The agents to ask about when the daemon starts: those in the saved list, when the machine has rebooted since it
-    was written and it isn't too old. [] otherwise."""
-    if not isinstance(snapshot, dict) or not rebooted(snapshot.get("boot") or 0, now_boot):
+    was written (or, on Windows, you've signed in again) and it isn't too old. [] otherwise."""
+    if not isinstance(snapshot, dict):
+        return []
+    # A list from a version that saved no sign-in time says nothing about it: only its boot time counts.
+    if not rebooted(snapshot.get("boot") or 0, now_boot) and not rebooted(snapshot.get("login") or 0, now_login):
         return []
     if now - float(snapshot.get("ts") or 0) > SNAPSHOT_MAX_AGE_S:
         return []
