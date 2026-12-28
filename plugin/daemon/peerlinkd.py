@@ -5110,6 +5110,34 @@ def same_process(sid, b):
     return max(same, key=lambda r: r["last_seen"]) if same else None
 
 
+def stale_copy(sid, pid, cwd):
+    """The live session that carries sid's conversation on in the same process (pid, in folder cwd): sid is then
+    that process's earlier id, still registering or heartbeating from a plugin copy a reload left behind. None when
+    sid has no successor, or its successor runs elsewhere."""
+    pid, seen, nxt = str(pid or ""), {sid}, succeeded_by.get(sid)
+    if not pid or pid == "0":
+        return None
+    while nxt and nxt not in seen:
+        seen.add(nxt)
+        rec = sessions.get(nxt)
+        if rec and is_live(rec):
+            return rec if str(rec.get("pid") or "") == pid and rec.get("cwd") == cwd else None
+        nxt = succeeded_by.get(nxt)
+    return None
+
+
+def stale_copy_refused(sid, had, b):
+    """Drop sid, the stale id of a process that now runs as `had`, and log once why it's refused. Called with the
+    lock held."""
+    sessions.pop(sid, None)
+    key = (had["id"], sid)
+    if key not in duplicate_warned:
+        duplicate_warned.add(key)
+        log("refused session", sid, "from pid", b.get("pid"), ": that process carries it on as", had["id"])
+    return {"error": "this process carries this conversation on under another id",
+            "duplicate": {"name": display_name(had), "where": where_of(had), "pid": had.get("pid")}}
+
+
 def where_of(rec):
     """Where a session runs, for people: its terminal, else its process."""
     return rec.get("terminal") or f"pid {rec.get('pid') or '?'}"
@@ -9766,8 +9794,10 @@ def save_schedules():
 
 def schedule_told(c, text):
     """Tell the agent that made a schedule what happened to it. Called with the lock held."""
-    if c["requester"].get("cwd"):
-        task_message(None, c["requester"]["cwd"], text)
+    # To that agent in whichever session it runs now, not another agent in its folder.
+    req = c["requester"]
+    if req.get("cwd"):
+        task_message(None, req["cwd"], text, prefer=continuation(req.get("id") or "", req.get("name") or "", req["cwd"]))
 
 
 def schedule_target(body, by=None):
@@ -12160,14 +12190,14 @@ class Handler(BaseHTTPRequestHandler):
                 # One Claude Code process runs one conversation. A plugin that reloaded can leave its old copy
                 # heartbeating the conversation's earlier id, taking messages it can't type in: the id that process
                 # registers now carries the agent on, and the old one coming back from it is that stale copy.
+                # It's refused even while the daemon still lists it, as it does when that copy kept it alive.
+                newer = None if b.get("succeeds") else stale_copy(sid, b.get("pid"), b.get("cwd") or "")
+                if newer:
+                    return self.reply(409, stale_copy_refused(sid, newer, b))
                 same = None if b.get("succeeds") or sid in sessions else same_process(sid, b)
                 if same and (succeeded_by.get(same["id"]) == sid or (sid not in agent_of and sid not in succeeded_by)):
                     log("session", sid, "continues", same["id"], "in the same process", b.get("pid"))
                     b["succeeds"] = same["id"]
-                elif same and succeeded_by.get(sid) == same["id"]:
-                    duplicate_warning(same, b)
-                    return self.reply(409, {"error": "this process carries this conversation on under another id",
-                                            "duplicate": {"name": display_name(same), "where": where_of(same), "pid": same.get("pid")}})
                 fresh = sid not in sessions and not b.get("succeeds")
                 rec = sessions.get(sid, {"id": sid, "started": time.time()})
                 if rec.get("terminate") and b.get("pid") and str(b.get("pid")) != str(rec.get("pid")):
@@ -12319,6 +12349,9 @@ class Handler(BaseHTTPRequestHandler):
                 if duplicate_of(rec, b.get("pid")):
                     return self.reply(409, {"error": "this conversation is already open in another process",
                                             "duplicate": {"name": display_name(rec), "where": where_of(rec), "pid": rec.get("pid")}})
+                newer = stale_copy(sid, b.get("pid") or rec.get("pid"), rec.get("cwd") or "")
+                if newer:
+                    return self.reply(409, stale_copy_refused(sid, newer, b))
                 if b.get("pid") and not rec.get("pid"):  # restored after a daemon restart without its process
                     rec["pid"] = b["pid"]
                 rec["last_seen"] = time.time()
