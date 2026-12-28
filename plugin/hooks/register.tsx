@@ -371,7 +371,7 @@ let python: string[] | undefined
 async function pythonCmd($: EngineInterface) {
   if (python?.length) return python
   for (const cmd of [['python3'], ['python'], ['py', '-3']]) {
-    const run = await $.process.run([...cmd, '-c', 'import sys; sys.exit(sys.version_info[0] != 3)'], { timeoutMs: 5000 }).catch(() => undefined)
+    const run = await $.process.run([...cmd, '-c', 'import sys; sys.exit(sys.version_info[0] != 3)'], { timeoutMs: 20000 }).catch(() => undefined)
     if (run?.exitCode === 0) return (python = cmd)
   }
   return (python = [])
@@ -381,8 +381,8 @@ async function pythonCmd($: EngineInterface) {
 async function shippedCode($: EngineInterface) {
   const py = await pythonCmd($)
   if (!py.length) return ''
-  const run = await $.process.run([...py, `${$.plugin.root}/daemon/peerlinkd.py`, 'fingerprint'], { timeoutMs: 5000 })
-  return run.exitCode === 0 ? run.stdout.trim() : ''
+  const run = await $.process.run([...py, `${$.plugin.root}/daemon/peerlinkd.py`, 'fingerprint'], { timeoutMs: 20000 }).catch(() => undefined)
+  return run?.exitCode === 0 ? run.stdout.trim() : ''
 }
 
 // Start the daemon, or replace an older one. At a load or reload (`fresh`), a
@@ -390,7 +390,16 @@ async function shippedCode($: EngineInterface) {
 // the daemon and running /reload-plugins takes effect. A newer daemon is never
 // replaced. An older plugin still running in another agent may restart its own
 // daemon in the gap, so try a few times.
-async function ensureDaemon($: EngineInterface, fresh = false) {
+// One at a time: a start can take most of a minute on a busy machine, and polls that each began another would only
+// keep it busy.
+let ensuring: Promise<boolean> | undefined
+function ensureDaemon($: EngineInterface, fresh = false) {
+  return (ensuring ??= startDaemon($, fresh).finally(() => {
+    ensuring = undefined
+  }))
+}
+
+async function startDaemon($: EngineInterface, fresh: boolean) {
   const mine = fresh ? await shippedCode($) : ''
   let replaced = ''
   for (let attempt = 0; attempt < 4; attempt++) {
@@ -415,8 +424,10 @@ async function ensureDaemon($: EngineInterface, fresh = false) {
     }
     const py = await pythonCmd($)
     if (!py.length) return false
-    await $.process.run([...py, `${$.plugin.root}/daemon/peerlinkd.py`, 'start'], { timeoutMs: 15000 })
+    // Longer than `start` itself waits (START_WAIT_S). One that still runs out leaves the next try to the next poll.
+    const run = await $.process.run([...py, `${$.plugin.root}/daemon/peerlinkd.py`, 'start'], { timeoutMs: 60000 }).catch(() => undefined)
     key = ''
+    if (!run) break
   }
   return (await daemonHealth($)) !== undefined
 }
